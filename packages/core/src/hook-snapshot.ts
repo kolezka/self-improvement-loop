@@ -15,6 +15,9 @@ export interface HookWorld {
   nudges_dir: string;
   rules_file: string;
   rules_inject: boolean;
+  /** World config `lessons.delivery`. Optional so a snapshot written before
+   * the option existed keeps the old behavior. */
+  lessons_delivery?: "inject" | "off";
   /** Accepted skills and agents. Only the DeepSeek Harness adapter reads
    * these: Claude Code finds them through the symlinks review makes. */
   skills_dir?: string;
@@ -117,6 +120,8 @@ function coerceWorld(v: unknown): HookWorld | null {
     nudges_dir: str(v["nudges_dir"], ""),
     rules_file: str(v["rules_file"], ""),
     rules_inject: v["rules_inject"] !== false,
+    // Missing keeps the old behavior; any value but "inject" fails closed.
+    lessons_delivery: v["lessons_delivery"] === undefined || v["lessons_delivery"] === "inject" ? "inject" : "off",
   };
 }
 

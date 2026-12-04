@@ -44,6 +44,10 @@ export const World = z.object({
   layout: Layout.default(() => Layout.parse({})),
   remote: z.enum(["none", "push", "pr"]).default("none"),
   rules_inject: z.boolean().default(true),
+  // inject: hooks serve the critic's unreviewed inbox lessons at SessionStart
+  // and UserPromptSubmit. off: lessons stay in the inbox only. Absent means
+  // inject; optional so World literals built without it stay valid.
+  lessons: z.object({ delivery: z.enum(["inject", "off"]).default("inject") }).optional(),
   outline: OutlineExport.nullable().default(null),
   llm_config: z.string().nullable().default(null),
   // Claude config dir this world's skills and agents link into. Null keeps the
@@ -535,6 +539,7 @@ export const HookWorld = z.object({
   nudges_dir: z.string(),
   rules_file: z.string(),
   rules_inject: z.boolean(),
+  lessons_delivery: z.enum(["inject", "off"]).optional(),
 });
 export const HookSnapshot = z.object({
   version: z.number().int(),

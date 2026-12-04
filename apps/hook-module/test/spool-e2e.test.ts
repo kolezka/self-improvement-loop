@@ -111,7 +111,7 @@ test("the module's buffered writes land through the real ingestSpool", async () 
     { ...base, hook_event_name: "SessionStart", source: "startup" },
     core,
   );
-  expect((start.additionalContext ?? []).join("\n")).toContain("Lesson (lesson-one)");
+  expect((start.additionalContext ?? []).join("\n")).toContain("Lesson (unreviewed, lesson-one, reflection lesson-one)");
 
   const pre = await engine.fire(
     "classic.PreToolUse",

@@ -237,6 +237,8 @@ worlds:
       ledger: promotions.json
     remote: none                   # none | push | pr   (accept side effects)
     rules_inject: true             # false disables rules; true serves them (import or fallback)
+    lessons:
+      delivery: inject             # inject | off: serve unreviewed inbox lessons from hooks
 promotion:
   threshold: 3
   per_run_cap: 3                   # stagings per run; a gated-out pattern frees its slot
@@ -346,8 +348,8 @@ next Stop or SessionEnd of any session, once it is 30 minutes old.
 
 | Event | Action |
 |---|---|
-| SessionStart | Serve: managed rules block of the world (if `rules_inject`), through the `@` import in the effective `CLAUDE.md` when `sil rules link` wired one, else injected as context; up to 3 undelivered inbox lessons for the world, one-line loop status. Kick the worker (detached) only when `sil init` has written the hook snapshot, no live worker holds the lock, the last kick is older than 15 minutes, and there is queued work or the curriculum interval elapsed. Record session start. |
-| UserPromptSubmit | Deliver inbox lessons that arrived since session start (once each). Nudge dispatch. |
+| SessionStart | Serve: managed rules block of the world (if `rules_inject`), through the `@` import in the effective `CLAUDE.md` when `sil rules link` wired one, else injected as context; up to 3 undelivered inbox lessons for the world (none when `lessons.delivery: off`), one-line loop status. Kick the worker (detached) only when `sil init` has written the hook snapshot, no live worker holds the lock, the last kick is older than 15 minutes, and there is queued work or the curriculum interval elapsed. Record session start. |
+| UserPromptSubmit | Deliver inbox lessons that arrived since session start (once each), unless `lessons.delivery: off`. Nudge dispatch. |
 | PreToolUse | Record one payload sample for the world: tool name plus `tool_input.command` (credential values blanked) and `tool_input.file_path`, the two keys a gate can read; never `description`, `old_string`, `content` or a prompt. Nudge dispatch. |
 | PostToolUse | Record usage for `Skill` (skill name) and `Agent` (subagent_type, model). Nudge dispatch. |
 | Stop | Under a per-session lock: upsert the queue entry (session_id, transcript_path, cwd, world, git head, first/last stop ts, stop count) and scan the transcript from the stored byte offset for `attachment` hook records, writing hook run diagnostics as `hook_runs` rows in loop state (spilled to `usage/hook-runs.jsonl` only while the DB is unavailable). The hooks module's spool is ingested first, in one transaction. No nudge dispatch: Claude Code does not deliver `additionalContext` on Stop. |

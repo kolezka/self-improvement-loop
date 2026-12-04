@@ -6,6 +6,7 @@ import { statSync } from "node:fs";
 import * as paths from "@sil/core/paths";
 import { atomicWrite } from "@sil/core/fsx";
 import { sessionStartStatusLine } from "@sil/core/hook-snapshot";
+import { lessonsDeliverable } from "@sil/core/lessons";
 import { sampleRecord } from "@sil/core/samples";
 import type { HookEvent } from "@sil/core/consts";
 import { claimMarker, dispatch, loadNudgesDetailed, writeBreadcrumb } from "@sil/nudges";
@@ -182,7 +183,9 @@ function handleSessionStart(payload: Record<string, unknown>, world: HookWorld, 
     importsExpand && rulesText !== "" && world.rules_file ? rulesImportedByClaudeMd(world.rules_file) : false;
   if (rulesText && !rulesImported) parts.push(`Promoted rules for world ${worldName}:\n${rulesText}`);
 
-  const lessons = pendingLessons(worldName, sessionId, cwd, 3);
+  // Off is checked before pendingLessons so an undelivered lesson is not
+  // counted as delivered either.
+  const lessons = lessonsDeliverable(world) ? pendingLessons(worldName, sessionId, cwd, 3) : [];
   if (lessons.length > 0) parts.push(lessons.map(formatLesson).join("\n"));
 
   // "Present" means the file was actually read, not merely existsSync-true:
@@ -224,7 +227,7 @@ function handleUserPromptSubmit(payload: Record<string, unknown>, world: HookWor
   const worldName = world.name || "default";
   const parts: string[] = [];
 
-  const lessons = pendingLessons(worldName, sessionId, cwd, 2, true);
+  const lessons = lessonsDeliverable(world) ? pendingLessons(worldName, sessionId, cwd, 2, true) : [];
   if (lessons.length > 0) parts.push(lessons.map(formatLesson).join("\n"));
 
   const nudgeText = dispatchNudge(payload, world, sessionId);

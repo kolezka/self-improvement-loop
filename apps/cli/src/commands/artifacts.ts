@@ -66,8 +66,8 @@ export function cmdArtifacts(opts: ArtifactsOptions, deps: Deps = defaultDeps): 
       console.log(JSON.stringify(out, null, 2));
     } else {
       const verb = out.dry_run ? "would link" : "linked";
-      console.log(`world ${out.world}: ${verb} into ${out.config_dir}`);
-      for (const it of out.items) console.log(`  ${it.action.padEnd(9)} ${it.artifact_type.padEnd(5)} ${it.pattern}${it.detail ? `  (${it.detail})` : ""}`);
+      console.log(`world ${out.world}: ${verb}${world.skills_link_dir ? "" : ` into ${out.config_dir}`}`);
+      for (const it of out.items) console.log(`  ${it.action.padEnd(9)} ${it.artifact_type.padEnd(5)} ${it.pattern}${world.skills_link_dir ? ` -> ${it.link}` : ""}${it.detail ? `  (${it.detail})` : ""}`);
       for (const s of out.strays) console.log(`  stray     ${s.link} -> ${s.target} (in another world's dir; remove it by hand)`);
     }
     return out.items.some((i) => i.action === "refused") ? 1 : 0;

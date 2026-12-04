@@ -9,6 +9,10 @@ export interface ScheduleInstallOptions {
   launchd?: boolean;
   web?: boolean;
   intervalMin?: number;
+  /** Comma separated OpenClaw agent ids; adds the scan and deliver jobs. */
+  openclawAgents?: string;
+  /** The world the plugin's delivery cache is written for. */
+  openclawWorld?: string;
 }
 
 export function cmdScheduleInstall(opts: ScheduleInstallOptions, run: schedule.Runner = schedule.realRunner): number {
@@ -19,12 +23,30 @@ export function cmdScheduleInstall(opts: ScheduleInstallOptions, run: schedule.R
     console.error(`error: ${(e as Error).message}`);
     return 2;
   }
-  const { written, resolvedBins } = schedule.install(kind, opts.intervalMin ?? 60, opts.web ?? false, run);
+  let openclaw: schedule.OpenclawSchedule | undefined;
+  if (opts.openclawAgents !== undefined || opts.openclawWorld !== undefined) {
+    if (opts.openclawAgents === undefined || opts.openclawWorld === undefined) {
+      console.error("error: --openclaw-agents and --openclaw-world go together");
+      return 2;
+    }
+    openclaw = { agents: opts.openclawAgents.split(",").map((a) => a.trim()).filter(Boolean), world: opts.openclawWorld };
+    try {
+      schedule.validateOpenclawSchedule(openclaw);
+    } catch (e) {
+      console.error(`error: ${(e as Error).message}`);
+      return 2;
+    }
+  }
+  const { written, resolvedBins, failed } = schedule.install(kind, opts.intervalMin ?? 60, opts.web ?? false, run, process.env["PATH"] ?? "", openclaw);
   for (const p of written) console.log(`wrote ${p}`);
   for (const [bin, dir] of Object.entries(resolvedBins)) {
     if (dir === null) {
       console.warn(`warning: ${bin} not found on PATH; the scheduled worker will fail every reflection until you reinstall from a shell that has it`);
     }
+  }
+  if (failed.length > 0) {
+    console.error(`error: units written, but the supervisor refused them:\n  ${failed.join("\n  ")}`);
+    return 1;
   }
   return 0;
 }

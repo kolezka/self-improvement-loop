@@ -9,6 +9,7 @@
   "dependencies": {
     "@sil/core": "workspace:*",
     "@sil/store": "workspace:*",
-    "@sil/transcript": "workspace:*"
+    "@sil/transcript": "workspace:*",
+    "@sil/nudges": "workspace:*"
   }
 }

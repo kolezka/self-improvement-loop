@@ -24,6 +24,7 @@ import { cmdLlmList, cmdLlmSetModel, cmdLlmUse } from "./commands/llm.ts";
 import { cmdLogs } from "./commands/logs.ts";
 import { cmdOps } from "./commands/ops.ts";
 import { cmdOpenclawEnqueue, cmdOpenclawInstall, cmdOpenclawScan, cmdOpenclawStatus, cmdOpenclawSync } from "./commands/openclaw.ts";
+import { cmdOpenclawDeliver, cmdOpenclawDelivered, cmdOpenclawUsage } from "./commands/openclaw.ts";
 import { cmdQueueRequeue } from "./commands/queue.ts";
 import { cmdReflect } from "./commands/reflect.ts";
 import { cmdReflectionsList, cmdReflectionsShow } from "./commands/reflections.ts";
@@ -284,6 +285,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .command("install")
     .option("--world <name>")
     .option("--workspace <path>", "OpenClaw agent workspace; defaults to the one in openclaw.json")
+    .option("--agents <id...>", "allowlist for OpenClaw hooks; defaults to no agents")
     .option("--enable", "also set plugins.entries enabled in openclaw.json")
     .action(wire((opts) => cmdOpenclawInstall(opts)));
   openclaw
@@ -299,6 +301,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .command("scan")
     .description("queue OpenClaw session transcripts for reflection")
     .option("--world <name>", "force a world instead of resolving one per session cwd")
+    .option("--agents <ids>", "comma separated agent ids whose SQLite stores are scanned")
     .option("--max-age-hours <n>", "", intOption)
     .option("--json")
     .action(wire((opts) => cmdOpenclawScan(opts)));
@@ -308,12 +311,33 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .option("--agent <id>")
     .option("--ended", "the session is over: do not wait for the idle window")
     .option("--world <name>")
+    .option("--unavailable <reason>", "OpenClaw reported the transcript unavailable; recorded when the store has no events")
     .option("--json")
     .action(wire((opts) => cmdOpenclawEnqueue(opts)));
   openclaw
     .command("status")
     .option("--json")
     .action(wire((opts) => cmdOpenclawStatus(opts)));
+
+  openclaw
+    .command("deliver")
+    .description("write the plugin's rules and lessons cache")
+    .requiredOption("--world <name>")
+    .action(wire((opts) => cmdOpenclawDeliver(opts)));
+  openclaw
+    .command("delivered")
+    .description("count a plugin delivery once per OpenClaw session")
+    .requiredOption("--world <name>")
+    .requiredOption("--session <id>")
+    .requiredOption("--lessons <a,b>")
+    .action(wire((opts) => cmdOpenclawDelivered(opts)));
+  openclaw
+    .command("usage")
+    .description("record an OpenClaw skill read")
+    .requiredOption("--world <name>")
+    .requiredOption("--session <id>")
+    .requiredOption("--skill <name>")
+    .action(wire((opts) => cmdOpenclawUsage(opts)));
 
   const codex = program.command("codex").description("let a Codex agent operate the loop");
   codex
@@ -360,6 +384,8 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .option("--launchd")
     .option("--web")
     .option("--interval-min <n>", "", intOption)
+    .option("--openclaw-agents <ids>", "comma separated OpenClaw agent ids: adds the store scan and plugin delivery jobs")
+    .option("--openclaw-world <name>", "world the OpenClaw plugin's delivery cache is written for")
     .action(wire((opts) => cmdScheduleInstall(opts)));
   sched.command("uninstall").action(wire(() => cmdScheduleUninstall()));
   sched.command("show").action(wire(() => cmdScheduleShow()));

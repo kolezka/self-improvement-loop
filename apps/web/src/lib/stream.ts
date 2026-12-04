@@ -2,6 +2,7 @@
 // server guard requires, so the SSE body is read through fetch instead.
 
 import { apiUrl, authHeaders } from "./api.ts";
+import { runtime } from "./runtime.ts";
 
 /** Parses an SSE body into events. Feed raw chunks; complete events come out. */
 export function createSseParser(onEvent: (event: string, data: string) => void): (chunk: string) => void {
@@ -39,7 +40,7 @@ export interface StreamHandlers {
 export async function streamLog(name: string, handlers: StreamHandlers, signal: AbortSignal): Promise<void> {
   const url = apiUrl("api/logs/stream");
   url.searchParams.set("name", name);
-  const res = await fetch(url, { headers: authHeaders(), signal });
+  const res = await runtime.fetch(url, { headers: authHeaders(), signal });
   if (!res.ok || !res.body) throw new Error(`log stream: HTTP ${res.status}`);
   const feed = createSseParser((event, data) => {
     if (event === "line") handlers.onLine((JSON.parse(data) as { line: string }).line);

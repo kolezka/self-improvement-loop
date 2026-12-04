@@ -29,6 +29,14 @@ export type NoArgs = z.infer<typeof NoArgs>;
 export const WorldArgs = z.object({ world: z.string().regex(WORLD_RE).max(64) });
 export type WorldArgs = z.infer<typeof WorldArgs>;
 
+/** An optional world that holds a host-wide read to that world only. */
+export const WorldFilterArgs = z.object({ world: z.string().regex(WORLD_RE).max(64).optional() });
+export type WorldFilterArgs = z.infer<typeof WorldFilterArgs>;
+
+/** queue.list: with `world`, rows of that world only, cut before the cap. */
+export const QueueListArgs = WorldFilterArgs;
+export type QueueListArgs = WorldFilterArgs;
+
 export const PatternArgs = WorldArgs.extend({ pattern: slug });
 export type PatternArgs = z.infer<typeof PatternArgs>;
 
@@ -70,6 +78,11 @@ export const FeedbackArgs = z.object({
   note: z.string().default(""),
 });
 export type FeedbackArgs = z.infer<typeof FeedbackArgs>;
+
+// A ref from artifacts.external: looked up in that list, never used as a path.
+// Bounded and printable only; the lookup is what refuses anything else.
+export const ExternalPreviewArgs = WorldArgs.extend({ ref: z.string().min(3).max(300).regex(/^[\x21-\x7e]+$/) });
+export type ExternalPreviewArgs = z.infer<typeof ExternalPreviewArgs>;
 
 export const LogArgs = z.object({
   name: z.enum(LOG_NAMES),

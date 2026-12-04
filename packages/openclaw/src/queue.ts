@@ -2,12 +2,30 @@
 // use. The worker reads one queue and does not care which host wrote it: the
 // transcript parser detects the format from the file.
 
-import { fsx, SKIPPED_BELOW_MIN_TOOL_USES, worldForCwd, worldNamed, type Config, type QueueEntry } from "@sil/core";
-import { loadEntry, writeEntry } from "@sil/store";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import {
+  fsx,
+  paths,
+  SKIPPED_BELOW_MIN_TOOL_USES,
+  SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX,
+  worldForCwd,
+  worldNamed,
+  type Config,
+  type QueueEntry,
+} from "@sil/core";
+import { DirLockTimeout, withDirLock } from "@sil/nudges";
+import { loadEntry, moveEntry, writeEntry } from "@sil/store";
+import * as ocPaths from "./paths.ts";
 import type { OpenclawSession } from "./sessions.ts";
 import { listSessions } from "./sessions.ts";
+import { materializedFile, materializeSession, SKIPPED_NO_EVENTS } from "./materialize.ts";
+import { agentStoreFile, checkSchema, listWindows, openStore, TranscriptDecodeError, TranscriptSchemaError, type StoreWindow } from "./store.ts";
+import type { Database } from "bun:sqlite";
 
-export type EnqueueStatus = "queued" | "updated" | "skipped";
+/** `failed`: the session was written to the failed bucket. `error`: nothing
+ * was written (an agent without a store), the caller reports it and exits 1. */
+export type EnqueueStatus = "queued" | "updated" | "skipped" | "failed" | "error";
 
 export interface EnqueueResult {
   session_id: string;
@@ -23,13 +41,52 @@ export interface EnqueueOptions {
   world?: string;
 }
 
+// The lock the worker holds across its generation compare and terminal move
+// (packages/worker/src/index.ts withSessionLock) and the Claude Code hooks
+// hold around their pending writes (apps/hook/src/queue.ts sessionLock). Same
+// path: an enqueue that read the queue outside it could write a pending row
+// the worker then deletes as the generation it already reflected.
+const SESSION_LOCK_DIR = "lock.lockdir";
+
+export const SKIPPED_SESSION_LOCKED = "session locked by another writer, retried next scan";
+
+/** One session of a scan. A lock held past the wait (the worker or a hook
+ * mid-write) skips only that session; the next scan picks it up. Any other
+ * error still aborts the scan. */
+function scanOne(sessionId: string, world: string, fn: () => EnqueueResult): EnqueueResult {
+  try {
+    return fn();
+  } catch (err) {
+    if (!(err instanceof DirLockTimeout)) throw err;
+    return { session_id: sessionId, status: "skipped", world, reason: SKIPPED_SESSION_LOCKED };
+  }
+}
+
+export function withSessionLock<T>(sessionId: string, fn: () => T): T {
+  const dir = paths.sessionDir(sessionId);
+  mkdirSync(dir, { recursive: true });
+  return withDirLock(join(dir, SESSION_LOCK_DIR), fn);
+}
+
 /** Queue one session. A session already reflected (done or failed) stays that
  * way; a session already pending has its stop counters refreshed. */
 export function enqueueSession(cfg: Config, session: OpenclawSession, opts: EnqueueOptions = {}): EnqueueResult {
-  // A forced world must exist now: the worker honors it without re-deriving
-  // the owner from cwd, so a typo would otherwise fail only at reflect time.
-  const world = opts.world !== undefined ? worldNamed(cfg, opts.world).name : worldForCwd(cfg, session.cwd).name;
+  return withSessionLock(session.session_id, () => enqueueLocked(cfg, session, opts));
+}
 
+/** The world an entry goes to. An explicit --world wins; without one, a
+ * world forced on an earlier enqueue of the session stays, so a session_end
+ * or scan without --world cannot move it to the cwd's world. */
+function resolveWorld(cfg: Config, cwd: string, opts: EnqueueOptions, priors: Array<QueueEntry | null>): { world: string; forced: boolean } {
+  if (opts.world !== undefined) return { world: worldNamed(cfg, opts.world).name, forced: true };
+  const forced = priors.find((e) => e?.world_forced === true);
+  if (forced) return { world: forced.world, forced: true };
+  return { world: worldForCwd(cfg, cwd).name, forced: false };
+}
+
+function enqueueLocked(cfg: Config, session: OpenclawSession, opts: EnqueueOptions): EnqueueResult {
+  const existing = loadEntry("pending", session.session_id);
+  let retired: QueueEntry | null = null;
   for (const bucket of ["done", "failed"] as const) {
     const prior = loadEntry(bucket, session.session_id);
     if (prior === null) continue;
@@ -37,18 +94,40 @@ export function enqueueSession(cfg: Config, session: OpenclawSession, opts: Enqu
     // min_tool_uses. An OpenClaw session keeps writing to the same transcript
     // and has no Stop hook to re-queue it, so the next scan must be able to,
     // or a session that grows past the bar is never reflected on.
-    if (bucket === "done" && prior.result === SKIPPED_BELOW_MIN_TOOL_USES) continue;
+    // Same for a session OpenClaw reported unavailable at session_end: once a
+    // scan finds its events it is reflected like any other.
+    if (bucket === "done" && (prior.result === SKIPPED_BELOW_MIN_TOOL_USES || prior.result?.startsWith(SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX) === true)) {
+      retired = prior;
+      continue;
+    }
+    // A forced world must exist now: the worker honors it without re-deriving
+    // the owner from cwd, so a typo would otherwise fail only at reflect time.
+    const { world } = resolveWorld(cfg, session.cwd, opts, [existing, prior]);
     return { session_id: session.session_id, status: "skipped", world, reason: `already ${bucket}` };
+  }
+  const { world, forced } = resolveWorld(cfg, session.cwd, opts, [existing, retired]);
+
+  // Only growth can lift a session over min_tool_uses. Requeueing the same
+  // transcript would retire it again on every scan, with pending and done
+  // both on disk in between.
+  if (existing === null && retired?.result === SKIPPED_BELOW_MIN_TOOL_USES && session.mtime_ms <= Date.parse(retired.last_stop)) {
+    return { session_id: session.session_id, status: "skipped", world, reason: "unchanged since retired below min_tool_uses" };
   }
 
   const now = fsx.nowIso();
-  const existing = loadEntry("pending", session.session_id);
+  // A rewrite tells the worker there is newer work, so a scan of a session
+  // that has not changed must leave the entry alone: rewriting it while the
+  // worker reflects would make the worker reflect the same evidence again.
+  const newlyEnded = opts.ended === true && existing?.ended !== true;
+  if (existing && !newlyEnded && session.mtime_ms <= Date.parse(existing.last_stop)) {
+    return { session_id: session.session_id, status: "skipped", world, reason: "unchanged since queued" };
+  }
   const entry: QueueEntry = {
     session_id: session.session_id,
     transcript_path: session.file,
     cwd: session.cwd,
     world,
-    world_forced: opts.world !== undefined,
+    world_forced: forced,
     git_head: existing?.git_head ?? null,
     first_stop: existing?.first_stop ?? now,
     last_stop: now,
@@ -82,7 +161,198 @@ export function scanSessions(cfg: Config, opts: ScanOptions = {}): EnqueueResult
 
   for (const session of listSessions(opts.env ?? process.env)) {
     if (cutoff && session.mtime_ms < cutoff) continue;
-    out.push(enqueueSession(cfg, session, { ended: opts.ended, world: opts.world }));
+    out.push(scanOne(session.session_id, opts.world ?? "", () => enqueueSession(cfg, session, { ended: opts.ended, world: opts.world })));
+  }
+  return out;
+}
+
+export interface StoreEnqueueOptions extends EnqueueOptions {
+  /** OpenClaw's reason the transcript was unavailable at session_end. Used
+   * only when the store holds no events for the session. */
+  unavailable?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Retire a store session without a reflection. `done` (cold archived, no
+ * events) leaves a session already queued or reflected alone. `failed` (the
+ * store could not be decoded) must surface: a queued older snapshot moves to
+ * failed so the worker does not reflect a stale transcript, and a session
+ * already reflected reports an error. Must run under the session lock. */
+function retireLocked(cfg: Config, agentId: string, sessionId: string, bucket: "done" | "failed", result: string, opts: StoreEnqueueOptions): EnqueueResult {
+  // No session header was decoded, so the agent workspace stands in for the
+  // cwd, the same fallback the JSONL reader uses for a headerless session.
+  const cwd = ocPaths.workspaceDir(opts.env ?? process.env);
+  const pending = loadEntry("pending", sessionId);
+  const { world, forced } = resolveWorld(cfg, cwd, opts, [pending]);
+  if (bucket === "failed" && pending !== null) {
+    moveEntry(pending, "pending", "failed", result);
+    return { session_id: sessionId, status: "failed", world: pending.world, reason: result };
+  }
+  const prior = pending !== null ? "pending" : (["done", "failed"] as const).find((b) => loadEntry(b, sessionId) !== null);
+  if (prior !== undefined) {
+    if (bucket === "failed") return { session_id: sessionId, status: "error", world, reason: `already ${prior}, but ${result}` };
+    return { session_id: sessionId, status: "skipped", world, reason: `already ${prior}` };
+  }
+  const now = fsx.nowIso();
+  writeEntry(bucket, {
+    session_id: sessionId,
+    transcript_path: materializedFile(agentId, sessionId),
+    cwd,
+    world,
+    world_forced: forced,
+    git_head: null,
+    first_stop: now,
+    last_stop: now,
+    stops: 1,
+    ended: opts.ended === true,
+    tool_uses: 0,
+    attempts: 0,
+    result,
+  });
+  return { session_id: sessionId, status: bucket === "done" ? "skipped" : "failed", world, reason: result };
+}
+
+/** Read the store window through publishing the transcript and the queue
+ * update under the session lock, so neither a concurrent scan nor the
+ * worker's terminal move can interleave with it. */
+function enqueueWindow(cfg: Config, db: Database, agentId: string, window: StoreWindow, opts: StoreEnqueueOptions): EnqueueResult {
+  return withSessionLock(window.session_id, () => enqueueWindowLocked(cfg, db, agentId, window, opts));
+}
+
+function enqueueWindowLocked(cfg: Config, db: Database, agentId: string, window: StoreWindow, opts: StoreEnqueueOptions): EnqueueResult {
+  const sessionId = window.session_id;
+  let out;
+  try {
+    out = materializeSession(db, agentId, window);
+  } catch (err) {
+    if (err instanceof TranscriptDecodeError) return retireLocked(cfg, agentId, sessionId, "failed", err.message, opts);
+    throw err;
+  }
+  if ("skipped" in out) {
+    if (out.skipped === SKIPPED_NO_EVENTS) {
+      if (opts.unavailable === undefined) return { session_id: sessionId, status: "skipped", world: opts.world ?? "", reason: SKIPPED_NO_EVENTS };
+      return retireLocked(cfg, agentId, sessionId, "done", SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX + opts.unavailable, opts);
+    }
+    return retireLocked(cfg, agentId, sessionId, "done", out.skipped, opts);
+  }
+  return enqueueLocked(
+    cfg,
+    { agent_id: agentId, session_id: sessionId, file: out.file, cwd: out.cwd, mtime_ms: out.mtime_ms },
+    // A window the store already closed is over, whether or not the plugin
+    // saw its session_end.
+    { ended: opts.ended === true || window.ended_at !== null, world: opts.world },
+  );
+}
+
+export interface StoreStatus {
+  agent: string;
+  sessions: number;
+  queued: number;
+  error?: string;
+}
+
+/** Session and queue counts for every agent that has a SQLite store. A store
+ * that cannot be read is reported with its error, not counted as empty. */
+export function storeStatus(env: NodeJS.ProcessEnv = process.env): StoreStatus[] {
+  const dir = ocPaths.agentsDir(env);
+  if (!existsSync(dir)) return [];
+  const out: StoreStatus[] = [];
+  for (const agent of readdirSync(dir).sort()) {
+    let file: string;
+    try {
+      file = agentStoreFile(agent, env);
+    } catch {
+      continue;
+    }
+    if (!existsSync(file)) continue;
+    try {
+      const db = openChecked(agent, env);
+      try {
+        const windows = listWindows(db, 0);
+        out.push({ agent, sessions: windows.length, queued: windows.filter((w) => loadEntry("pending", w.session_id) !== null).length });
+      } finally {
+        db.close();
+      }
+    } catch (err) {
+      out.push({ agent, sessions: 0, queued: 0, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return out;
+}
+
+function openChecked(agentId: string, env: NodeJS.ProcessEnv): Database {
+  const db = openStore(agentStoreFile(agentId, env));
+  try {
+    checkSchema(db);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  return db;
+}
+
+/** Queue one session from an agent's SQLite store, read by primary key. */
+export function enqueueStoreSession(cfg: Config, agentId: string, sessionId: string, opts: StoreEnqueueOptions = {}): EnqueueResult {
+  const env = opts.env ?? process.env;
+  let db: Database;
+  try {
+    db = openChecked(agentId, env);
+  } catch (err) {
+    if (err instanceof TranscriptSchemaError) {
+      const message = err.message;
+      return withSessionLock(sessionId, () => retireLocked(cfg, agentId, sessionId, "failed", message, opts));
+    }
+    throw err;
+  }
+  try {
+    const window = db
+      .query("SELECT session_id, session_key, started_at, ended_at, status, transcript_updated_at FROM session_windows WHERE session_id = ?")
+      .get(sessionId) as StoreWindow | null;
+    if (window === null) throw new Error(`no OpenClaw session ${sessionId} in the ${agentId} store`);
+    return enqueueWindow(cfg, db, agentId, window, opts);
+  } finally {
+    db.close();
+  }
+}
+
+export interface StoreScanOptions {
+  /** Agent ids whose stores are read. Required: there is no default agent. */
+  agents: string[];
+  /** Only sessions updated within this many hours. 0 means no age limit. */
+  maxAgeHours: number;
+  world?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Queue every session in the allowlisted agents' stores updated within the
+ * window. A store that is missing or whose schema changed is one `error`
+ * result for that agent; the other agents are still scanned. */
+export function scanStore(cfg: Config, opts: StoreScanOptions): EnqueueResult[] {
+  if (opts.agents.length === 0) throw new Error("scanStore needs at least one agent id");
+  const env = opts.env ?? process.env;
+  const since = opts.maxAgeHours > 0 ? Date.now() - opts.maxAgeHours * 3_600_000 : 0;
+  const out: EnqueueResult[] = [];
+  for (const agentId of opts.agents) {
+    const file = agentStoreFile(agentId, env);
+    if (!existsSync(file)) {
+      out.push({ session_id: "", status: "error", world: opts.world ?? "", reason: `agent ${agentId}: no OpenClaw store at ${file}` });
+      continue;
+    }
+    let db: Database;
+    try {
+      db = openChecked(agentId, env);
+    } catch (err) {
+      if (!(err instanceof TranscriptSchemaError)) throw err;
+      out.push({ session_id: "", status: "error", world: opts.world ?? "", reason: `agent ${agentId}: ${err.message}` });
+      continue;
+    }
+    try {
+      for (const window of listWindows(db, since)) {
+        out.push(scanOne(window.session_id, opts.world ?? "", () => enqueueWindow(cfg, db, agentId, window, { world: opts.world, env })));
+      }
+    } finally {
+      db.close();
+    }
   }
   return out;
 }

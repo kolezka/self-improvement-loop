@@ -6,7 +6,8 @@
 // commits it on the release tag and the release branch. Locally, `make build`.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 
 export const ROOT = join(import.meta.dir, "..");
@@ -121,6 +122,68 @@ async function bundle(): Promise<void> {
   }
 }
 
+// The OpenClaw gateway plugin: a Node entry, a native Control UI module under a
+// content-hashed directory (OpenClaw captures UI assets as immutable revisions),
+// and the manifest pointing at both. `sil openclaw install` copies this tree.
+export const OPENCLAW_PLUGIN_SRC = "apps/openclaw-plugin";
+export const OPENCLAW_PLUGIN_OUT = "openclaw-plugin";
+
+async function buildOne(entry: string, target: "node" | "browser", label: string): Promise<string> {
+  const result = await Bun.build({ entrypoints: [entry], target, format: "esm", minify: false, sourcemap: "none" });
+  if (!result.success) {
+    for (const log of result.logs) console.error(String(log));
+    throw new Error(`bundle failed: ${label}`);
+  }
+  if (result.outputs.length !== 1) throw new Error(`${label}: expected one output, got ${result.outputs.length}`);
+  return await result.outputs[0]!.text();
+}
+
+export async function buildOpenclawPlugin(root: string = ROOT, outDir: string = join(DIST, OPENCLAW_PLUGIN_OUT)): Promise<void> {
+  const src = join(root, OPENCLAW_PLUGIN_SRC);
+  const entry = await buildOne(join(src, "src/index.ts"), "node", "openclaw plugin entry");
+  // The gateway runs Node: a Bun global would throw at load.
+  if (entry.includes("Bun.")) throw new Error("openclaw plugin entry contains Bun globals");
+  const ui = buildConsoleModule(root);
+  checkForbiddenModuleImports(ui, "openclaw control ui");
+  // The console's own styles live in its shadow root; this sheet only sizes the host.
+  const css = readFileSync(join(src, "src/control-ui.css"), "utf8");
+  const hash = createHash("sha256").update(ui).update("\0").update(css).digest("hex");
+  // validate wants both under dist/, the UI in its own subdirectory.
+  const uiDir = `dist/control-ui/${hash}`;
+
+  rmSync(outDir, { recursive: true, force: true });
+  mkdirSync(join(outDir, uiDir), { recursive: true });
+  writeFileSync(join(outDir, "dist/index.js"), entry);
+  writeFileSync(join(outDir, uiDir, "index.js"), ui);
+  writeFileSync(join(outDir, uiDir, "index.css"), css);
+  const manifest = JSON.parse(readFileSync(join(src, "openclaw.plugin.json"), "utf8"));
+  manifest.controlUi = { entry: `${uiDir}/index.js`, styles: [`${uiDir}/index.css`] };
+  writeFileSync(join(outDir, "openclaw.plugin.json"), JSON.stringify(manifest, null, 2) + "\n");
+  const pkg = { name: "sil-openclaw-plugin", version: manifest.version, private: true, type: "module", openclaw: { extensions: ["./dist/index.js"] } };
+  writeFileSync(join(outDir, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
+  console.log(`built dist/${OPENCLAW_PLUGIN_OUT}`);
+}
+
+// The whole sil web console as one ES module for the Control UI. Bun cannot
+// compile Svelte, so this is a Vite library build of apps/web/src/gateway.
+function buildConsoleModule(root: string): string {
+  const out = mkdtempSync(join(tmpdir(), "sil-openclaw-console-"));
+  try {
+    const proc = Bun.spawnSync(["bunx", "vite", "build", "--config", "vite.gateway.config.ts", "--logLevel", "warn"], {
+      cwd: join(root, "apps/web"),
+      env: { ...process.env, SIL_GATEWAY_OUT: out },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    if (proc.exitCode !== 0) throw new Error("openclaw console build failed");
+    const files = readdirSync(out);
+    if (files.length !== 1 || files[0] !== "index.js") throw new Error(`openclaw console build: expected only index.js, got ${files.join(", ")}`);
+    return readFileSync(join(out, "index.js"), "utf8");
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+}
+
 function buildWeb(): void {
   const webDist = join(DIST, "web");
   rmSync(webDist, { recursive: true, force: true });
@@ -133,6 +196,7 @@ function buildWeb(): void {
 if (import.meta.main) {
   mkdirSync(DIST, { recursive: true });
   await bundle();
+  await buildOpenclawPlugin();
   if (!process.argv.includes("--no-web")) buildWeb();
   writeFileSync(join(DIST, ".srchash"), sourceHash() + "\n");
   console.log("wrote dist/.srchash");

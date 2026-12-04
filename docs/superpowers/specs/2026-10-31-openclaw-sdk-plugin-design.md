@@ -263,6 +263,41 @@ this ships to Synergy, the evidence pack must pass through a redaction step with
 least the patterns the host already uses. Scope of that step is its own task in
 the plan.
 
+### 8. Skills (added 2026-12-04)
+
+The user asked (2026-12-04) for the loop to also propose and change the agent's
+skills, with the gateway as the only host. Decision (user, 2026-12-04): accepted
+skills go to the gateway's shared skill directory (`skills.load.extraDirs`, on
+Synergy `~/.openclaw/skills-live`). Workshop learned skills stay the agent's own:
+sil reads them so it does not draft duplicates, and never writes them.
+
+- Proposal and review are unchanged: the critic and curriculum stage a skill on
+  a branch of the world's target repo, a human accepts it in the console, and
+  accept is bound to `reviewed_state`. Version history and restore are the
+  target repo's git history.
+- New world field `skills_link_dir` (absolute or `~`, default null). When set,
+  `artifacts.linkInfo` links an accepted skill at `<skills_link_dir>/<pattern>`
+  instead of `<claude_config_dir>/skills/<pattern>`. `relink`, `relinkWorld`,
+  retire and stray detection go through the same function, so nothing else
+  learns about OpenClaw. A real directory at the link path is refused, as today.
+- OpenClaw treats an extra dir as a containment boundary: a symlinked skill
+  folder that resolves outside it is skipped (`reason=symlink-escape`) unless
+  its target is listed in `skills.load.allowSymlinkTargets` (docs.openclaw.ai,
+  tools/skills-config, "Symlinked skill roots"). `sil openclaw install` reports
+  whether the world's target skills dir is listed, and with `--enable` adds it
+  (backup `openclaw.json.sil-bak`, as for the plugin entry). `sil openclaw
+  status` shows the same check. The skills watcher picks up a new link on the
+  next turn; no restart.
+- New world field `skill_inventory_dirs` (absolute or `~` paths, default
+  empty). `installedArtifacts` adds `skill:<name>` for every `<dir>/<name>/SKILL.md`
+  found there, so the critic sees shared and Workshop skills and refines or
+  skips instead of drafting a duplicate. For OpenClaw: the shared dir and
+  `~/.openclaw/agents/<agentId>/agent/workshop-skills` per allowlisted agent.
+  Read only. Not used as a write target, ever.
+- Out of scope: writing Workshop learned skills, the Workshop change feed in
+  the console (SKILL-WORKSHOP.md item 3 and the review layer), PRs to
+  `synergy-brain`.
+
 ## Failure modes
 
 | Case | Result |

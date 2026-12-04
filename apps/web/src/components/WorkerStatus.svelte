@@ -1,6 +1,7 @@
 <script lang="ts">
   import { formatDuration, formatTime } from "../lib/format.ts";
-  import { normalizeCurriculum, type RunReport, type WorkerStatusData } from "../lib/worker-types.ts";
+  import { runtime } from "../lib/runtime.ts";
+  import { noRunText, normalizeCurriculum, type RunReport, type WorkerStatusData } from "../lib/worker-types.ts";
 
   let { status, compact = false }: { status: WorkerStatusData | null; compact?: boolean } = $props();
 
@@ -120,9 +121,10 @@
           </div>
         </div>
       {:else}
+        {@const empty = noRunText(runtime.gateway)}
         <div class="empty">
-          <strong>No run recorded yet.</strong>
-          Run the worker to reflect on queued sessions.
+          <strong>{empty.title}</strong>
+          {empty.detail}
         </div>
       {/if}
     </div>

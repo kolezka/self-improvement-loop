@@ -4,7 +4,7 @@
   import type { HistorySeries } from "../lib/api-types.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
   import { formatTime, plural } from "../lib/format.ts";
-  import { countEscalations, pendingTotal, reviewHint as reviewHintText, reviewLink } from "../lib/overview.ts";
+  import { countEscalations, pendingTotal, reflectionsHint as reflectionsHintText, reviewHint as reviewHintText, reviewLink, thresholdHint } from "../lib/overview.ts";
   import WorkerStatus from "../components/WorkerStatus.svelte";
   import Skeleton from "../components/Skeleton.svelte";
   import BarChart from "../components/charts/BarChart.svelte";
@@ -239,8 +239,7 @@
   }
 
   function reflectionsHint(stat: Stat): string {
-    if (stat.status !== "ok") return `Last ${REFLECTION_WINDOW} in this world`;
-    return stat.value > REFLECTION_WINDOW ? `Showing the last ${REFLECTION_WINDOW} of ${stat.value}` : `All ${stat.value} in this world`;
+    return reflectionsHintText(stat.status === "ok" ? stat.value : null, REFLECTION_WINDOW);
   }
 
   interface ProviderRow {
@@ -305,7 +304,7 @@
       <a class="stage__link" href="#/loop">
         <span class="stage__value">{@render statValue(promote)}</span>
         <span class="stage__label">Patterns ready</span>
-        <span class="stage__hint">{threshold === null ? "Threshold unknown" : `Seen ${threshold} times or more`}</span>
+        <span class="stage__hint">{thresholdHint(threshold)}</span>
       </a>
     </li>
     <li class="stage" class:is-gate={reviewTotal.status === "ok" && reviewTotal.value > 0}>
@@ -324,7 +323,7 @@
     </li>
   </ol>
   <div class="loopband__return">
-    <span>{@render statValue(lessons)} lessons queued for your next session</span>
+    <span>{@render statValue(lessons)} {lessons.status === "ok" && lessons.value === 1 ? "lesson" : "lessons"} queued for your next session</span>
   </div>
 </section>
 

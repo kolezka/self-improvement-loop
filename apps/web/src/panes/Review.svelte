@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import { call } from "../lib/api.ts";
+  import { readOnly } from "../lib/embed.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
   import { formatTime, plural } from "../lib/format.ts";
   import {
@@ -569,9 +570,11 @@
           </div>
         {/if}
         <div class="action-bar">
+          {#if !readOnly}
           <button class="primary" disabled={!canAccept} title={canAccept ? undefined : acceptDisabledReason} onclick={accept}>
             {detail.status === "retired" ? "Accept retirement" : "Accept proposal"}
           </button>
+          {/if}
           <button
             disabled={revising || reviewedState === null || target === null || detail.status === "retired"}
             title={detail.status === "retired"
@@ -583,7 +586,9 @@
           >
             Request changes
           </button>
+          {#if !readOnly}
           <button class="danger" disabled={revising || target === null} onclick={reject}>Reject proposal</button>
+          {/if}
           <button
             class="danger"
             disabled={revising || target === null || detail.live}

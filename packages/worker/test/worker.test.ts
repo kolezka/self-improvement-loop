@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
-import { AliasSemanticConfig, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
+import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
 import { closeState, openState, readRecords } from "@sil/statedb";
-import { entryPath, listQueue, loadEntry, writeEntry } from "@sil/store";
+import { entryPath, listQueue, loadEntry, setQueueCleared, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
 import {
   ABANDONED_AFTER_DAYS,
@@ -23,6 +23,9 @@ import {
 import { setSilDirs, restoreEnv, writeSampleTranscript } from "../../transcript/test/fixture.ts";
 import { sessionLock, upsertStopQueue } from "../../../apps/hook/src/queue.ts";
 import { cmdQueueRequeue } from "../../../apps/cli/src/commands/queue.ts";
+import { enqueueStoreSession } from "../../openclaw/src/queue.ts";
+import { agentStoreFile } from "../../openclaw/src/store.ts";
+import { buildStore } from "../../openclaw/test/fixtures/store.ts";
 
 let tmpDir: string;
 let savedEnv: Record<string, string | undefined>;
@@ -102,7 +105,7 @@ function world(name = "default"): World {
     remote: "none",
     rules_inject: true,
     outline: null,
-    llm_config: null, claude_config_dir: null,
+    llm_config: null, claude_config_dir: null, skills_link_dir: null, skill_inventory_dirs: [],
   };
 }
 
@@ -1197,3 +1200,92 @@ describe("ModelNotConfigured does not burn attempts", () => {
     expect(second.result).toBeNull();
   });
 });
+
+// --- the OpenClaw scan retires the row while the critic runs ---------------------
+
+describe("pending row retired to failed during the model call", () => {
+  test("the worker neither writes done nor reaps the session dir", async () => {
+    prepareEnv();
+    const entry = writePending("sess-retired", { ended: true });
+    const sessionDir = paths.sessionDir(entry.session_id);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, "transcript.jsonl"), "{}\n", "utf8");
+    // A store whose schema lost a column: enqueueStoreSession takes the
+    // retireLocked "failed" path under the real session lock.
+    const ocDir = join(tmpDir, "openclaw");
+    const storeFile = agentStoreFile("main", { OPENCLAW_CONFIG_DIR: ocDir });
+    mkdirSync(dirname(storeFile), { recursive: true });
+    buildStore(storeFile, [], { omitEventColumns: ["event_zstd"] });
+    let retired: { status: string } | null = null;
+    const chat = async (): Promise<string> => {
+      retired = enqueueStoreSession(ConfigSchema.parse({}), "main", entry.session_id, { env: { OPENCLAW_CONFIG_DIR: ocDir } });
+      return goodAnswer();
+    };
+
+    await runOnce(cfg(), { reflect: true, curriculum: false, chat });
+
+    expect(retired!.status).toBe("failed");
+    const buckets = (["pending", "done", "failed"] as const).filter((b) => loadEntry(b, entry.session_id) !== null);
+    expect(buckets).toEqual(["failed"]);
+    expect(existsSync(join(sessionDir, "transcript.jsonl"))).toBe(true);
+  });
+});
+
+// --- worker status held to one world ---------------------------------------------
+
+describe("status for one world", () => {
+  function twoWorlds(): Config {
+    return { ...cfg(), worlds: [world("alpha"), world("beta")] };
+  }
+
+  test("counts that world's rows uncapped and ignores queue.clear hiding", () => {
+    for (let i = 0; i < 230; i++) {
+      writeEntry("done", { ...doneRow(`a${i}`), world: "alpha" });
+    }
+    for (let i = 0; i < 300; i++) writeEntry("done", { ...doneRow(`b${i}`), world: "beta" });
+    writeEntry("failed", { ...doneRow("af"), world: "alpha" });
+    saveQueueCleared();
+    const own = workerStatus("alpha");
+    expect([own.pending, own.done, own.failed]).toEqual([0, 230, 1]);
+    expect(own.world).toBe("alpha");
+    expect(workerStatus().done).toBe(530);
+  });
+
+  test("returns that world's last run and a summary limited to its sessions", async () => {
+    prepareEnv();
+    const cfgTwo = twoWorlds();
+    writeEntry("pending", { ...writePending("sess-a", { ended: true, world: "alpha" }), world_forced: true });
+    writeEntry("pending", { ...writePending("sess-b", { ended: true, world: "beta" }), world_forced: true });
+    await runOnce(cfgTwo, { reflect: true, curriculum: false, chat: goodChat });
+
+    const alpha = workerStatus("alpha");
+    expect(alpha.last_run).not.toBeNull();
+    expect(alpha.last_summary!.reflected).toEqual(["sess-a"]);
+    expect(alpha.last_summary!.counts).toEqual({ reflected: 1, failed: 0, skipped: 0 });
+    const beta = workerStatus("beta");
+    expect(beta.last_summary!.reflected).toEqual(["sess-b"]);
+
+    // A later run of beta alone keeps alpha's record.
+    writeEntry("pending", { ...writePending("sess-b2", { ended: true, world: "beta" }), world_forced: true });
+    await runOnce(cfgTwo, { reflect: true, curriculum: false, chat: goodChat, worldName: "beta" });
+    expect(workerStatus("alpha").last_summary!.reflected).toEqual(["sess-a"]);
+    expect(workerStatus("beta").last_summary!.reflected).toEqual(["sess-b2"]);
+  });
+
+  test("a world with no run on record has no last run", () => {
+    const none = workerStatus("alpha");
+    expect([none.last_run, none.last_summary]).toEqual([null, null]);
+  });
+});
+
+function doneRow(sessionId: string): QueueEntry {
+  return {
+    session_id: sessionId, transcript_path: "/tmp/t.jsonl", cwd: "/tmp", world: "default", git_head: null,
+    first_stop: "2026-01-01T00:00:00.000Z", last_stop: "2026-01-01T00:00:00.000Z", stops: 1, ended: true, tool_uses: 1, attempts: 0, result: "recorded",
+  };
+}
+
+function saveQueueCleared(): void {
+  setQueueCleared("done", "2027-01-01T00:00:00.000Z");
+  setQueueCleared("failed", "2027-01-01T00:00:00.000Z");
+}

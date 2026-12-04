@@ -6,7 +6,7 @@
 // until a human re-routes or splits it, so it always needs a human too.
 
 import { describe, expect, test } from "bun:test";
-import { countEscalations, pendingTotal, resolvedPendingCount, reviewHint, reviewLink } from "../src/lib/overview.ts";
+import { countEscalations, pendingTotal, reflectionsHint, resolvedPendingCount, reviewHint, reviewLink, thresholdHint } from "../src/lib/overview.ts";
 
 describe("countEscalations", () => {
   test("counts only the escalate actions", () => {
@@ -91,5 +91,20 @@ describe("resolvedPendingCount", () => {
 
   test("zero and zero is zero, not null", () => {
     expect(resolvedPendingCount([], [])).toBe(0);
+  });
+});
+
+describe("stage hints", () => {
+  test("the threshold hint is singular for 1", () => {
+    expect(thresholdHint(1)).toBe("Seen once or more");
+    expect(thresholdHint(3)).toBe("Seen 3 times or more");
+    expect(thresholdHint(null)).toBe("Threshold unknown");
+  });
+
+  test("the reflections hint never reads All 1", () => {
+    expect(reflectionsHint(1, 50)).toBe("The only one in this world");
+    expect(reflectionsHint(4, 50)).toBe("All 4 in this world");
+    expect(reflectionsHint(80, 50)).toBe("Showing the last 50 of 80");
+    expect(reflectionsHint(null, 50)).toBe("Last 50 in this world");
   });
 });

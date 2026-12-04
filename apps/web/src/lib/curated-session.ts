@@ -7,6 +7,7 @@ import { encodeLessonKey, type CaptureSource, type LessonKey, type LessonScope, 
 import type { CuratedLessonDetail, ProjectChoice, ProjectDescriptor } from "@sil/core/curation-read";
 import type { CurationRevision } from "@sil/core/lesson-curation";
 import * as cl from "./curated-lessons.ts";
+import { isEmbedded } from "./embed.ts";
 
 export type Filter = "saved" | "inbox" | "archived" | "important";
 type Readback = { kind: "capture" | "edit" | "important" | "acknowledge-source" | "purge"; value?: boolean };
@@ -849,8 +850,17 @@ export class CuratedSession {
     return { world: this.world, projectId: project.id, root: choice.root };
   }
 
+  // Refused before the controller records a pending edit: it has no way to
+  // cancel one, so a refusal after that would leave the edit pending forever.
+  #refuseEmbedded(): boolean {
+    if (!isEmbedded()) return false;
+    this.#toast("This console is read only inside the gateway. Open the standalone review page to make changes.", "error");
+    return true;
+  }
+
   async submit(intent: LessonIntent): Promise<void> {
     if (this.view.block !== null) return;
+    if (this.#refuseEmbedded()) return;
     const requestId = cl.newRequestId();
     const mode = this.#controller.state.mode;
     this.#controller.dispatch({ type: "submit", requestId, intent });
@@ -861,6 +871,7 @@ export class CuratedSession {
   }
 
   async #send(requestId: string, readback: Readback | null): Promise<void> {
+    if (this.#refuseEmbedded()) return;
     const c = this.#controller;
     let attempt;
     try {

@@ -26,6 +26,12 @@ export const HOOK_SNAPSHOT = "hook-config.json";
 // a host that re-scans its own sessions (OpenClaw) may queue it again.
 export const SKIPPED_BELOW_MIN_TOOL_USES = "skipped: below min_tool_uses";
 
+// OpenClaw store sessions retired without a reflection. Cold-archived sessions
+// left transcript_events and are not read in v1. Unavailable carries the reason
+// OpenClaw gave at session_end; a later scan that finds events queues it again.
+export const SKIPPED_COLD_ARCHIVED = "skipped: transcript cold-archived";
+export const SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX = "skipped: transcript unavailable: ";
+
 // A pending entry's `result` prefix when the worker hit ModelNotConfigured:
 // never a terminal state (the entry stays in queue/pending, attempts
 // unchanged), so `sil status` greps for this prefix to tell the operator why

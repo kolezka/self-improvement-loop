@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AliasSemanticConfig, fsx, SECTIONS, World as WorldSchema, type Config, type LlmConfig, type QueueEntry, type World } from "@sil/core";
+import { AliasSemanticConfig, fsx, SECTIONS, StateReadError, World as WorldSchema, type Config, type LlmConfig, type QueueEntry, type World } from "@sil/core";
 import { listLessons, listReflections, writeReflection } from "@sil/store";
 import type { ChatMessage } from "@sil/providers";
 import { closeState, readRecords } from "@sil/statedb";
@@ -77,7 +77,7 @@ function world(name = "default"): World {
     remote: "none",
     rules_inject: true,
     outline: null,
-    llm_config: null, claude_config_dir: null,
+    llm_config: null, claude_config_dir: null, skills_link_dir: null, skill_inventory_dirs: [],
   };
 }
 
@@ -365,6 +365,48 @@ describe("reflectSession record false path", () => {
 
 // --- no env vars or transcript_path reach the model -------------------------
 
+describe("reflectSession redaction configuration", () => {
+  test("redacts configured secrets before sending transcript evidence to the model", async () => {
+    const prior = process.env["SIL_REDACTION_PATTERNS"];
+    const file = join(tmpDir, "patterns.json");
+    writeFileSync(file, JSON.stringify([["anthropic_key", "sk-ant-[a-z0-9]+", "g"]]));
+    process.env["SIL_REDACTION_PATTERNS"] = file;
+    const e = entry();
+    writeFileSync(e.transcript_path, JSON.stringify({ type: "user", sessionId: e.session_id,
+      message: { role: "user", content: "Check sk-ant-example123 now" } }) + "\n");
+    let captured: ChatMessage[] = [];
+    const w = world();
+    try {
+      await reflectSession(e, { cfg: cfg(w), world: w, llm: llm(), chat: async (_role, messages) => {
+        captured = messages;
+        return JSON.stringify({ record: false });
+      } });
+      expect(JSON.stringify(captured)).toContain("Check <REDACTED:anthropic_key> now");
+      expect(JSON.stringify(captured)).not.toContain("sk-ant-example123");
+    } finally {
+      if (prior === undefined) delete process.env["SIL_REDACTION_PATTERNS"];
+      else process.env["SIL_REDACTION_PATTERNS"] = prior;
+    }
+  });
+
+  test("rejects an unreadable pattern file before calling the model", async () => {
+    const prior = process.env["SIL_REDACTION_PATTERNS"];
+    process.env["SIL_REDACTION_PATTERNS"] = join(tmpDir, "missing-patterns.json");
+    let called = false;
+    const w = world();
+    try {
+      await expect(reflectSession(entry(), { cfg: cfg(w), world: w, llm: llm(), chat: async () => {
+        called = true;
+        return JSON.stringify({ record: false });
+      } })).rejects.toMatchObject({ name: "RedactionConfigError" });
+      expect(called).toBe(false);
+    } finally {
+      if (prior === undefined) delete process.env["SIL_REDACTION_PATTERNS"];
+      else process.env["SIL_REDACTION_PATTERNS"] = prior;
+    }
+  });
+});
+
 describe("reflectSession never leaks secrets", () => {
   test("no env var value or transcript_path in any message", async () => {
     process.env["LITELLM_API_KEY"] = "sk-sentinel-value-should-not-leak";
@@ -522,6 +564,60 @@ describe("installedArtifacts", () => {
     const refs = installedArtifacts(w, c);
     expect(refs).toContain("skill:drafted");
     expect(refs.some((r) => r.startsWith("none:"))).toBe(false);
+  });
+});
+
+describe("installedArtifacts skill_inventory_dirs", () => {
+  function inventory(): string {
+    const dir = mkdtempSync(join(tmpdir(), "sil-inventory-"));
+    mkdirSync(join(dir, "shared-skill"), { recursive: true });
+    writeFileSync(join(dir, "shared-skill", "SKILL.md"), "---\nname: shared-skill\n---\n", "utf8");
+    mkdirSync(join(dir, "no-skill-md"), { recursive: true });
+    writeFileSync(join(dir, "no-skill-md", "README.md"), "not a skill\n", "utf8");
+    writeFileSync(join(dir, "loose-file.md"), "not a skill\n", "utf8");
+    return dir;
+  }
+
+  test("a skill found only in an inventory dir is listed; a dir without SKILL.md is not", () => {
+    const dir = inventory();
+    try {
+      const w = { ...world(), skill_inventory_dirs: [dir, join(dir, "missing")] };
+      for (const strict of [false, true]) {
+        const refs = installedArtifacts(w, cfg(w), { strict });
+        expect(refs).toContain("skill:shared-skill");
+        expect(refs).not.toContain("skill:no-skill-md");
+        expect(refs).not.toContain("skill:loose-file.md");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("inventory does not report an unreadable SKILL.md", () => {
+    const dir = inventory();
+    const file = join(dir, "shared-skill", "SKILL.md");
+    chmodSync(file, 0o000);
+    try {
+      const w = { ...world(), skill_inventory_dirs: [dir] };
+      expect(installedArtifacts(w, cfg(w))).not.toContain("skill:shared-skill");
+      expect(() => installedArtifacts(w, cfg(w), { strict: true })).toThrow(StateReadError);
+    } finally {
+      chmodSync(file, 0o644);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an unreadable inventory dir raises when strict and contributes nothing when tolerant", () => {
+    const dir = inventory();
+    chmodSync(dir, 0o000);
+    try {
+      const w = { ...world(), skill_inventory_dirs: [dir] };
+      expect(installedArtifacts(w, cfg(w))).not.toContain("skill:shared-skill");
+      expect(() => installedArtifacts(w, cfg(w), { strict: true })).toThrow(StateReadError);
+    } finally {
+      chmodSync(dir, 0o755);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

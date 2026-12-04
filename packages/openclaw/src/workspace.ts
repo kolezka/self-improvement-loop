@@ -8,7 +8,7 @@
 // block and OpenClaw injects it for free.
 
 import { join } from "node:path";
-import { RULE_END, RULE_START, fsx, targetRoot, type World } from "@sil/core";
+import { RULE_END, RULE_START, StateReadError, fsx, targetRoot, type World } from "@sil/core";
 import { listLessons, markDelivered } from "@sil/store";
 
 export const BLOCK_START = "<!--sil:start-->";
@@ -42,11 +42,21 @@ export interface SyncResult {
 export function rulesText(world: World): string {
   if (!world.rules_inject) return "";
   const path = join(targetRoot(world), world.layout.rules_file);
-  const text = fsx.readTextOr(path, "");
+  // Only a missing file means no rules. Any other read error must fail the
+  // run: an empty result would replace the delivered rules with none.
+  const text = readOrThrow(path) ?? "";
   const start = text.indexOf(RULE_START);
   const end = text.indexOf(RULE_END);
   if (start === -1 || end === -1 || end < start) return "";
   return text.slice(start + RULE_START.length, end).trim();
+}
+
+function readOrThrow(path: string): string | null {
+  try {
+    return fsx.readTextIfPresent(path);
+  } catch (err) {
+    throw new StateReadError(`cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 function lessonLine(pattern: string, text: string): string {
@@ -79,7 +89,7 @@ export function applyBlock(text: string, block: string): string {
 
 /** A rules file long enough to blow the bootstrap budget on its own is cut,
  * so lessons still have room and OpenClaw does not truncate the whole file. */
-function fitRules(worldName: string, rules: string, maxChars: number): string {
+export function fitRules(worldName: string, rules: string, maxChars: number): string {
   const suffix = "\n(rules trimmed by sil)";
   let out = rules;
   while (out && renderBlock(worldName, out, []).length > maxChars) {
@@ -119,7 +129,9 @@ export function syncWorkspace(world: World, opts: SyncOptions): SyncResult {
     return { path, lessons: delivered, rules: rules.length > 0, block, written: false };
   }
 
-  const current = fsx.readTextOr(path, "");
+  // An unreadable bootstrap file read as empty would be overwritten with
+  // only the block, losing the user's own content.
+  const current = readOrThrow(path) ?? "";
   fsx.atomicWrite(path, applyBlock(current, block));
   for (const id of delivered) markDelivered(world.name, id);
 

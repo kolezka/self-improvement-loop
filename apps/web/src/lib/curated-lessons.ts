@@ -10,6 +10,7 @@ import { CurationError, UUID_RE, decodeLessonKey, encodeLessonKey, type LessonKe
 import { encodeCurationMutationRequest, curationOpFor, type PreparedCurationMutation } from "@sil/core/lesson-curation-wire";
 import type { LessonAttemptOutcome, LessonAttemptSuccess, LessonEditorSnapshot } from "@sil/core/lesson-curation-ui";
 import { uuid } from "./uuid.ts";
+import { assertWritable } from "./embed.ts";
 
 /** Same budget as the control transport. Bounds waiting, never server work. */
 export const MUTATION_TIMEOUT_MS = 10_000;
@@ -116,11 +117,13 @@ export interface MutationDeps {
 export type MutationCompletion = { completion: LessonAttemptOutcome | LessonAttemptSuccess; conflictRevision: number | null };
 
 /**
- * Sends one prepared mutation through the guarded route. Never throws. Only a
+ * Sends one prepared mutation through the guarded route. Read-only mode throws
+ * before sending; all other outcomes are returned. Only a
  * decoded success carries a store; only the closed refusal set is refused;
  * anything else, including a timeout, is unknown and never a cancellation.
  */
 export async function sendCurationMutation(prepared: PreparedCurationMutation, project: ProjectDescriptor | null, deps: MutationDeps): Promise<MutationCompletion> {
+  assertWritable("POST");
   const requestId = prepared.mutation.requestId;
   let body: string;
   let op: string | undefined;

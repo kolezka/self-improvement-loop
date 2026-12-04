@@ -37,6 +37,9 @@ export const OutlineExport = z.object({
 });
 export type OutlineExport = z.infer<typeof OutlineExport>;
 
+// A relative path would resolve against whichever cwd reads the config.
+const homeOrAbsolute = (p: string): boolean => p.startsWith("/") || p === "~" || p.startsWith("~/");
+
 export const World = z.object({
   name: z.string().regex(WORLD_NAME_RE),
   llm: z.enum(["local", "cloud"]).default("cloud"),
@@ -55,14 +58,20 @@ export const World = z.object({
   closed_patterns: z.array(slug).optional(),
   outline: OutlineExport.nullable().default(null),
   llm_config: z.string().nullable().default(null),
-  // Claude config dir this world's skills and agents link into. Null keeps the
+  // Claude config dir for this world's agents and default skills. Null keeps the
   // env (CLAUDE_CONFIG_DIR, else ~/.claude) of whichever process links them.
   // Absolute or ~ only: a relative path would resolve against cwd.
   claude_config_dir: z
     .string()
-    .refine((p) => p.startsWith("/") || p === "~" || p.startsWith("~/"), "must be absolute or start with ~/")
+    .refine(homeOrAbsolute, "must be absolute or start with ~/")
     .nullable()
     .default(null),
+  // Where accepted skills link instead of <claude config dir>/skills, e.g. an
+  // OpenClaw gateway's shared skill dir. Absent or null keeps the Claude dir.
+  skills_link_dir: z.string().refine(homeOrAbsolute, "must be absolute or start with ~/").nullable().default(null),
+  // Skill dirs the critic reads so it refines instead of drafting a duplicate.
+  // Read only: never a link or write target.
+  skill_inventory_dirs: z.array(z.string().refine(homeOrAbsolute, "must be absolute or start with ~/")).default([]),
 });
 export type World = z.infer<typeof World>;
 
@@ -256,7 +265,12 @@ export const ReflectRunEvent = z.object({
 });
 export type ReflectRunEvent = z.infer<typeof ReflectRunEvent>;
 
-export const ARTIFACT_REF_RE = /^(skill|hook|rule|agent):[a-z0-9]+(?:-[a-z0-9]+)*$/;
+/** `<type>:<name>`. The name is one or more segments joined by ":" (a plugin
+ * artifact is `kit:fresh`, a hook is named by event and matcher), with an
+ * optional `#<n>` for a duplicate hook group. Bounded, no "/", no "..", no
+ * whitespace: the ref is a stream key, never a path. */
+export const ARTIFACT_REF_MAX = 200;
+export const ARTIFACT_REF_RE = /^(?=.{1,200}$)(?!.*\.\.)(skill|hook|rule|agent):[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)*(?:#[1-9][0-9]{0,3})?$/;
 
 export const HumanFeedback = z.object({
   ts: isoTs,

@@ -4,8 +4,10 @@
   import { onMount, tick } from "svelte";
   import type { CaptureSource, LessonView } from "@sil/core/lesson-curation";
   import { authHeaders } from "../lib/api.ts";
+  import { readOnly } from "../lib/embed.ts";
   import { uuid } from "../lib/uuid.ts";
   import { appState, leaveGuards, toast } from "../lib/state.svelte.ts";
+  import { runtime } from "../lib/runtime.ts";
   import * as cl from "../lib/curated-lessons.ts";
   import { CuratedSession, errorText, sameKey, sameProject, type SessionView } from "../lib/curated-session.ts";
 
@@ -13,9 +15,9 @@
   const world = appState.world;
   const session = new CuratedSession({
     world,
-    fetch: ((input, init) => window.fetch(input, init)) as typeof fetch,
+    fetch: ((input, init) => runtime.fetch(input, init)) as typeof fetch,
     headers: authHeaders,
-    base: window.location.href,
+    base: runtime.base(),
     storage: () => window.sessionStorage,
     hash: () => window.location.hash,
     replaceHash: (hash) => history.replaceState(null, "", hash),
@@ -293,9 +295,11 @@
     {/if}
 
     <div class="actions">
+      {#if !readOnly}
       <button class="primary" onclick={startCapture} disabled={v.project === null || session.binding === null || (selectedChoice !== null && selectedChoice.scope.project.kind === "project" && selectedChoice.root === null)}>
         New lesson
       </button>
+      {/if}
       <button onclick={() => void session.refresh()} disabled={v.project === null && v.block === null}>Refresh</button>
       {#if v.listLoading}<span class="muted" aria-live="polite">Loading</span>{/if}
     </div>
@@ -377,7 +381,7 @@
         {#if editor.phase === "unknown" && editor.pending}
           <div class="actions">
             <button onclick={() => void act(() => session.checkOutcome())}>Check outcome</button>
-            {#if v.canRetry}<button onclick={() => void act(() => session.retry())}>Retry same request</button>{/if}
+            {#if v.canRetry && !readOnly}<button onclick={() => void act(() => session.retry())}>Retry same request</button>{/if}
           </div>
         {/if}
 
@@ -393,6 +397,7 @@
               bind:this={editorTextarea}
               value={editor.draft.text}
               oninput={(e) => session.editText(e.currentTarget.value)}
+              readonly={readOnly}
               disabled={editor.pending !== null}
             ></textarea>
           </div>
@@ -417,6 +422,7 @@
               <button class="small" onclick={rebase} disabled={editor.pending !== null}>Edit on top of the current version</button>
             </div>
           {/if}
+          {#if !readOnly}
           <div class="actions">
             <button class="primary" onclick={() => void act(() => session.submit({ kind: "save" }))} disabled={editor.pending !== null || !v.dirty}>Save</button>
             <button onclick={() => session.cancelEdit()} disabled={editor.pending !== null}>Cancel</button>
@@ -427,6 +433,7 @@
               <button class="danger" onclick={() => (purgeConfirm = true)} disabled={editor.pending !== null}>Purge</button>
             {/if}
           </div>
+          {/if}
           {#if purgeConfirm && loaded}
             <div class="notice error" role="alertdialog" aria-labelledby="curated-purge-text">
               <p id="curated-purge-text">
@@ -474,7 +481,7 @@
           {:else if v.extras.provenance.kind === "existing_lesson"}
             <p class="warn-text">The delivery source is {v.extras.provenance.problem === "missing" ? "gone" : "unreadable"}. The saved wording is kept.</p>
           {/if}
-          {#if loaded.sourceStatus === "changed" && loaded.sourceDigest}
+          {#if !readOnly && loaded.sourceStatus === "changed" && loaded.sourceDigest}
             <div class="actions"><button onclick={() => void act(() => session.submit({ kind: "acknowledge-source", digest: loaded!.sourceDigest! }))} disabled={editor.pending !== null}>Accept the current source</button></div>
           {/if}
           {#if loaded.relatedPattern}

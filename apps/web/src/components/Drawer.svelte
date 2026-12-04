@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, type Snippet } from "svelte";
+  import { runtime } from "../lib/runtime.ts";
 
   interface Props {
     open: boolean;
@@ -23,9 +24,10 @@
   // animation, which makes it a stacking context. A `position: fixed`
   // drawer nested inside it stays trapped under that context no matter how
   // high its own z-index goes, so the top bar (a sibling stacking context)
-  // paints over it. Move the drawer to `body` so it stacks at the page root.
+  // paints over it. Move the drawer to the overlay root (`body`, or the shadow
+  // root's top layer in the gateway) so it stacks at the page root.
   function portal(node: HTMLElement) {
-    document.body.appendChild(node);
+    runtime.overlayRoot().appendChild(node);
     return {
       destroy() {
         node.remove();

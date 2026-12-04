@@ -1,3 +1,6 @@
+import { assertWritable } from "./embed.ts";
+import { runtime } from "./runtime.ts";
+
 // Talks to the ops registry over /api/<area>/<verb>. The token lives in the
 // URL fragment (never sent to a server, never logged), mirrored into
 // sessionStorage so a reload does not lose it.
@@ -17,7 +20,8 @@ let opsMeta: Map<string, OpMeta> | null = null;
 /** Headers every /api request needs; the server guard refuses anything else. */
 export function authHeaders(): Record<string, string> {
   // A pane's onMount can run before App's, which is where captureToken lives.
-  if (!token) captureToken();
+  // In the gateway the plugin holds the token; the page is the host's.
+  if (!token && !runtime.gateway) captureToken();
   return { "X-SIL-Local": "1", "X-SIL-Token": token };
 }
 
@@ -35,8 +39,10 @@ export function tokenFromFragment(fragment: string): string {
 
 /** Reads the token from the URL fragment on first load, or from
  * sessionStorage on a reload. Strips the fragment from the visible URL so
- * the token never lingers in browser history. */
+ * the token never lingers in browser history. Inside the gateway the URL,
+ * storage and history are the Control UI's, so it touches none of them. */
 export function captureToken(): string {
+  if (runtime.gateway) return "";
   const fromHash = tokenFromFragment(window.location.hash);
   if (fromHash) {
     token = fromHash;
@@ -73,6 +79,7 @@ export function reloadForBuild(build: string | null): void {
 /** Take the cache-busting param back out of the visible URL, so a copied link
  * is the plain one again. */
 export function dropReloadParam(): void {
+  if (runtime.gateway) return;
   const url = new URL(window.location.href);
   if (!url.searchParams.has(RELOAD_PARAM)) return;
   url.searchParams.delete(RELOAD_PARAM);
@@ -81,7 +88,7 @@ export function dropReloadParam(): void {
 
 async function loadOpsMeta(): Promise<Map<string, OpMeta>> {
   if (opsMeta) return opsMeta;
-  const res = await fetch(apiUrl("api/ops"), {
+  const res = await runtime.fetch(apiUrl("api/ops"), {
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(`could not load /api/ops: HTTP ${res.status}`);
@@ -94,7 +101,7 @@ async function loadOpsMeta(): Promise<Map<string, OpMeta>> {
  * also works below a path prefix (the DeepSeek Harness tab serves it under
  * /self-improvement-loop/). Paths here carry no leading slash. */
 export function apiUrl(path: string): URL {
-  return new URL(path, window.location.href);
+  return new URL(path, runtime.base());
 }
 
 function pathFor(name: string): string {
@@ -120,9 +127,10 @@ export async function call(name: string, payload: Record<string, unknown> = {}):
     for (const [k, v] of Object.entries(payload)) {
       if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
     }
-    res = await fetch(url, { headers });
+    res = await runtime.fetch(url, { headers });
   } else {
-    res = await fetch(apiUrl(pathFor(name)), {
+    assertWritable("POST");
+    res = await runtime.fetch(apiUrl(pathFor(name)), {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify(payload),

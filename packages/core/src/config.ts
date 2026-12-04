@@ -88,11 +88,15 @@ export function targetRoot(world: World): string {
   return paths.expandHome(world.target ?? paths.defaultTarget(world.name));
 }
 
-/** The Claude config dir a world's skills and agents link into. Every link
- * location for a world goes through here, so the answer depends on the world,
- * not on the env of the process that accepts or verifies an artifact. */
+/** The Claude config dir for a world's agents and default skills. */
 export function worldClaudeConfigDir(world: Pick<World, "claude_config_dir">): string {
   return world.claude_config_dir ? paths.expandHome(world.claude_config_dir) : paths.claudeConfigDir();
+}
+
+/** Where a world's accepted skills link: `skills_link_dir` when set (an
+ * OpenClaw gateway's shared skill dir), else `<claude config dir>/skills`. */
+export function worldSkillsLinkDir(world: Pick<World, "claude_config_dir" | "skills_link_dir">): string {
+  return world.skills_link_dir ? paths.expandHome(world.skills_link_dir) : join(worldClaudeConfigDir(world), "skills");
 }
 
 export function ledgerPath(world: World): string {

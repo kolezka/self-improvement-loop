@@ -6,6 +6,7 @@ import { redactSecrets, redactSecretsDeep } from "@sil/core/redact";
 import { adaptOpenclawRecords, isOpenclawRecord } from "./openclaw.ts";
 
 export { adaptOpenclawRecords, isOpenclawRecord } from "./openclaw.ts";
+export { loadRedactionPatterns, redactEvidencePack, redactText, RedactionConfigError, type RedactionPattern } from "./redact.ts";
 
 export interface ToolCall { name: string; summary: string; is_error: boolean }
 export interface BashCall { command: string; is_error: boolean; tail: string }

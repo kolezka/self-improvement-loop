@@ -2,9 +2,12 @@
   import type { Component } from "svelte";
   import { onMount, tick } from "svelte";
   import { captureToken, call, dropReloadParam, reloadForBuild } from "./lib/api.ts";
+  import { readOnly, reviewHref } from "./lib/embed.ts";
+  import { runtime } from "./lib/runtime.ts";
   import { appState, leaveGuards, toast } from "./lib/state.svelte.ts";
   import { applyTheme, loadThemeMode, saveThemeMode, THEME_MODES, watchSystemTheme, type ThemeMode } from "./lib/theme.ts";
   import { resolvedPendingCount } from "./lib/overview.ts";
+  import { worldsBlurb } from "./lib/loop.ts";
   import { finishPoll, INITIAL_FORCE_POLL_STATE, requestPoll, type ForcePollState } from "./lib/poll.ts";
   import Icon, { type IconName } from "./components/Icon.svelte";
   import Toast from "./components/Toast.svelte";
@@ -34,7 +37,7 @@
     artifacts: { title: "Artifacts", blurb: "Promoted skills, hooks, rules and agents, with how they perform.", component: Artifacts },
     loop: { title: "Loop", blurb: "Run the worker or the curriculum, and read the dry-run plan first.", component: Loop },
     models: { title: "Models", blurb: "Endpoints and the model each role calls. Keys stay in your environment.", component: Models },
-    worlds: { title: "Worlds", blurb: "Edit config.yaml and the pattern aliases for this world.", component: Worlds },
+    worlds: { title: "Worlds", blurb: worldsBlurb(runtime.gateway), component: Worlds },
     logs: { title: "Logs", blurb: "Live tail of the hook, worker, web and curriculum logs.", component: Logs },
   };
 
@@ -239,18 +242,22 @@
   }
 
   onMount(() => {
-    captureToken();
-    dropReloadParam();
+    // In the OpenClaw gateway the plugin holds the token and the bundle is the
+    // gateway's, so there is no token to capture and no build to reload.
+    if (!runtime.gateway) {
+      captureToken();
+      dropReloadParam();
+    }
     window.addEventListener("hashchange", onHashChange);
     loadWorlds().then(() => refreshStatus(true));
-    checkBuild();
+    if (!runtime.gateway) checkBuild();
     const stopThemeWatch = watchSystemTheme(() => applyTheme(themeMode));
     // Growing past the overlay width must not leave the page inert.
     const wide = matchMedia("(min-width: 45.0625rem)");
     const onWide = () => wide.matches && (navOpen = false);
     wide.addEventListener("change", onWide);
     const timer = setInterval(refreshStatus, STATUS_INTERVAL_MS);
-    const buildTimer = setInterval(checkBuild, BUILD_INTERVAL_MS);
+    const buildTimer = runtime.gateway ? undefined : setInterval(checkBuild, BUILD_INTERVAL_MS);
     return () => {
       window.removeEventListener("hashchange", onHashChange);
       stopThemeWatch();
@@ -361,6 +368,7 @@
         <strong>{pane.title}</strong>
       </p>
       <div class="topbar__tools">
+        {#if readOnly && !runtime.gateway}<a href={reviewHref(window.location)} target="_blank" rel="noopener">Open review</a>{/if}
         {#if serverStale}
           <span class="chip warn" title="A reload cannot fix this: the process runs the bundle it started with. Restart `sil web`.">Server older than build</span>
         {/if}
@@ -370,7 +378,9 @@
             <option value={name}>{name}</option>
           {/each}
         </select>
-        {#if newBuild}
+        {#if runtime.gateway}
+          <!-- The gateway serves this bundle; reloading the page cannot pick up a new one. -->
+        {:else if newBuild}
           <button class="primary small" title="A newer plugin build is on disk. Reload to run it." onclick={() => reloadForBuild(diskBuild)}>
             <Icon name="reload" size={13} />New build: reload
           </button>

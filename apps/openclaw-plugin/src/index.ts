@@ -1,0 +1,136 @@
+// OpenClaw gateway entry. Hooks queue finished sessions, count skill reads and
+// deliver rules and lessons; session actions back the native review page.
+// Hooks never wait on sil: every call is a detached `sil` process.
+import { ACTIONS, type ActionId, PLUGIN_ID } from "./contract.ts";
+import { createDeliveryReader } from "./delivery.ts";
+import { type ActionResult, createSilProxy } from "./review.ts";
+import { loadSettings, type Settings } from "./settings.ts";
+import { runSil } from "./spawn.ts";
+
+// The bundle runs from <plugin>/dist/index.js; the installer writes the config at the root.
+const CONFIG_FILE = new URL("../sil-config.json", import.meta.url);
+// Any <dir>/<name>/SKILL.md: extraDirs such as skills-live are named freely.
+const SKILL_PATH = /(?:^|\/)([A-Za-z0-9][A-Za-z0-9._-]*)\/SKILL\.md$/;
+const SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/;
+const MAX_SEEN = 10000;
+
+type Warn = (message: string) => void;
+type HookContext = { agentId?: string; sessionId?: string; sessionKey?: string; endedTranscript?: { available?: boolean; reason?: string } };
+type Hook = (event: any, ctx: HookContext) => unknown;
+
+interface SessionAction {
+  id: string;
+  description: string;
+  schema: unknown;
+  requiredScopes: string[];
+  handler: (request: { payload?: unknown }) => Promise<ActionResult>;
+}
+
+export interface PluginApi {
+  pluginConfig?: unknown;
+  logger?: { warn?: (message: string) => void };
+  on: (hook: string, handler: Hook) => void;
+  registerSessionAction?: (action: SessionAction) => void;
+  session?: { controls?: { registerSessionAction?: (action: SessionAction) => void } };
+}
+
+const validSession = (value: unknown): value is string => typeof value === "string" && SESSION_ID.test(value);
+
+function registerHooks(api: PluginApi, settings: Settings, warn: Warn): void {
+  const { sil, world } = settings;
+  if (!sil || !world || settings.agents.size === 0) {
+    warn("sil hooks disabled: configure sil, world, and the agents allowlist");
+    return;
+  }
+  if (!settings.cacheFile) warn("sil prompt delivery disabled: configure cacheFile");
+  const readDelivery = createDeliveryReader(warn);
+  const seen = new Set<string>();
+  const protect = (hook: string, handler: Hook): Hook => (event, ctx) => {
+    try {
+      if (settings.agents.has(ctx?.agentId ?? "")) return handler(event, ctx);
+    } catch (err) {
+      warn(`sil ${hook} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  api.on("session_end", protect("session_end", (event, ctx) => {
+    const session = event?.sessionId;
+    if (!validSession(session)) return;
+    // The plugin's world, not the cwd's: a gateway session's cwd is the agent
+    // workspace, which only the catch-all world owns.
+    const args = ["openclaw", "enqueue", "--session", session, "--agent", ctx.agentId!, "--world", world, "--ended"];
+    if (ctx.endedTranscript?.available === false) args.push("--unavailable", ctx.endedTranscript.reason || "transcript unavailable");
+    runSil(sil, args, warn);
+  }));
+
+  api.on("after_tool_call", protect("after_tool_call", (event, ctx) => {
+    if (event?.error || event?.toolName !== "read" || typeof event.params?.path !== "string") return;
+    const skill = SKILL_PATH.exec(event.params.path)?.[1];
+    const session = ctx.sessionId ?? ctx.sessionKey;
+    if (!skill || !validSession(session)) return;
+    runSil(sil, ["openclaw", "usage", "--world", world, "--session", session, "--skill", skill], warn);
+  }));
+
+  api.on("before_prompt_build", protect("before_prompt_build", (event, ctx) => {
+    if (!settings.cacheFile) return;
+    const { lessonIds, ...contribution } = readDelivery(settings.cacheFile, world);
+    const session = ctx.sessionId ?? event?.sessionId;
+    if (validSession(session)) {
+      // Per lesson: a long session sees lessons added to the cache later, and
+      // a failed count is released so the next turn tries again.
+      const keys = lessonIds.map((lesson) => `${session}\0${lesson}`).filter((key) => !seen.has(key));
+      if (keys.length > 0) {
+        for (const key of keys) seen.add(key);
+        while (seen.size > MAX_SEEN) seen.delete(seen.values().next().value!);
+        const fresh = keys.map((key) => key.slice(session.length + 1));
+        runSil(sil, ["openclaw", "delivered", "--world", world, "--session", session, "--lessons", fresh.join(",")], warn,
+          () => { for (const key of keys) seen.delete(key); });
+      }
+    }
+    if (contribution.appendSystemContext || contribution.prependContext) return contribution;
+  }));
+}
+
+function registerConsole(api: PluginApi, settings: Settings, warn: Warn, fetchImpl: typeof fetch): void {
+  const controls = api.session?.controls;
+  // 2026.11 moved this under session.controls; 2026.10 has it on the api.
+  const register = controls?.registerSessionAction?.bind(controls) ?? api.registerSessionAction?.bind(api);
+  if (!register) {
+    warn("sil console page disabled: this OpenClaw has no registerSessionAction");
+    return;
+  }
+  if (!settings.world || !settings.webPort || !settings.tokenFile) warn("sil console page disabled: configure world, webPort, and tokenFile");
+  const proxy = createSilProxy(settings, fetchImpl);
+  for (const id of Object.keys(ACTIONS) as ActionId[]) {
+    const action = ACTIONS[id];
+    register({
+      id,
+      description: action.description,
+      schema: action.schema,
+      requiredScopes: [action.scope],
+      handler: async ({ payload }) => {
+        try {
+          return await proxy.call(id, (payload ?? {}) as Record<string, unknown>);
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+    });
+  }
+}
+
+export function createPlugin(options: { configFile?: URL | string; fetch?: typeof fetch } = {}) {
+  return {
+    id: PLUGIN_ID,
+    name: "Self-improvement loop",
+    description: "Queues finished sessions, delivers rules and lessons, and serves the sil console.",
+    register(api: PluginApi) {
+      const warn: Warn = (message) => api.logger?.warn?.(message);
+      const settings = loadSettings(options.configFile ?? CONFIG_FILE, api.pluginConfig, warn);
+      registerHooks(api, settings, warn);
+      registerConsole(api, settings, warn, options.fetch ?? fetch);
+    },
+  };
+}
+
+export default createPlugin();

@@ -224,6 +224,26 @@ No code. Results go into the spec's "verified" list before Task 6 starts.
 - [ ] **Step 4: Run the CI set in order:** `bun install`, `git diff --exit-code -- bun.lock`, `bun run lint:dashes`, `bun run typecheck`, `bun run check:web`, `bun run build`, `bun test`. Record each command's own exit code.
 - [ ] **Step 5: Commit** `docs: document the OpenClaw SDK plugin and its units`.
 
+### Task 9: Accepted skills reach the gateway (added 2026-12-04)
+
+Spec section 8.
+
+**Files:**
+- Modify: `packages/core/src/schemas.ts` (`World.skills_link_dir`, `World.skill_inventory_dirs`), `packages/core/src/config.ts` (expand `~`)
+- Modify: `packages/curriculum/src/artifacts.ts` (`linkInfo`)
+- Modify: `packages/critic/src/index.ts` (`installedArtifacts`)
+- Modify: `packages/openclaw/src/install.ts` (allowSymlinkTargets check and `--enable` write), `packages/openclaw/src/paths.ts` if a helper is needed
+- Test: `packages/curriculum/test/`, `packages/review/test/` (relink into a link dir), `packages/critic/test/`, `packages/openclaw/test/openclaw.test.ts`
+
+**Interfaces:**
+- `World.skills_link_dir: string | null` (absolute or `~`, refine like `claude_config_dir`), `World.skill_inventory_dirs: string[]` (optional, same refine per item).
+- `worldSkillsLinkDir(world): string` in `@sil/core` config: `skills_link_dir` expanded, else `<worldClaudeConfigDir>/skills`.
+- `installSkillTargets(opts): { target: string; listed: boolean; written: boolean }` in `@sil/openclaw`.
+
+- [ ] Tests first: accept of a skill in a world with `skills_link_dir` creates the symlink there and not in the Claude dir; retire reaps it; a real dir there is refused; `relinkWorld` repairs it; `installedArtifacts` lists a skill found only in an inventory dir and ignores a dir without `SKILL.md`; install reports `listed: false`, then with `enable` writes the target into `skills.load.allowSymlinkTargets` and `extraDirs` untouched otherwise, keeps the backup, and a second run is a no-op.
+- [ ] Mutation: drop the `skills_link_dir` branch in `linkInfo`, see the accept test fail at the link path assertion.
+- [ ] Commit `feat: link accepted skills into a gateway skill dir`.
+
 ### Task 8: Pilot on Synergy (host work, each step approved separately)
 
 Not run by an implementer. Each step is proposed to the user with its undo command.

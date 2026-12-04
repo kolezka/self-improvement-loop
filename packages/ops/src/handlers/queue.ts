@@ -2,7 +2,7 @@ import { fsx, ValidationError } from "@sil/core";
 import { SECRET_RE } from "@sil/curriculum";
 import { isHidden, listQueueStrict, listReflectionHeadsStrict, loadEntryStrict, loadQueueCleared, setQueueCleared, type Bucket } from "@sil/store";
 import { readEvidenceRecordsStrict } from "@sil/transcript";
-import type { ClearArgs, NoArgs, SessionArgs, WorldArgs } from "../args.ts";
+import type { ClearArgs, QueueListArgs, SessionArgs, WorldArgs, WorldFilterArgs } from "../args.ts";
 import { cfgWorld } from "../cfg-world.ts";
 import { deps } from "../deps.ts";
 import { spawnCli } from "../spawn.ts";
@@ -24,29 +24,39 @@ function byLastStopDesc(a: { last_stop: string }, b: { last_stop: string }): num
 }
 
 // Strict: a list read as the whole queue must not drop what it cannot read.
-function capped(bucket: Bucket) {
-  return [...listQueueStrict(bucket)].sort(byLastStopDesc).slice(0, QUEUE_LIST_CAP);
+// A world, when given, filters before the cap so another world's newer rows
+// cannot push this world's out of the list.
+function rows(bucket: Bucket, world: string | undefined) {
+  const all = listQueueStrict(bucket);
+  return world === undefined ? all : all.filter((e) => e.world === world);
+}
+
+function capped(bucket: Bucket, world: string | undefined) {
+  return [...rows(bucket, world)].sort(byLastStopDesc).slice(0, QUEUE_LIST_CAP);
 }
 
 // web console: history and queue ops
 /** Entries not hidden by the bucket's clear cutoff, capped after hiding: the
  * cap bounds what the console renders, hidden counts the whole bucket. */
-function visibleCapped(bucket: Bucket, clearedBefore: string | null): { visible: ReturnType<typeof listQueueStrict>; hidden: number } {
-  const all = listQueueStrict(bucket);
+function visibleCapped(bucket: Bucket, clearedBefore: string | null, world: string | undefined): { visible: ReturnType<typeof listQueueStrict>; hidden: number } {
+  const all = rows(bucket, world);
   const shown = all.filter((e) => !isHidden(e, clearedBefore));
   return { visible: shown.sort(byLastStopDesc).slice(0, QUEUE_LIST_CAP), hidden: all.length - shown.length };
 }
 
-export function queueList(_args: NoArgs) {
+export function queueList(args: QueueListArgs) {
   const cleared = loadQueueCleared();
-  const done = visibleCapped("done", cleared.done);
-  const failed = visibleCapped("failed", cleared.failed);
+  const done = visibleCapped("done", cleared.done, args.world);
+  const failed = visibleCapped("failed", cleared.failed, args.world);
   return {
-    pending: capped("pending"),
+    pending: capped("pending", args.world),
     done: done.visible,
     failed: failed.visible,
     hidden: { done: done.hidden, failed: failed.hidden },
     cleared,
+    // Names the world the reply was held to, so a caller can tell it apart
+    // from an installation-wide one.
+    ...(args.world === undefined ? {} : { world: args.world }),
   };
 }
 
@@ -143,8 +153,8 @@ export function queueDetail(args: SessionArgs) {
   throw new ValidationError(`unknown session: ${JSON.stringify(args.session_id)}`);
 }
 
-export function workerStatus(_args: NoArgs) {
-  return deps.worker.status();
+export function workerStatus(args: WorldFilterArgs) {
+  return deps.worker.status(args.world);
 }
 
 export function loopRun(args: WorldArgs) {

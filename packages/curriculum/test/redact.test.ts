@@ -12,7 +12,7 @@ afterEach(() => {
 const world: World = {
   name: "w1", llm: "cloud", repos: [], target: null,
   layout: { skills_dir: "skills", nudges_dir: "nudges", agents_dir: "agents", rules_file: "RULES.md", ledger: "promotions.json" },
-  remote: "none", rules_inject: true, outline: null, llm_config: null, claude_config_dir: null,
+  remote: "none", rules_inject: true, outline: null, llm_config: null, claude_config_dir: null, skills_link_dir: null, skill_inventory_dirs: [],
 };
 const ep: Endpoint = {
   name: "cloud", kind: "openai", base_url: "http://llm.invalid", api_key_env: null, timeout_s: 30,

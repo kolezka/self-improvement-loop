@@ -87,6 +87,14 @@ describe("adaptOpenclawRecords", () => {
     expect(block["input"]).toEqual({ skill: "debugging" });
   });
 
+  test("a SKILL.md read from a freely named skill dir such as skills-live is a Skill too", () => {
+    const rec = { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c", name: "read", arguments: { path: "/home/u/.openclaw/skills-live/check-output/SKILL.md" } }] } };
+    const out = [...adaptOpenclawRecords([{ type: "session", id: "s", cwd: "/repo" }, rec])];
+    const block = (out[out.length - 1] as { message: { content: Array<Record<string, unknown>> } }).message.content[0]!;
+    expect(block["name"]).toBe("Skill");
+    expect(block["input"]).toEqual({ skill: "check-output" });
+  });
+
   test("every adapted record carries the session id", () => {
     const out = [...adaptOpenclawRecords(records("/repo"))];
     for (const rec of out) expect(rec["sessionId"]).toBe(SESSION_ID);

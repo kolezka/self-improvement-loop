@@ -2,14 +2,14 @@
 // fixer. Builds a reflection from the transcript evidence pack, never debugs
 // or fixes anything itself.
 
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   fsx,
   isSlug,
-  paths,
   loadLlm,
   ledgerPath,
+  paths,
   servedType,
   modelFor,
   SECTIONS,
@@ -25,7 +25,7 @@ import type { ChatFn, ChatMessage } from "@sil/providers";
 import { chat as defaultChat } from "@sil/providers";
 import { appendRecord, readRecords } from "@sil/statedb";
 import { listReflectionHeads, loadLedger, patternCounts, putLesson, splitFrontMatter, writeReflection } from "@sil/store";
-import { evidencePack, type EvidencePack } from "@sil/transcript";
+import { evidencePack, loadRedactionPatterns, redactEvidencePack, type EvidencePack, type RedactionPattern } from "@sil/transcript";
 
 export interface CriticAnswer {
   record: boolean; pattern: string | null; mechanism: string | null; what_worked: string; what_failed: string; lesson: string; verification: string;
@@ -74,7 +74,7 @@ export function vagueMechanism(mechanism: string): boolean {
 // --- installed artifacts ----------------------------------------------------
 
 /** Every artifact ref this world currently has installed, from the ledger's
- * promoted entries and a scan of the target repo's layout dirs. By default
+ * promoted entries, the target repo and configured skill inventories. By default
  * it never raises: a missing or unreadable dir or file contributes nothing.
  * `strict` raises StateReadError for what exists but cannot be read. */
 export function installedArtifacts(world: World, _cfg: Config, opts: { strict?: boolean } = {}): string[] {
@@ -105,6 +105,15 @@ export function installedArtifacts(world: World, _cfg: Config, opts: { strict?: 
   const skillsDir = join(root, world.layout.skills_dir);
   for (const name of listDir(skillsDir, strict)) {
     if (isDir(join(skillsDir, name), strict)) refs.add(`skill:${name}`);
+  }
+
+  // Skills the host loads from elsewhere (a gateway's shared dir, its own
+  // learned skills). Read only, so the critic refines instead of duplicating.
+  for (const dir of world.skill_inventory_dirs) {
+    const base = paths.expandHome(dir);
+    for (const name of listDir(base, strict)) {
+      if (isReadableFile(join(base, name, "SKILL.md"), strict)) refs.add(`skill:${name}`);
+    }
   }
 
   const nudgesDir = join(root, world.layout.nudges_dir);
@@ -161,6 +170,18 @@ function isDir(p: string, strict = false): boolean {
   } catch (err) {
     if (!strict || fsx.errnoCode(err) === "ENOENT") return false;
     throw new StateReadError(`the artifact ${p.split("/").slice(-2).join("/")} cannot be read (${fsx.errnoCode(err)})`);
+  }
+}
+
+function isReadableFile(p: string, strict: boolean): boolean {
+  try {
+    if (!statSync(p).isFile()) return false;
+    accessSync(p, constants.R_OK);
+    return true;
+  } catch (err) {
+    const code = fsx.errnoCode(err);
+    if (!strict || code === "ENOENT" || code === "ENOTDIR") return false;
+    throw new StateReadError(`the artifact ${p.split("/").slice(-2).join("/")} cannot be read (${code})`);
   }
 }
 
@@ -390,12 +411,23 @@ function misfiredList(v: unknown): Array<{ ref: string; reason: string }> {
 
 // --- reflect -------------------------------------------------------------------
 
+const redactionPatterns = new Map<string, RedactionPattern[]>();
+
 export async function reflectSession(entry: QueueEntry, opts: ReflectOptions): Promise<ReflectResult> {
   const chatFn = opts.chat ?? defaultChat;
   const llmCfg = opts.llm ?? loadLlm(opts.world);
   const model = modelFor(llmCfg, "critic", opts.world); // raises on misconfig; enforces locality
 
-  const pack = evidencePack(entry.transcript_path, entry.cwd, { gitHeadAtStart: entry.git_head });
+  let pack = evidencePack(entry.transcript_path, entry.cwd, { gitHeadAtStart: entry.git_head });
+  const patternsFile = process.env["SIL_REDACTION_PATTERNS"];
+  if (patternsFile !== undefined) {
+    let patterns = redactionPatterns.get(patternsFile);
+    if (!patterns) {
+      patterns = loadRedactionPatterns(patternsFile);
+      redactionPatterns.set(patternsFile, patterns);
+    }
+    pack = redactEvidencePack(pack, patterns);
+  }
   const existingPatterns = patternCounts(opts.world.name);
   const recentTitles = listReflectionHeads(opts.world.name).slice(0, 25).map((r) => r.id);
   const artifacts = installedArtifacts(opts.world, opts.cfg);

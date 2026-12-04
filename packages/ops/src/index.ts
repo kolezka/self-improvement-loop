@@ -7,6 +7,7 @@ import * as aliases from "./handlers/aliases.ts";
 import * as artifacts from "./handlers/artifacts.ts";
 import * as consoleOps from "./handlers/console.ts";
 import * as curriculum from "./handlers/curriculum.ts";
+import * as external from "./handlers/external.ts";
 import * as health from "./handlers/health.ts";
 import * as history from "./handlers/history.ts";
 import * as llm from "./handlers/llm.ts";
@@ -28,7 +29,7 @@ register({ name: "llm.get", tier: "read", gate: "none", args: Args.NoArgs, fn: l
 register({ name: "llm.set", tier: "local", gate: "none", args: Args.LlmArgs, fn: llm.llmSet, doc: "Validate and write llm.yaml." });
 register({ name: "llm.status", tier: "read", gate: "none", args: Args.WorldArgs, fn: llm.llmStatus, doc: "Provider reachability for a world, per endpoint." });
 register({ name: "llm.use", tier: "local", gate: "none", args: Args.LlmUseArgs, fn: llm.llmUse, doc: "Switch the active endpoint, or route one role to an endpoint." });
-register({ name: "queue.list", tier: "read", gate: "none", args: Args.NoArgs, fn: queue.queueList, doc: "Pending, done and failed queue entries; done/failed hide what queue.clear cut off." });
+register({ name: "queue.list", tier: "read", gate: "none", args: Args.QueueListArgs, fn: queue.queueList, doc: "Pending, done and failed queue entries; done/failed hide what queue.clear cut off. With world, only that world, cut before the cap." });
 register({ name: "queue.skip", tier: "local", gate: "none", args: Args.SessionArgs, fn: queue.queueSkip, doc: "Skip a pending session." });
 // web console: history and queue ops
 register({ name: "queue.clear", tier: "local", gate: "none", args: Args.ClearArgs, fn: queue.queueClear, doc: "Hide done or failed sessions up to now; reversible with queue.unclear." });
@@ -36,7 +37,7 @@ register({ name: "queue.unclear", tier: "local", gate: "none", args: Args.ClearA
 register({ name: "history.series", tier: "read", gate: "none", args: Args.HistoryArgs, fn: history.historySeries, doc: "Per-day activity counts across sessions, reflections, feedback and proposals." });
 register({ name: "queue.detail", tier: "read", gate: "none", args: Args.SessionArgs, fn: queue.queueDetail, doc: "One queue entry with its reflections and a transcript excerpt." });
 // end: web console: history and queue ops
-register({ name: "worker.status", tier: "read", gate: "none", args: Args.NoArgs, fn: queue.workerStatus, doc: "Worker lock/last-run status." });
+register({ name: "worker.status", tier: "read", gate: "none", args: Args.WorldFilterArgs, fn: queue.workerStatus, doc: "Worker lock/last-run status. With world, counts, last run and summary for that world only." });
 register({ name: "loop.run", tier: "local", gate: "none", args: Args.WorldArgs, fn: queue.loopRun, doc: "Spawn a detached worker --once run." });
 register({ name: "curriculum.plan", tier: "read", gate: "none", args: Args.WorldArgs, fn: curriculum.curriculumPlan, doc: "Dry-run curriculum plan for a world." });
 register({ name: "curriculum.run", tier: "local", gate: "none", args: Args.WorldArgs, fn: curriculum.curriculumRun, doc: "Spawn a detached curriculum run --apply for a world." });
@@ -57,12 +58,14 @@ register({ name: "router.delete", tier: "local", gate: "confirm", args: Args.Del
 register({ name: "router.inventory", tier: "read", gate: "none", args: Args.WorldArgs, fn: review.routerInventory, doc: "Router state joined with scorecards." });
 register({ name: "artifacts.scorecards", tier: "read", gate: "none", args: Args.WorldArgs, fn: artifacts.artifactsScorecards, doc: "Per-artifact usage scorecards." });
 register({ name: "artifacts.rebuild", tier: "local", gate: "none", args: Args.WorldArgs, fn: artifacts.artifactsRebuild, doc: "Recompute scorecards for a world." });
+register({ name: "artifacts.external", tier: "read", gate: "none", args: Args.WorldArgs, fn: external.artifactsExternal, doc: "Skills, agents, hooks and rules files already on the host that are not in the world's ledger; capped, with truncated." });
+register({ name: "artifacts.externalPreview", tier: "read", gate: "none", args: Args.ExternalPreviewArgs, fn: external.artifactsExternalPreview, doc: "The body of one artifacts.external row, looked up by ref in the current list; never takes a path." });
 register({ name: "feedback.add", tier: "local", gate: "none", args: Args.FeedbackArgs, fn: artifacts.feedbackAdd, doc: "Record a human good/bad vote on an artifact." });
 register({ name: "lessons.list", tier: "read", gate: "none", args: Args.WorldArgs, fn: artifacts.lessonsList, doc: "Inbox lessons for a world." });
 register({ name: "logs.tail", tier: "read", gate: "none", args: Args.LogArgs, fn: logs.logsTail, doc: "Last N lines of one engine log." });
 
 // web console: live logs and revise
-export { tailLines } from "./handlers/logs.ts";
+export { redactLogLine, tailLines } from "./handlers/logs.ts";
 register({ name: "review.revise", tier: "local", gate: "reviewed_state", args: Args.ReviseArgs, fn: review.reviewRevise, doc: "Ask the drafter to revise a staged proposal from a human instruction; reviewed_state must match." });
 
 // web console: preview and verify

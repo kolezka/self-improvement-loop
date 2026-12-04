@@ -145,6 +145,17 @@ export const Config = z.object({
   worker: WorkerConfig.default(() => WorkerConfig.parse({})),
   web: WebConfig.default(() => WebConfig.parse({})),
   alias_semantic: AliasSemanticConfig.default(() => AliasSemanticConfig.parse({})),
+}).superRefine((cfg, ctx) => {
+  // Queue entries, the worker and the hook snapshot key worlds by name, so a
+  // repeated name makes ownership ambiguous. Refuse it instead of guessing.
+  const seen = new Set<string>();
+  for (const w of cfg.worlds) {
+    if (seen.has(w.name)) {
+      ctx.addIssue({ code: "custom", path: ["worlds"], message: `world name ${JSON.stringify(w.name)} appears more than once` });
+      return;
+    }
+    seen.add(w.name);
+  }
 });
 export type Config = z.infer<typeof Config>;
 
@@ -194,6 +205,10 @@ export const QueueEntry = z.object({
   transcript_path: z.string(),
   cwd: z.string(),
   world: z.string(),
+  // Set when an operator chose `world` explicitly (`sil openclaw --world`).
+  // The worker then honors it instead of re-deriving the owner from cwd.
+  // Optional, not defaulted: hook-written entries never carry it.
+  world_forced: z.boolean().optional(),
   git_head: z.string().nullable().default(null),
   first_stop: isoTs,
   last_stop: isoTs,

@@ -5,11 +5,14 @@
 // two.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { RULE_END, RULE_START } from "@sil/core/consts";
-import { notInitializedLine } from "@sil/core/hook-snapshot";
+import { defaultWorldFor, notInitializedLine, snapshotFromText } from "@sil/core/hook-snapshot";
+import { resolveWorld as resolveCommandHookWorld } from "../../hook/src/worlds.ts";
+
+const SNAPSHOT_DEFAULTS = { defaultWorld: defaultWorldFor("/unused"), pluginRoot: "/unused" };
 import { rulesImportBlock } from "@sil/core/rules-import";
 import { register, resetForTests } from "../src/register.ts";
 import { peekState } from "../src/state.ts";
@@ -113,7 +116,9 @@ function writeNudge(f: Fixture, nudge: unknown, name = "probe.json"): void {
 function writeSnapshot(f: Fixture, worker: Record<string, unknown> = {}): void {
   writeFileSync(
     join(f.state, "hook-config.json"),
-    JSON.stringify({ version: 1, worlds: [], worker, plugin_root: f.pluginRoot }),
+    // One catch-all world, as `sil init` writes by default. An empty list is a
+    // snapshot that owns no cwd, and the module leaves such a session alone.
+    JSON.stringify({ version: 1, worlds: [defaultWorldFor(join(f.data, "worlds", "default", "learned"))], worker, plugin_root: f.pluginRoot }),
     "utf8",
   );
 }
@@ -373,6 +378,46 @@ describe("classic.SessionStart", () => {
     cleanup();
   });
 
+  // Fail closed on world ownership: when every world lists repos and none is
+  // a catch-all, a cwd no world owns used to resolve to the built-in default
+  // world here, so the session was sampled and injected for a world that
+  // never claimed it. The module now takes no state and leaves the session to
+  // the command hooks (SIL_HOOK_MODULE stays unset), which refuse it as well.
+  test("a cwd no world owns, with no catch-all, gets no state, no start.json and no injection", async () => {
+    const f = fixture({ runs: [pidProbe("4242\n")] });
+    writeFileSync(
+      join(f.state, "hook-config.json"),
+      JSON.stringify({ version: 1, worlds: [{ name: "work", repos: [join(f.root, "work-repo")] }], worker: {}, plugin_root: f.pluginRoot }),
+      "utf8",
+    );
+    writeRules(f, "- one <!--rule:alpha-->");
+    const result = await f.engine.fire("classic.SessionStart", sessionStart(f), {});
+    expect(contextOf(result).join("\n")).toBe("");
+    expect(existsSync(join(f.state, "sessions", SESSION, "start.json"))).toBe(false);
+    expect(f.engine.env["SIL_HOOK_MODULE"]).toBeUndefined();
+    cleanup();
+  });
+
+  // The command hook resolves symlinks with realpathSync. The module ran
+  // `realpath -m`, which macOS /bin/realpath rejects ("illegal option -- m"),
+  // so it fell back to the unresolved paths and disowned a session whose world
+  // lists the repo through a symlink. Both hooks must agree on ownership.
+  test("a world that lists the cwd through a symlink owns the session, as in the command hook", async () => {
+    const f = fixture({ runs: [pidProbe("4242\n")], realCommands: ["realpath", "sh"] });
+    const link = join(f.root, "repo-link");
+    symlinkSync(f.cwd, link);
+    writeFileSync(
+      join(f.state, "hook-config.json"),
+      JSON.stringify({ version: 1, worlds: [{ name: "work", repos: [link] }], worker: {}, plugin_root: f.pluginRoot }),
+      "utf8",
+    );
+    expect(resolveCommandHookWorld(snapshotFromText(readFileSync(join(f.state, "hook-config.json"), "utf8"), SNAPSHOT_DEFAULTS), f.cwd)?.name).toBe("work");
+    await f.engine.fire("classic.SessionStart", sessionStart(f), {});
+    expect(existsSync(join(f.state, "sessions", SESSION, "start.json"))).toBe(true);
+    expect(f.engine.env["SIL_HOOK_MODULE"]).toBeDefined();
+    cleanup();
+  });
+
   test("writes start.json and spools one rule-use event per tag", async () => {
     const f = fixture();
     writeRules(f, "- one <!--rule:alpha-->\n- two <!--rule:beta-->\n- untagged note");
@@ -545,12 +590,34 @@ describe("SessionStart before sil init", () => {
   // was the other side treating existsSync-true as "present" regardless of
   // whether the read itself worked. The file is real (writeSnapshot(f) wrote
   // it to disk); only the engine's own fs.read is faked to fail.
-  test("treats a snapshot that exists but whose read is rejected the same as not initialized", async () => {
+  // Since fail-closed world ownership, a snapshot that exists but cannot be
+  // read owns no cwd: the module takes no state, injects nothing and leaves
+  // the session to the command hooks, which refuse it the same way.
+  // An unsearchable state dir makes `fs.exists` on the snapshot answer false
+  // (stat fails with EACCES), which read as "never init'ed": the pre-init
+  // catch-all owned every cwd and the session got the init hint. The command
+  // hook reads EACCES as malformed and leaves the session alone; so must this.
+  test("a snapshot behind an unsearchable state dir is a read error, not missing", async () => {
+    const f = fixture();
+    writeSnapshot(f);
+    chmodSync(f.state, 0o000);
+    try {
+      expect(existsSync(join(f.state, "hook-config.json"))).toBe(false);
+      const result = await f.engine.fire("classic.SessionStart", sessionStart(f), {});
+      expect(contextOf(result).join("\n")).toBe("");
+      expect(f.engine.env["SIL_HOOK_MODULE"]).toBeUndefined();
+    } finally {
+      chmodSync(f.state, 0o755);
+      cleanup();
+    }
+  });
+
+  test("a snapshot that exists but whose read is rejected owns nothing and never claims active", async () => {
     const f = fixture({ fail: { read: true } });
     writeSnapshot(f);
     const result = await f.engine.fire("classic.SessionStart", sessionStart(f), {});
-    const text = contextOf(result)[0] ?? "";
-    expect(text).toBe(notInitializedLine(f.pluginRoot));
+    const text = contextOf(result).join("\n");
+    expect(text).toBe("");
     expect(text).not.toContain("self-improvement-loop is active:");
     cleanup();
   });

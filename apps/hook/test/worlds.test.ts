@@ -48,8 +48,8 @@ describe("resolveWorld", () => {
       worker: { idle_minutes: 10, curriculum_interval_minutes: 60, min_tool_uses: 6, auto_kick: true },
       plugin_root: root,
     };
-    expect(resolveWorld(snapshot, inner).name).toBe("inner-world");
-    expect(resolveWorld(snapshot, outer).name).toBe("outer-world");
+    expect(resolveWorld(snapshot, inner)?.name).toBe("inner-world");
+    expect(resolveWorld(snapshot, outer)?.name).toBe("outer-world");
   });
 
   test("falls back to the catch-all world (empty repos)", () => {
@@ -60,10 +60,10 @@ describe("resolveWorld", () => {
       worker: { idle_minutes: 10, curriculum_interval_minutes: 60, min_tool_uses: 6, auto_kick: true },
       plugin_root: root,
     };
-    expect(resolveWorld(snapshot, join(root, "elsewhere")).name).toBe("catch-all");
+    expect(resolveWorld(snapshot, join(root, "elsewhere"))?.name).toBe("catch-all");
   });
 
-  test("falls back to the built-in default world when nothing matches at all", () => {
+  test("owns nothing when no repo matches and there is no catch-all", () => {
     mkdirSync(join(root, "elsewhere"), { recursive: true });
     const snapshot: HookSnapshot = {
       version: 1,
@@ -71,6 +71,6 @@ describe("resolveWorld", () => {
       worker: { idle_minutes: 10, curriculum_interval_minutes: 60, min_tool_uses: 6, auto_kick: true },
       plugin_root: root,
     };
-    expect(resolveWorld(snapshot, join(root, "elsewhere")).name).toBe("default");
+    expect(resolveWorld(snapshot, join(root, "elsewhere"))).toBeNull();
   });
 });

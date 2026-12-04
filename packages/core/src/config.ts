@@ -1,11 +1,12 @@
 // Load and save config.yaml and llm.yaml. Resolve worlds and model roles.
 
 import { realpathSync } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import YAML from "yaml";
 import { ROLES, type Role } from "./consts.ts";
 import { ConfigError, LocalityViolation, ModelNotConfigured } from "./errors.ts";
 import * as fsx from "./fsx.ts";
+import { ownerWorld } from "./hook-snapshot.ts";
 import { atomicWrite, exists, readText, writeJson } from "./fsx.ts";
 import * as paths from "./paths.ts";
 import { Config, type Endpoint, type HookSnapshot, LlmConfig, type World } from "./schemas.ts";
@@ -75,30 +76,12 @@ function realOrResolve(p: string): string {
   }
 }
 
-function isWithin(child: string, parent: string): boolean {
-  const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-}
-
 /** Longest `repos` prefix match; the first world with empty repos is the
  * catch-all. Throws when nothing matches and no catch-all exists. */
 export function worldForCwd(cfg: Config, cwd: string): World {
-  const target = realOrResolve(cwd);
-  let best: { score: number; world: World } | null = null;
-  let fallback: World | null = null;
-  for (const w of cfg.worlds) {
-    if (w.repos.length === 0 && fallback === null) fallback = w;
-    for (const repo of w.repos) {
-      const r = realOrResolve(repo);
-      if (isWithin(target, r)) {
-        const score = r.split("/").length;
-        if (!best || score > best.score) best = { score, world: w };
-      }
-    }
-  }
-  if (best) return best.world;
-  if (fallback) return fallback;
-  throw new ConfigError(`no world owns ${target} and no catch-all world exists`);
+  const owner = ownerWorld(cfg.worlds, cwd, realOrResolve);
+  if (owner) return owner;
+  throw new ConfigError(`no world owns ${realOrResolve(cwd)} and no catch-all world exists`);
 }
 
 export function targetRoot(world: World): string {

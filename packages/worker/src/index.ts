@@ -2,7 +2,7 @@
 // under a single-instance lock; a queue entry's failure never stops the run.
 
 import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, utimesSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import {
   ConfigError,
   CONFIG_ERROR_RESULT_PREFIX,
@@ -15,6 +15,7 @@ import {
   QueueEntry as QueueEntrySchema,
   SKIPPED_BELOW_MIN_TOOL_USES,
   StateReadError,
+  worldForCwd,
   writeHookSnapshot,
   type Config,
   type QueueEntry,
@@ -592,6 +593,33 @@ async function reflectPending(
     if (world === undefined) {
       const reason = `failed: unknown world ${JSON.stringify(entry.world)}`;
       finalize(entry, "failed", reason);
+      summary.failed.push(entry.session_id);
+      log({ action: "reflect", session_id: entry.session_id, result: reason });
+      continue;
+    }
+
+    // The queue entry's world was decided by a hook from a snapshot that may
+    // be stale, torn, or written by an older hook that fell back to "default".
+    // Its transcript goes to that world's model, so ownership is re-checked
+    // against the live config first and a mismatch never reaches a provider.
+    // A relative or empty cwd would resolve against the worker's own cwd.
+    // An operator's explicit world (`sil openclaw --world`) owns the entry by
+    // choice; the unknown-world check above already covers a removed world.
+    const forced = entry.world_forced === true;
+    let owner: string | null = forced ? entry.world : null;
+    if (!forced && isAbsolute(entry.cwd)) {
+      try {
+        owner = worldForCwd(cfg, entry.cwd).name;
+      } catch (err) {
+        if (!(err instanceof ConfigError)) throw err;
+      }
+    }
+    if (owner !== entry.world) {
+      const reason =
+        owner === null
+          ? `failed: no world owns cwd ${JSON.stringify(entry.cwd)}, queued under world ${JSON.stringify(entry.world)}`
+          : `failed: cwd ${JSON.stringify(entry.cwd)} belongs to world ${JSON.stringify(owner)}, queued under world ${JSON.stringify(entry.world)}`;
+      moveToTerminal(entry, "failed", reason);
       summary.failed.push(entry.session_id);
       log({ action: "reflect", session_id: entry.session_id, result: reason });
       continue;

@@ -34,6 +34,7 @@ export {
   ROTATE_AT_BYTES,
   ROTATE_KEEP_LINES,
   withDirLock,
+  DirLockTimeout,
   appendLine,
   claimMarker,
   writeBreadcrumb,

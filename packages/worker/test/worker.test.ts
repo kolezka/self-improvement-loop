@@ -752,6 +752,92 @@ describe("pending row rewritten during the model call", () => {
   });
 });
 
+// --- a session lock the worker cannot take ---------------------------------------
+
+describe("session lock busy at finalize", () => {
+  function lockDir(sessionId: string): string {
+    return join(paths.sessionDir(sessionId), "lock.lockdir");
+  }
+
+  // Hold the session lock under a live pid, so withDirLock cannot reclaim it.
+  function holdLock(sessionId: string, pid: number): void {
+    mkdirSync(lockDir(sessionId), { recursive: true });
+    writeFileSync(join(lockDir(sessionId), "pid"), `${pid}\n`, "utf8");
+  }
+
+  function alive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // A holder that lets go after `seconds`: an orphaned sleep, reaped by init,
+  // so its pid really dies while the worker sits in a blocking lock wait.
+  function transientHolder(seconds: number): number {
+    const out = Bun.spawnSync(["/bin/sh", "-c", `/bin/sleep ${seconds} >/dev/null 2>&1 & echo $!`], {
+      env: { PATH: "/bin:/usr/bin", HOME: tmpDir },
+    });
+    return Number.parseInt(out.stdout.toString().trim(), 10);
+  }
+
+  test("a lock timeout after the model call keeps the newer Stop for the next pass", async () => {
+    prepareEnv();
+    const entry = writePending("sess-busy", { ended: true });
+    let holder = 0;
+    const chat = async (): Promise<string> => {
+      sessionLock(entry.session_id, () =>
+        upsertStopQueue({ cwd: entry.cwd, transcript_path: entry.transcript_path }, entry.world, entry.session_id),
+      );
+      // Held past the 2 s lock wait, released before a second wait ends.
+      holder = transientHolder(2.6);
+      holdLock(entry.session_id, holder);
+      return goodAnswer();
+    };
+
+    const first = await runOnce(cfg(), { reflect: true, curriculum: false, chat });
+    expect(first.failed).toEqual([]);
+    expect(loadEntry("failed", "sess-busy")).toBeNull();
+    expect(loadEntry("pending", "sess-busy")!.stops).toBe(2);
+
+    for (let i = 0; i < 100 && alive(holder); i++) await Bun.sleep(50);
+    expect(alive(holder)).toBe(false);
+    const next = await runOnce(cfg(), { reflect: true, curriculum: false, chat: goodChat });
+    expect(next.reflected).toEqual(["sess-busy"]);
+    expect(loadEntry("done", "sess-busy")!.result?.startsWith("recorded:")).toBe(true);
+  }, 20_000);
+
+  test("a lock held on one entry does not abort the pass for the others", async () => {
+    prepareEnv();
+    writePending("sess-locked", { ended: true });
+    writePending("sess-free", { ended: true });
+    holdLock("sess-locked", process.pid);
+
+    const summary = await runOnce(cfg(), { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(summary.reflected).toContain("sess-free");
+    expect(loadEntry("done", "sess-free")).not.toBeNull();
+    expect(summary.failed).toEqual([]);
+    expect(loadEntry("pending", "sess-locked")).not.toBeNull();
+    expect(loadEntry("failed", "sess-locked")).toBeNull();
+
+    // Once the lock is free, the deferred finalize lands: the reflection
+    // already written covers the unchanged row, so it is not run again.
+    rmSync(lockDir("sess-locked"), { recursive: true, force: true });
+    let calls = 0;
+    const counting = async (): Promise<string> => {
+      calls += 1;
+      return goodAnswer();
+    };
+    await runOnce(cfg(), { reflect: true, curriculum: false, chat: counting });
+    expect(calls).toBe(0);
+    expect(loadEntry("pending", "sess-locked")).toBeNull();
+    expect(loadEntry("done", "sess-locked")!.result?.startsWith("recorded:")).toBe(true);
+  }, 30_000);
+});
+
 // --- failed DSH session: transcript kept in the session dir ----------------------
 
 describe("failed session with a kept transcript", () => {

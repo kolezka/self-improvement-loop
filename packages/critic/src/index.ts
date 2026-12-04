@@ -2,11 +2,12 @@
 // fixer. Builds a reflection from the transcript evidence pack, never debugs
 // or fixes anything itself.
 
-import { readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   fsx,
   isSlug,
+  paths,
   loadLlm,
   ledgerPath,
   servedType,
@@ -22,8 +23,8 @@ import {
 import { gitRepositoryRoot } from "@sil/core/repo-root";
 import type { ChatFn, ChatMessage } from "@sil/providers";
 import { chat as defaultChat } from "@sil/providers";
-import { appendRecord } from "@sil/statedb";
-import { listReflectionHeads, loadLedger, patternCounts, putLesson, writeReflection } from "@sil/store";
+import { appendRecord, readRecords } from "@sil/statedb";
+import { listReflectionHeads, loadLedger, patternCounts, putLesson, splitFrontMatter, writeReflection } from "@sil/store";
 import { evidencePack, type EvidencePack } from "@sil/transcript";
 
 export interface CriticAnswer {
@@ -441,26 +442,108 @@ export async function reflectSession(entry: QueueEntry, opts: ReflectOptions): P
     artifacts_misfired: resolvedMisfired.map((a) => a.ref ?? a.raw),
     confidence: answer.confidence,
   };
-  const path = writeReflection(opts.world.name, meta, body);
+  const feedback = feedbackLines(resolvedUsed, resolvedHelpful, resolvedMisfired, answer.rules_relevant);
+  const inboxLesson = answer.lesson_short && answer.confidence >= 0.5 ? answer.lesson_short : null;
+  // The file is the worker's proof that this session was reflected, and it is
+  // written before the steps below. What they write is stored in it too, so a
+  // crash between the two can be completed from the file alone: see
+  // completeReflection.
+  const path = writeReflection(opts.world.name, { ...meta, [FEEDBACK_KEY]: feedback, [INBOX_LESSON_KEY]: inboxLesson }, body);
   const reflectionId = path.split("/").pop()!.replace(/\.md$/, "");
 
   const ts = fsx.nowIso();
-  appendFeedbackEvents(opts.world.name, reflectionId, ts, resolvedUsed, resolvedHelpful, resolvedMisfired, answer.rules_relevant);
-
-  if (answer.lesson_short && answer.confidence >= 0.5) {
-    putLesson({
-      id: reflectionId,
-      world: opts.world.name,
-      pattern,
-      text: answer.lesson_short,
-      created: ts,
-      reflection_id: reflectionId,
-      repo: gitRepositoryRoot(entry.cwd),
-      deliveries: 0,
-    });
-  }
+  appendFeedbackEvents(opts.world.name, reflectionId, ts, feedback);
+  if (inboxLesson !== null) putInboxLesson(opts.world.name, reflectionId, pattern, inboxLesson, ts, entry.cwd);
 
   return { recorded: true, reflection_id: reflectionId, pattern, path, reason: "" };
+}
+
+// Frontmatter keys holding what a reflection's post-steps write, so a crash
+// after the reflection file and before those writes can be completed later.
+const FEEDBACK_KEY = "feedback_events";
+const INBOX_LESSON_KEY = "inbox_lesson";
+
+function putInboxLesson(world: string, reflectionId: string, pattern: string, text: string, ts: string, cwd: string): void {
+  putLesson({
+    id: reflectionId,
+    world,
+    pattern,
+    text,
+    created: ts,
+    reflection_id: reflectionId,
+    repo: gitRepositoryRoot(cwd),
+    deliveries: 0,
+  });
+}
+
+export interface CompletedReflection {
+  reflection_id: string;
+  pattern: string;
+  /** Unix ms the reflection was written at, from its own created_at. */
+  created_ms: number;
+  /** Feedback lines appended now because the first run never wrote them. */
+  feedback_replayed: number;
+  /** True when the inbox lesson was missing and was written now. */
+  lesson_replayed: boolean;
+  /** False for a reflection written before its post-steps were stored in it:
+   * its feedback cannot be rebuilt, so none is replayed. */
+  replayable: boolean;
+}
+
+/** Completes the post-steps of this world's newest reflection of a session
+ * written at or after `sinceMs`, from what the reflection stored about them.
+ * Idempotent: a feedback line already in the critic stream for that
+ * reflection is not appended again (counted, so a ref listed twice is kept
+ * twice), and the lesson is written only when neither the inbox nor its
+ * archive holds it. Null when there is no such reflection. Never calls a
+ * model and never writes a second reflection. */
+export function completeReflection(world: string, sessionId: string, sinceMs: number): CompletedReflection | null {
+  let head: { id: string; path: string; pattern: string; created_at: string | null; cwd: string | null; mtime_ms: number } | null = null;
+  for (const h of listReflectionHeads(world)) {
+    if (h.session_id !== sessionId || h.mtime_ms < sinceMs) continue;
+    if (head === null || h.mtime_ms > head.mtime_ms) head = h;
+  }
+  if (head === null) return null;
+  const [meta] = splitFrontMatter(fsx.readText(head.path));
+  const createdMs = head.created_at ? Date.parse(head.created_at) : NaN;
+  const ts = Number.isFinite(createdMs) ? new Date(createdMs).toISOString() : fsx.nowIso();
+  const out: CompletedReflection = {
+    reflection_id: head.id,
+    pattern: head.pattern,
+    created_ms: Number.isFinite(createdMs) ? createdMs : head.mtime_ms,
+    feedback_replayed: 0,
+    lesson_replayed: false,
+    replayable: Array.isArray(meta[FEEDBACK_KEY]),
+  };
+  if (!out.replayable) return out;
+
+  const stored = (meta[FEEDBACK_KEY] as unknown[]).filter(isFeedbackLine);
+  const present = new Map<string, number>();
+  for (const r of readRecords("critic", "tolerant").records) {
+    if (r["reflection_id"] !== head.id) continue;
+    const key = feedbackKey(r);
+    present.set(key, (present.get(key) ?? 0) + 1);
+  }
+  const missing: FeedbackLine[] = [];
+  for (const line of stored) {
+    const key = feedbackKey(line);
+    const left = present.get(key) ?? 0;
+    if (left > 0) present.set(key, left - 1);
+    else missing.push(line);
+  }
+  appendFeedbackEvents(world, head.id, ts, missing);
+  out.feedback_replayed = missing.length;
+
+  const lesson = meta[INBOX_LESSON_KEY];
+  if (typeof lesson === "string" && lesson) {
+    const name = `${paths.safeComponent(head.id)}.json`;
+    const inbox = paths.inboxDir(world);
+    if (!existsSync(join(inbox, name)) && !existsSync(join(inbox, "archive", name))) {
+      putInboxLesson(world, head.id, head.pattern, lesson, ts, head.cwd ?? "");
+      out.lesson_replayed = true;
+    }
+  }
+  return out;
 }
 
 function renderBody(pattern: string, answer: CriticAnswer): string {
@@ -490,23 +573,41 @@ interface ArtifactRef {
   raw: string;
 }
 
-function appendFeedbackEvents(
-  world: string,
-  reflectionId: string,
-  ts: string,
+// One critic feedback line without the fields every line of one reflection
+// shares (reflection_id, ts, world), as stored in the reflection.
+type FeedbackLine = Record<string, string>;
+
+function isFeedbackLine(v: unknown): v is FeedbackLine {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  return Object.values(v).every((x) => typeof x === "string") && typeof (v as FeedbackLine)["verdict"] === "string";
+}
+
+function feedbackKey(line: Record<string, unknown>): string {
+  return JSON.stringify([line["verdict"] ?? null, line["ref"] ?? null, line["ref_unresolved"] ?? null, line["reason"] ?? null]);
+}
+
+function feedbackLines(
   used: ArtifactRef[],
   helpful: ArtifactRef[],
   misfired: Array<ArtifactRef & { reason: string }>,
   rulesRelevant: string[],
-): void {
-  const lines: Record<string, unknown>[] = [];
+): FeedbackLine[] {
+  const lines: FeedbackLine[] = [];
   // An unresolved name goes under `ref_unresolved`, never `ref`, so it stays
   // visible without becoming a phantom scorecard row.
-  const refField = (a: ArtifactRef): Record<string, string> => (a.ref === null ? { ref_unresolved: a.raw } : { ref: a.ref });
-  for (const a of used) lines.push({ ...refField(a), verdict: "used", reflection_id: reflectionId, ts, world });
-  for (const a of helpful) lines.push({ ...refField(a), verdict: "helpful", reflection_id: reflectionId, ts, world });
-  for (const m of misfired) lines.push({ ...refField(m), verdict: "misfired", reflection_id: reflectionId, ts, world, reason: m.reason });
+  const refField = (a: ArtifactRef): FeedbackLine => (a.ref === null ? { ref_unresolved: a.raw } : { ref: a.ref });
+  for (const a of used) lines.push({ ...refField(a), verdict: "used" });
+  for (const a of helpful) lines.push({ ...refField(a), verdict: "helpful" });
+  for (const m of misfired) lines.push({ ...refField(m), verdict: "misfired", reason: m.reason });
   // The model often names a rule by its slug alone; scorecards join on `rule:<slug>`.
-  for (const ref of rulesRelevant) lines.push({ ref: ref.includes(":") ? ref : `rule:${ref}`, verdict: "relevant", reflection_id: reflectionId, ts, world });
-  for (const line of lines) appendRecord("critic", line);
+  for (const ref of rulesRelevant) lines.push({ ref: ref.includes(":") ? ref : `rule:${ref}`, verdict: "relevant" });
+  return lines;
+}
+
+// Same field order as before the lines were stored in the reflection.
+function appendFeedbackEvents(world: string, reflectionId: string, ts: string, lines: FeedbackLine[]): void {
+  for (const line of lines) {
+    const { reason, ...rest } = line;
+    appendRecord("critic", { ...rest, reflection_id: reflectionId, ts, world, ...(reason === undefined ? {} : { reason }) });
+  }
 }

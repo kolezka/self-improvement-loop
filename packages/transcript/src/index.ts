@@ -1,7 +1,7 @@
 // Read a Claude Code session transcript (JSONL) and build a compact evidence
 // pack for the critic. Pure apart from the git subprocess calls in evidencePack.
 
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { adaptOpenclawRecords, isOpenclawRecord } from "./openclaw.ts";
 
 export { adaptOpenclawRecords, isOpenclawRecord } from "./openclaw.ts";
@@ -50,11 +50,31 @@ export function* iterRecords(path: string, maxBytes = 50_000_000): Generator<Rec
   if (!existsSync(path)) return;
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    text = readHead(path, maxBytes);
   } catch {
     return;
   }
   yield* recordsFromText(text, maxBytes, () => undefined);
+}
+
+/** At most the first maxBytes of the file as UTF-8. recordsFromText never
+ * looks past maxBytes, so this returns the same records as a whole-file read
+ * without loading a huge transcript. The read itself is capped, so a file that
+ * grows after the stat still cannot push past the ceiling. */
+function readHead(path: string, maxBytes: number): string {
+  const fd = openSync(path, "r");
+  try {
+    const buf = Buffer.alloc(Math.max(0, Math.min(fstatSync(fd).size, maxBytes)));
+    let filled = 0;
+    while (filled < buf.length) {
+      const n = readSync(fd, buf, filled, buf.length - filled, filled);
+      if (n === 0) break;
+      filled += n;
+    }
+    return buf.toString("utf8", 0, filled);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** The JSON object lines of `text` within maxBytes. A line that is not a JSON
@@ -92,7 +112,7 @@ export type TranscriptRead = { ok: true; records: Record<string, unknown>[] } | 
 export function readEvidenceRecordsStrict(path: string, maxBytes = 50_000_000): TranscriptRead {
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    text = readHead(path, maxBytes);
   } catch (err) {
     const code = err && typeof err === "object" ? (err as NodeJS.ErrnoException).code : undefined;
     if (code === "ENOENT") return { ok: false, reason: "transcript not persisted" };

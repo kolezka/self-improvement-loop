@@ -43,15 +43,28 @@ const LAUNCHD_PREFIXES = ["com.raqz.sil-", "com.kolezka.sil-"] as const;
 
 /** Runs a command and never throws; tests inject a fake so no real
  * systemctl/launchctl is ever invoked. */
-export type Runner = (cmd: string[]) => void;
+/** Exit code, null when the binary is missing; void counts as success. */
+export type Runner = (cmd: string[]) => number | null | void;
+
+/** Run the commands that activate the schedule; one line per failure. */
+function activate(run: Runner, cmds: string[][]): string[] {
+  const failed: string[] = [];
+  for (const cmd of cmds) {
+    const code = run(cmd);
+    if (code === null) failed.push(`${cmd.join(" ")}: ${cmd[0]} not found`);
+    else if (typeof code === "number" && code !== 0) failed.push(`${cmd.join(" ")}: exit ${code}`);
+  }
+  return failed;
+}
 
 export const realRunner: Runner = (cmd) => {
   // Bun.spawnSync throws when the binary is missing, which is the normal case
   // for systemctl on macOS and launchctl on Linux. Uninstall runs both kinds.
   try {
-    Bun.spawnSync(cmd, { stdout: "ignore", stderr: "ignore" });
+    return Bun.spawnSync(cmd, { stdout: "ignore", stderr: "ignore" }).exitCode;
   } catch {
-    // Missing tool means nothing of that kind is installed. Nothing to do.
+    // A missing tool: uninstall runs both kinds and ignores it, install reports it.
+    return null;
   }
 };
 
@@ -484,6 +497,8 @@ export interface InstallResult {
   /** WORKER_BINS resolved at install time; a null means the scheduled job
    * will hit this file's bug for that bin until a reinstall finds it. */
   resolvedBins: Record<string, string | null>;
+  /** Supervisor commands that failed, one line each; the units are written. */
+  failed: string[];
 }
 
 /** Write the units for `kind` (systemd | launchd) and load them. Idempotent:
@@ -510,11 +525,13 @@ export function install(
       writeFileSync(p, content, "utf8");
       written.push(p);
     }
-    run(["systemctl", "--user", "daemon-reload"]);
-    run(["systemctl", "--user", "enable", "--now", "sil-worker.timer"]);
-    if (web) run(["systemctl", "--user", "enable", "--now", SYSTEMD_WEB_UNIT]);
-    if (openclaw) for (const t of SYSTEMD_OPENCLAW_TIMERS) run(["systemctl", "--user", "enable", "--now", t]);
-    return { written, resolvedBins };
+    const failed = activate(run, [
+      ["systemctl", "--user", "daemon-reload"],
+      ["systemctl", "--user", "enable", "--now", "sil-worker.timer"],
+      ...(web ? [["systemctl", "--user", "enable", "--now", SYSTEMD_WEB_UNIT]] : []),
+      ...(openclaw ? SYSTEMD_OPENCLAW_TIMERS.map((t) => ["systemctl", "--user", "enable", "--now", t]) : []),
+    ]);
+    return { written, resolvedBins, failed };
   }
   if (kind === "launchd") {
     const d = launchdDir();
@@ -522,16 +539,18 @@ export function install(
     // launchd does not create the parent dir of StandardOutPath.
     mkdirSync(dirname(paths.logFile("worker")), { recursive: true });
     const written: string[] = [];
+    const loads: string[][] = [];
     for (const [name, content] of Object.entries(renderLaunchd(intervalMin, web, envPath, openclaw))) {
       const p = join(d, name);
       writeFileSync(p, content, "utf8");
       written.push(p);
       // load refuses an agent that is already loaded, so a reinstall would
-      // keep running the old settings. unload first; it is a no-op otherwise.
+      // keep running the old settings. unload first; its failure when nothing
+      // is loaded is expected, the load's is not.
       run(["launchctl", "unload", p]);
-      run(["launchctl", "load", p]);
+      loads.push(["launchctl", "load", p]);
     }
-    return { written, resolvedBins };
+    return { written, resolvedBins, failed: activate(run, loads) };
   }
   throw new Error(`unknown schedule kind: ${JSON.stringify(kind)}, use systemd or launchd`);
 }

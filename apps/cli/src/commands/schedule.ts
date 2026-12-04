@@ -37,12 +37,16 @@ export function cmdScheduleInstall(opts: ScheduleInstallOptions, run: schedule.R
       return 2;
     }
   }
-  const { written, resolvedBins } = schedule.install(kind, opts.intervalMin ?? 60, opts.web ?? false, run, process.env["PATH"] ?? "", openclaw);
+  const { written, resolvedBins, failed } = schedule.install(kind, opts.intervalMin ?? 60, opts.web ?? false, run, process.env["PATH"] ?? "", openclaw);
   for (const p of written) console.log(`wrote ${p}`);
   for (const [bin, dir] of Object.entries(resolvedBins)) {
     if (dir === null) {
       console.warn(`warning: ${bin} not found on PATH; the scheduled worker will fail every reflection until you reinstall from a shell that has it`);
     }
+  }
+  if (failed.length > 0) {
+    console.error(`error: units written, but the supervisor refused them:\n  ${failed.join("\n  ")}`);
+    return 1;
   }
   return 0;
 }

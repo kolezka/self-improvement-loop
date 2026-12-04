@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -484,6 +484,34 @@ describe("install", () => {
     expect(workerPath(`${dir}:/usr/bin`)).toBe(`${dir}:/usr/bin:/bin:/usr/sbin:/sbin`);
     const { resolvedBins } = install("systemd", 60, false, () => {}, `${dir}:/usr/bin`);
     for (const bin of HOOK_BINS) expect(bin in resolvedBins).toBe(false);
+  });
+});
+
+describe("supervisor failures", () => {
+  test("a refused systemctl enable is reported and the CLI exits 1", () => {
+    const errors: string[] = [];
+    const spy = spyOn(console, "error").mockImplementation((m: string) => void errors.push(m));
+    try {
+      const code = cmdScheduleInstall({ systemd: true }, (cmd) => (cmd.includes("enable") ? 1 : 0));
+      expect(code).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(errors.join("\n")).toContain("systemctl --user enable --now sil-worker.timer: exit 1");
+    expect(existsSync(join(systemdDir(), "sil-worker.service"))).toBe(true);
+  });
+
+  test("a missing supervisor binary is a failure, not a quiet success", () => {
+    const { failed } = install("systemd", 60, false, () => null);
+    expect(failed[0]).toContain("systemctl not found");
+  });
+
+  test("a failed launchctl unload is expected; a failed load is not", () => {
+    const quiet = install("launchd", 60, false, (cmd) => (cmd[1] === "unload" ? 1 : 0));
+    expect(quiet.failed).toEqual([]);
+    const loud = install("launchd", 60, false, (cmd) => (cmd[1] === "load" ? 5 : 0));
+    expect(loud.failed).toHaveLength(1);
+    expect(loud.failed[0]).toContain("exit 5");
   });
 });
 

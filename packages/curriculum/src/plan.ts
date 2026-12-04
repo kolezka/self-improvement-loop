@@ -485,7 +485,12 @@ export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanRep
     let action: PlanActionKind = "below-threshold";
     let reason = "";
     let feedback: string | null = null;
-    if (count - mark >= threshold) {
+    // A staged re-home stub comes first. It is the human's answer to an
+    // escalate or a refine, and only a draft can make it acceptable.
+    if (placeholders.has(pattern)) {
+      action = "promote";
+      reason = "a re-homed placeholder is staged with no real draft yet";
+    } else if (count - mark >= threshold) {
       const redraft = entry && entry.status === "promoted" ? redraftPolicy(entry, card, cfg, opts.now) : null;
       if (redraft) {
         action = redraft.action;
@@ -506,9 +511,6 @@ export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanRep
           feedback = card.reason || "scorecard proposes a refine";
         }
       }
-    } else if (placeholders.has(pattern)) {
-      action = "promote";
-      reason = "a re-homed placeholder is staged with no real draft yet";
     } else if (entry && entry.status === "promoted" && card) {
       if (card.proposal === "refine") {
         action = "refine";

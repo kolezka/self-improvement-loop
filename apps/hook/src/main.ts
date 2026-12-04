@@ -81,7 +81,12 @@ async function main(): Promise<void> {
     const world = worldsMod.resolveWorld(snapshot, cwd);
 
     const handler = handlersMod.getHandler(event);
-    if (handler) {
+    if (world === null) {
+      // Fail closed: a session no world owns is not queued, sampled or
+      // nudged. Routing it to some other world would hand an unowned repo's
+      // transcript to that world's model (design rule 7).
+      if (handler) logMod.log(`${event} skipped: ${worldsMod.unownedReason(snapshot)}: ${cwd}`);
+    } else if (handler) {
       try {
         text = handler(payload, world, snapshot) || "";
       } catch (e) {

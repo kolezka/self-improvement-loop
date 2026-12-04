@@ -37,6 +37,9 @@ export interface HookSnapshot {
   worlds: HookWorld[];
   worker: WorkerConfig;
   plugin_root: string;
+  /** Set when the file was present but its worlds could not be read as
+   * written. Ownership is then unknown, so resolveWorld refuses every cwd. */
+  malformed?: string;
 }
 
 export const DEFAULT_WORKER: WorkerConfig = {
@@ -107,21 +110,32 @@ function str(v: unknown, fallback: string): string {
   return typeof v === "string" ? v : fallback;
 }
 
-/** One world entry, or null when it carries no usable name. */
-function coerceWorld(v: unknown): HookWorld | null {
-  if (!isRecord(v)) return null;
+/** One world entry, or null when it carries no usable name. `problem` names
+ * anything dropped that could change which world owns a cwd. */
+function coerceWorld(v: unknown): { world: HookWorld | null; problem: string | null } {
+  if (!isRecord(v)) return { world: null, problem: "a world entry is not an object" };
   const name = str(v["name"], "");
-  if (!name) return null;
+  if (!name) return { world: null, problem: "a world entry has no name" };
+  const rawRepos = v["repos"];
+  // A world whose repos were lost would read as the catch-all and claim
+  // every cwd, so a missing or non-list `repos` is a problem, not [].
+  let problem: string | null = Array.isArray(rawRepos) ? null : `world ${JSON.stringify(name)} has no repos list`;
+  if (Array.isArray(rawRepos) && rawRepos.some((r) => typeof r !== "string")) {
+    problem = `world ${JSON.stringify(name)} has a non-string repo`;
+  }
   // "" is dropped, not kept: path.resolve("") is the process cwd, so an
   // empty string here would make this world match every cwd in resolveWorld.
-  const repos = Array.isArray(v["repos"]) ? v["repos"].filter((r): r is string => typeof r === "string" && r !== "") : [];
+  const repos = Array.isArray(rawRepos) ? rawRepos.filter((r): r is string => typeof r === "string" && r !== "") : [];
   return {
-    name,
-    repos,
-    nudges_dir: str(v["nudges_dir"], ""),
-    rules_file: str(v["rules_file"], ""),
-    rules_inject: v["rules_inject"] !== false,
-    lessons_delivery: lessonsDeliverable(v) ? "inject" : "off",
+    world: {
+      name,
+      repos,
+      nudges_dir: str(v["nudges_dir"], ""),
+      rules_file: str(v["rules_file"], ""),
+      rules_inject: v["rules_inject"] !== false,
+      lessons_delivery: lessonsDeliverable(v) ? "inject" : "off",
+    },
+    problem,
   };
 }
 
@@ -139,19 +153,44 @@ function coerceWorker(v: unknown): WorkerConfig {
  * disk: a hand-edited or half-written one with `"worlds": 5` used to reach
  * resolveWorld as a number and cost the whole SessionStart injection. Every
  * field falls back to its default on its own, so one bad key costs one key.
- * A non-object `obj` yields the all-defaults snapshot. */
+ *
+ * `undefined` means no file: the all-defaults snapshot, whose catch-all
+ * default world stands in until `sil init`. Anything else that cannot be read
+ * as written worlds gets `malformed` set: the worlds are then a guess, and
+ * resolveWorld must not route a session by a guess. */
 export function coerceSnapshot(obj: unknown, defaults: { defaultWorld: HookWorld; pluginRoot: string }): HookSnapshot {
   if (!isRecord(obj)) {
-    return { version: 1, worlds: [defaults.defaultWorld], worker: { ...DEFAULT_WORKER }, plugin_root: defaults.pluginRoot };
+    const snap: HookSnapshot = { version: 1, worlds: [defaults.defaultWorld], worker: { ...DEFAULT_WORKER }, plugin_root: defaults.pluginRoot };
+    if (obj !== undefined) snap.malformed = "hook snapshot is not a JSON object";
+    return snap;
   }
-  const rawWorlds = Array.isArray(obj["worlds"]) ? obj["worlds"] : [];
-  const worlds = rawWorlds.map(coerceWorld).filter((w): w is HookWorld => w !== null);
-  return {
+  const rawWorlds = obj["worlds"];
+  const coerced = Array.isArray(rawWorlds) ? rawWorlds.map(coerceWorld) : [];
+  const worlds = coerced.map((c) => c.world).filter((w): w is HookWorld => w !== null);
+  const problem = !Array.isArray(rawWorlds)
+    ? "hook snapshot has no worlds list"
+    : (coerced.find((c) => c.problem !== null)?.problem ?? (worlds.length === 0 ? "hook snapshot lists no world" : null));
+  const snap: HookSnapshot = {
     version: num(obj["version"], 1),
     worlds: worlds.length > 0 ? worlds : [defaults.defaultWorld],
     worker: coerceWorker(obj["worker"]),
     plugin_root: str(obj["plugin_root"], "") || defaults.pluginRoot,
   };
+  if (problem !== null) snap.malformed = problem;
+  return snap;
+}
+
+/** The snapshot from the file's text: null is no file, text that does not
+ * parse is malformed. Both hook paths read through here. */
+export function snapshotFromText(text: string | null, defaults: { defaultWorld: HookWorld; pluginRoot: string }): HookSnapshot {
+  if (text === null) return coerceSnapshot(undefined, defaults);
+  let obj: unknown;
+  try {
+    obj = JSON.parse(text);
+  } catch {
+    return { ...coerceSnapshot(undefined, defaults), malformed: "hook snapshot is not valid JSON" };
+  }
+  return coerceSnapshot(obj, defaults);
 }
 
 /** cwd is the repo itself, or under it. Malformed input is not-under, never
@@ -164,25 +203,19 @@ export function cwdUnder(cwd: string, repo: string, realpath: (p: string) => str
   }
 }
 
-/** Longest `repos` prefix match on cwd; the first world with an empty
- * `repos` list is the catch-all; no match at all falls back to
- * `fallbackWorld`. `realpath` must resolve any input to an absolute path
- * and never throw.
- *
- * `fallbackWorld` is what apps/hook's defaultWorld() builds. It is a
- * parameter because that world's paths come from the data dir, which this
- * pure module has no way to find on its own. */
-export function resolveWorld(
-  snapshot: HookSnapshot,
+/** The world that owns `cwd`: the longest `repos` prefix match, else the
+ * first world with an empty `repos` list (the catch-all), else null. The one
+ * ownership rule: config.ts's worldForCwd and the hooks both call it, so the
+ * hook never queues a session under a world the engine would not pick.
+ * `realpath` must resolve any input to an absolute path and never throw. */
+export function ownerWorld<W extends { repos: readonly string[] }>(
+  worlds: readonly W[],
   cwd: string,
   realpath: (p: string) => string,
-  fallbackWorld: HookWorld = defaultWorldFor(""),
-): HookWorld {
-  const worlds = snapshot.worlds ?? [];
+): W | null {
   const target = realpath(cwd);
-
-  let best: { score: number; world: HookWorld } | null = null;
-  let fallback: HookWorld | null = null;
+  let best: { score: number; world: W } | null = null;
+  let fallback: W | null = null;
   for (const w of worlds) {
     if (!w || typeof w !== "object") continue;
     const repos = w.repos ?? [];
@@ -195,10 +228,19 @@ export function resolveWorld(
       }
     }
   }
-  if (best) return best.world;
-  if (fallback) return fallback;
-  // The built-in fallback reads the inbox of the configured world with its
-  // name, so it must honor that world's opt-out too.
-  const named = worlds.find((w) => w && typeof w === "object" && w.name === fallbackWorld.name);
-  return named && named.lessons_delivery !== undefined ? { ...fallbackWorld, lessons_delivery: named.lessons_delivery } : fallbackWorld;
+  return best ? best.world : fallback;
+}
+
+/** The world a hook session belongs to, or null when the hook must leave the
+ * session alone: no world owns cwd and there is no catch-all, or the snapshot
+ * is malformed and so cannot say who owns it. Fail closed: a guessed world
+ * would queue an unowned repo's transcript for that world's model. */
+export function resolveWorld(snapshot: HookSnapshot, cwd: string, realpath: (p: string) => string): HookWorld | null {
+  if (snapshot.malformed !== undefined) return null;
+  return ownerWorld(snapshot.worlds ?? [], cwd, realpath);
+}
+
+/** Why resolveWorld returned null, for the hook's skip log line. */
+export function unownedReason(snapshot: HookSnapshot): string {
+  return snapshot.malformed ?? "no world owns cwd and no catch-all world exists";
 }

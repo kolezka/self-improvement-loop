@@ -7,12 +7,12 @@
 
 import { expandHomeWith, layout, posixJoin } from "@sil/core/layout";
 import type { Layout } from "@sil/core/layout";
-import { coerceSnapshot, cwdUnder as cwdUnderWith, defaultWorldFor, resolveWorld } from "@sil/core/hook-snapshot";
+import { cwdUnder as cwdUnderWith, defaultWorldFor, resolveWorld, snapshotFromText } from "@sil/core/hook-snapshot";
 import type { HookSnapshot, HookWorld } from "@sil/core/hook-snapshot";
 import type { SpoolAppend, SpoolMove, SpoolTarget } from "@sil/core/spool";
 import type { Nudge, RejectedNudge } from "@sil/nudges/dispatch-core";
 import type { EngineInterface } from "claude-code";
-import { listDirIfPresent, readLayoutVars, readTextIfPresent, runCommand, writeText } from "./io.ts";
+import { listDirIfPresent, pathExists, readLayoutVars, readText, runCommand, writeText } from "./io.ts";
 
 export interface SessionState {
   sessionId: string;
@@ -117,6 +117,13 @@ function rootsAreAbsolute(l: Layout): boolean {
   return [l.configDir(), l.stateDir(), l.dataDir()].every((root) => root.startsWith("/"));
 }
 
+/** The snapshot's text, and whether the file exists at all: a file that exists
+ * but cannot be read must not pass for "never init'ed" and its default world. */
+async function readSnapshotFile($: EngineInterface, path: string): Promise<{ present: boolean; text: string | null }> {
+  if (!(await pathExists($, path))) return { present: false, text: null };
+  return { present: true, text: await readText($, path) };
+}
+
 async function initSession($: EngineInterface, sessionId: string, cwd: string): Promise<SessionState | null> {
   const { vars, home } = await readLayoutVars($);
   const l = layout({ get: (name) => (Object.hasOwn(vars, name) ? vars[name] : undefined), home });
@@ -128,19 +135,12 @@ async function initSession($: EngineInterface, sessionId: string, cwd: string): 
 
   // Independent of each other, so they go together. The realpath run below
   // cannot join them: its arguments are the repos the snapshot names.
-  const [snapshotText, entries] = await Promise.all([
-    readTextIfPresent($, l.hookSnapshotFile()),
-    listDirIfPresent($, markersDir),
-  ]);
-  let raw: unknown;
-  if (snapshotText !== null) {
-    try {
-      raw = JSON.parse(snapshotText);
-    } catch {
-      // a torn or hand-edited file coerces to the all-defaults snapshot
-    }
-  }
-  const snapshot = coerceSnapshot(raw, { defaultWorld: fallbackWorld, pluginRoot });
+  const [snapshotFile, entries] = await Promise.all([readSnapshotFile($, l.hookSnapshotFile()), listDirIfPresent($, markersDir)]);
+  // Same reading as apps/hook's loadSnapshot: no file is the pre-init
+  // default world; an unreadable, torn or hand-edited one owns nothing.
+  if (snapshotFile.present && snapshotFile.text === null) return null;
+  const snapshotText = snapshotFile.text;
+  const snapshot = snapshotFromText(snapshotText, { defaultWorld: fallbackWorld, pluginRoot });
 
   const wanted = [cwd];
   for (const w of snapshot.worlds) {
@@ -148,7 +148,11 @@ async function initSession($: EngineInterface, sessionId: string, cwd: string): 
   }
   const realpaths = await resolveRealpaths($, wanted, cwd, home);
   const real = (p: string): string => realpaths.get(p) ?? pureReal(p, cwd, home);
-  const world = resolveWorld(snapshot, cwd, real, fallbackWorld);
+  const world = resolveWorld(snapshot, cwd, real);
+  // Fail closed: no state means no queueing, sampling or injection here, and
+  // no SIL_HOOK_MODULE either, so the command hooks see the session, take the
+  // same refusal through the same resolveWorld, and log why.
+  if (world === null) return null;
 
   const markersOnDisk = new Set<string>();
   for (const entry of entries ?? []) markersOnDisk.add(entry.name);

@@ -7,9 +7,8 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { cwdUnder as cwdUnderWith, resolveWorld as resolveWorldWith } from "@sil/core/hook-snapshot";
+import { cwdUnder as cwdUnderWith, resolveWorld as resolveWorldWith, unownedReason } from "@sil/core/hook-snapshot";
 import type { HookSnapshot, HookWorld } from "./snapshot.ts";
-import { defaultWorld } from "./snapshot.ts";
 
 function realOrResolve(p: string): string {
   const abs = resolve(expandHome(p));
@@ -33,11 +32,13 @@ export function cwdUnder(cwd: string, repo: string): boolean {
 }
 
 /** Longest `repos` prefix match on cwd; the first world with an empty
- * `repos` list is the catch-all; no match at all falls back to the built-in
- * default world. */
-export function resolveWorld(snapshot: HookSnapshot, cwd: string): HookWorld {
-  return resolveWorldWith(snapshot, cwd, realOrResolve, defaultWorld());
+ * `repos` list is the catch-all; null when no world owns cwd or the snapshot
+ * is malformed. The caller must then leave the session alone. */
+export function resolveWorld(snapshot: HookSnapshot, cwd: string): HookWorld | null {
+  return resolveWorldWith(snapshot, cwd, realOrResolve);
 }
+
+export { unownedReason };
 
 /** `git rev-parse HEAD` in `cwd`, or null on any failure (not a repo, no
  * git, timeout). Bounded to 1s: this runs on the hook's hot path. */

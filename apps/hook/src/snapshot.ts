@@ -7,7 +7,7 @@
 
 import { readFileSync } from "node:fs";
 import * as paths from "@sil/core/paths";
-import { DEFAULT_WORKER, coerceSnapshot, defaultWorldFor } from "@sil/core/hook-snapshot";
+import { DEFAULT_WORKER, coerceSnapshot, defaultWorldFor, snapshotFromText } from "@sil/core/hook-snapshot";
 import type { HookSnapshot, HookWorld, WorkerConfig } from "@sil/core/hook-snapshot";
 
 export type { HookSnapshot, HookWorld, WorkerConfig };
@@ -21,17 +21,22 @@ function defaultPluginRoot(): string {
   return process.env["CLAUDE_PLUGIN_ROOT"] ?? paths.pluginRoot();
 }
 
-/** The snapshot file, or a single-default-world fallback when it is missing,
- * unparseable, or not an object. Never throws. */
+/** The snapshot file, or the single-default-world snapshot when there is no
+ * file (before `sil init`). A file that exists but cannot be read, parsed or
+ * coerced comes back with `malformed` set, so resolveWorld refuses every cwd
+ * instead of routing sessions to the default world. Never throws. */
 export function loadSnapshot(): HookSnapshot {
   const defaults = { defaultWorld: defaultWorld(), pluginRoot: defaultPluginRoot() };
-  let obj: unknown;
+  let text: string | null;
   try {
-    obj = JSON.parse(readFileSync(paths.hookSnapshotFile(), "utf8"));
-  } catch {
-    // an unreadable or torn file coerces to the all-defaults snapshot
+    text = readFileSync(paths.hookSnapshotFile(), "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ...coerceSnapshot(undefined, defaults), malformed: "hook snapshot is unreadable" };
+    }
+    text = null;
   }
-  return coerceSnapshot(obj, defaults);
+  return snapshotFromText(text, defaults);
 }
 
 /** Whether `sil init` has run: the snapshot file was actually read and

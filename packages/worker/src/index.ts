@@ -20,7 +20,7 @@ import {
   type World,
 } from "@sil/core";
 import type { ChatFn } from "@sil/providers";
-import { reflectSession } from "@sil/critic";
+import { InvalidCriticOutput, reflectSession } from "@sil/critic";
 import { compactUsageEvents, rebuild as rebuildScorecards, recordReflectRun, trimStreams } from "@sil/feedback";
 import { entryPath, listQueue, listQueueStrict, loadEntry, moveEntry, reflectedSessions, writeEntry, type Bucket } from "@sil/store";
 import { readDoc, saveDoc } from "@sil/statedb";
@@ -321,7 +321,7 @@ export function eligible(entry: QueueEntry, cfg: Config, now: Date): [boolean, s
 // --- run -----------------------------------------------------------------------
 
 function isTransient(e: unknown): boolean {
-  return e instanceof ProviderError || e instanceof ConfigError;
+  return e instanceof ProviderError || e instanceof ConfigError || e instanceof InvalidCriticOutput;
 }
 
 // The web UI polls worker.status every 5 seconds, so the file it reads keeps

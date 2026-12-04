@@ -6,7 +6,7 @@ import { AliasSemanticConfig, fsx, SECTIONS, type Config, type LlmConfig, type Q
 import { listLessons, listReflections, writeReflection } from "@sil/store";
 import type { ChatMessage } from "@sil/providers";
 import { closeState, readRecords } from "@sil/statedb";
-import { buildMessages, installedArtifacts, parseAnswer, reflectSession } from "../src/index.ts";
+import { InvalidCriticOutput, buildMessages, installedArtifacts, parseAnswer, reflectSession } from "../src/index.ts";
 import { setSilDirs, restoreEnv, writeSampleTranscript } from "../../transcript/test/fixture.ts";
 
 let tmpDir: string;
@@ -129,10 +129,29 @@ describe("parseAnswer", () => {
     expect(answer.reason).toBeTruthy();
   });
 
-  test("rejects non-JSON", () => {
-    const answer = parseAnswer("not json at all");
-    expect(answer.record).toBe(false);
-    expect(answer.pattern).toBeNull();
+  test("a top-level array is invalid output, even when it wraps an object", () => {
+    for (const text of ['[{"record":false}]', '[{"record":true,"pattern":"valid-slug"}]', '[{"record":true,"pattern":"valid-slug"}', "```json\n[{\"record\":false}]\n```"]) {
+      expect(() => parseAnswer(text)).toThrow(InvalidCriticOutput);
+    }
+  });
+
+  test("an object wrapped in prose still parses", () => {
+    expect(parseAnswer('Here is my answer: {"record":false} done').record).toBe(false);
+  });
+
+  test("treats unparseable replies as invalid output", () => {
+    for (const text of ["not json at all", "{invalid}"]) {
+      expect(() => parseAnswer(text)).toThrow(/critic reply/i);
+    }
+  });
+
+  test("accepts only a JSON boolean for record", () => {
+    for (const value of ["false", "true", 0, 1, null, [], {}]) {
+      expect(() => parseAnswer(JSON.stringify({ record: value, pattern: "valid-slug" }))).toThrow(/record/i);
+    }
+    expect(() => parseAnswer('{}')).toThrow(/record/i);
+    expect(parseAnswer('{"record":false}').record).toBe(false);
+    expect(parseAnswer(goodAnswer()).record).toBe(true);
   });
 
   test("a closed pattern is replaced by the mechanism the critic names", () => {

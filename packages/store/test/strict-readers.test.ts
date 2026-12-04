@@ -174,6 +174,19 @@ describe("readJsonlStrict", () => {
 });
 
 describe("ledger and config", () => {
+  test("loadLedger distinguishes a blank file from a missing or valid ledger", () => {
+    const path = join(tmp, "promotions.json");
+    expect(loadLedger(path).entries).toEqual({});
+    writeFileSync(path, JSON.stringify({ version: 1, entries: {} }));
+    expect(loadLedger(path).entries).toEqual({});
+    for (const text of ["", " \n\t "]) {
+      writeFileSync(path, text);
+      const err = thrown(() => loadLedger(path));
+      expect(err).toBeInstanceOf(StateReadError);
+      expect(err!.message).toContain("promotions.json");
+    }
+  });
+
   test("loadLedger: no file is empty, an unreachable one raises for every caller", () => {
     const dir = join(tmp, "target", "meta");
     mkdirSync(dir, { recursive: true });

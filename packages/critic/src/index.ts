@@ -246,22 +246,35 @@ export function buildMessages(pack: EvidencePack, opts: BuildOptions): ChatMessa
 
 const FENCE_RE = /^```[a-zA-Z]*\s*\n([\s\S]*?)\n?```\s*$/;
 
+export class InvalidCriticOutput extends Error {}
+
 export function parseAnswer(text: string): CriticAnswer {
   let cleaned = (text ?? "").trim();
   const fence = FENCE_RE.exec(cleaned);
   if (fence) cleaned = fence[1]!.trim();
 
+  // A whole reply that is valid JSON must itself be the object; slicing from
+  // the first "{" would unwrap an array and accept the object inside it.
+  if (cleaned.startsWith("[")) throw new InvalidCriticOutput("critic reply JSON is not an object");
+  try {
+    const whole: unknown = JSON.parse(cleaned);
+    if (!whole || typeof whole !== "object" || Array.isArray(whole)) throw new InvalidCriticOutput("critic reply JSON is not an object");
+    return validated(whole as Record<string, unknown>);
+  } catch (e) {
+    if (e instanceof InvalidCriticOutput) throw e;
+  }
+
   const start = cleaned.indexOf("{");
   const end = cleaned.lastIndexOf("}");
-  if (start === -1 || end === -1 || end < start) return rejected("no JSON object found in critic reply");
+  if (start === -1 || end === -1 || end < start) throw new InvalidCriticOutput("no JSON object found in critic reply");
 
   let data: unknown;
   try {
     data = JSON.parse(cleaned.slice(start, end + 1));
   } catch (e) {
-    return rejected(`unparseable critic reply: ${(e as Error).message}`);
+    throw new InvalidCriticOutput(`unparseable critic reply: ${(e as Error).message}`);
   }
-  if (!data || typeof data !== "object" || Array.isArray(data)) return rejected("critic reply JSON is not an object");
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new InvalidCriticOutput("critic reply JSON is not an object");
   return validated(data as Record<string, unknown>);
 }
 
@@ -291,7 +304,8 @@ function slugField(raw: unknown): string | null {
 }
 
 function validated(data: Record<string, unknown>): CriticAnswer {
-  const record = Boolean(data["record"]);
+  const record = data["record"];
+  if (typeof record !== "boolean") throw new InvalidCriticOutput("critic reply record must be a boolean");
   const pattern = slugField(data["pattern"]);
   const mechanism = slugField(data["mechanism"]);
   if (record && (!pattern || !isSlug(pattern))) return rejected(`record is true but pattern ${JSON.stringify(pattern)} is not a valid slug`);

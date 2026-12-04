@@ -17,12 +17,13 @@ export function loadLedger(path: string): LedgerT {
     throw new StateReadError(`the ledger ${basename(path)} cannot be read (${fsx.errnoCode(err)})`);
   }
   if (text === null) return Ledger.parse({});
+  if (text.trim() === "") throw new StateReadError(`the ledger ${basename(path)} is not a valid ledger`);
   return parseLedger(text, path);
 }
 
 export function parseLedger(text: string, label = "<text>"): LedgerT {
   try {
-    let raw: unknown = JSON.parse(text.trim() === "" ? "{}" : text);
+    let raw: unknown = JSON.parse(text);
     if (Array.isArray(raw)) {
       // V1 shape: a bare list of entries
       raw = { version: 1, entries: byPattern(raw) };

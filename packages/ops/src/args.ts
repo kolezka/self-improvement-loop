@@ -29,6 +29,10 @@ export type NoArgs = z.infer<typeof NoArgs>;
 export const WorldArgs = z.object({ world: z.string().regex(WORLD_RE).max(64) });
 export type WorldArgs = z.infer<typeof WorldArgs>;
 
+/** queue.list: with `world`, rows of that world only, cut before the cap. */
+export const QueueListArgs = z.object({ world: z.string().regex(WORLD_RE).max(64).optional() });
+export type QueueListArgs = z.infer<typeof QueueListArgs>;
+
 export const PatternArgs = WorldArgs.extend({ pattern: slug });
 export type PatternArgs = z.infer<typeof PatternArgs>;
 

@@ -241,7 +241,9 @@ describe("SessionStart before sil init", () => {
   // claimed "is active" here while apps/hook-module (which decides it from
   // whether the read itself succeeded) hinted at init for the exact same
   // file. Both now use "the read succeeded", not "the path exists".
-  test("treats an existing but unreadable snapshot the same as not initialized", () => {
+  // Since fail-closed world ownership, an unreadable snapshot owns no cwd: the
+  // session is left alone, so there is no status line to disagree about.
+  test("an existing but unreadable snapshot never claims active and owns nothing", () => {
     if (process.getuid?.() === 0) return; // root ignores file permissions
     writeSnapshot();
     chmodSync(paths.hookSnapshotFile(), 0o000);
@@ -249,9 +251,8 @@ describe("SessionStart before sil init", () => {
       const payload = { session_id: "sess-start-unreadable", hook_event_name: "SessionStart", source: "startup", cwd: hookEnv.root };
       const result = runHook(MAIN_TS, hookEnv, payload);
       expect(result.exitCode).toBe(0);
-      const text = JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext as string;
-      expect(text).toContain(`"${hookEnv.pluginRoot}/scripts/sil" init`);
-      expect(text).not.toContain("self-improvement-loop is active");
+      expect(result.stdout).not.toContain("self-improvement-loop is active");
+      expect(result.stdout.trim()).toBe("");
     } finally {
       chmodSync(paths.hookSnapshotFile(), 0o644);
     }

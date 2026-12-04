@@ -72,9 +72,10 @@ describe("getHandler", () => {
 });
 
 describe("a malformed snapshot", () => {
-  test("worlds as a number falls back to the default world, output intact", () => {
-    // `{"worlds": 5}` reached resolveWorld as a number and threw, which cost
-    // the whole SessionStart injection.
+  test("worlds as a number owns nothing: exit 0, no output, no throw", () => {
+    // `{"worlds": 5}` reached resolveWorld as a number and threw. It must not
+    // fall back to the default world either: that queued the session for a
+    // model no world chose. A malformed snapshot owns no cwd.
     writeSnapshotRaw({ version: 1, worlds: 5, worker: "nope", plugin_root: hookEnv.pluginRoot });
     const result = runHook(MAIN_TS, hookEnv, {
       session_id: "sess-bad-snapshot",
@@ -83,8 +84,7 @@ describe("a malformed snapshot", () => {
       cwd: hookEnv.root,
     });
     expect(result.exitCode).toBe(0);
-    const text = JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext as string;
-    expect(text).toContain("self-improvement-loop is active");
+    expect(result.stdout.trim()).toBe("");
   });
 
   test("loadSnapshot coerces every field independently", () => {

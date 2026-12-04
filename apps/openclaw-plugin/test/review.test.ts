@@ -1,8 +1,11 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listOps } from "@sil/ops";
+import { closeState, saveDoc } from "@sil/statedb";
+import { setQueueCleared, writeEntry } from "@sil/store";
+import { createServer } from "../../server/src/main.ts";
 import * as contract from "../src/contract.ts";
 import { createPlugin, type PluginApi } from "../src/index.ts";
 
@@ -44,6 +47,7 @@ const OPS = [
   { name: "logs.tail", tier: "read" },
   { name: "health.report", tier: "read" },
   { name: "config.get", tier: "read" },
+  { name: "config.set", tier: "local" },
   { name: "lessons.get", tier: "read" },
   { name: "lessons.capture", tier: "local" },
   { name: "mystery.op", tier: "read" },
@@ -245,23 +249,24 @@ test("own-world lesson keys and curation mutations are forwarded", async () => {
   }
 });
 
-test("worker.status is readable with operator.read and counts only this gateway's queue", async () => {
+test("worker.status is readable with operator.read and asks sil web for this gateway's world", async () => {
   writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
-  const up = upstream((seen) => seen.path === "/api/queue/list"
-    ? Response.json({
-        pending: [{ session_id: "a", world: "demo" }, { session_id: "b", world: "other" }, { session_id: "c", world: "other" }],
-        done: [{ session_id: "d", world: "demo" }, { session_id: "e", world: "other" }],
-        failed: [{ session_id: "f", world: "other" }], hidden: { done: 0, failed: 0 }, cleared: { done: null, failed: null },
-      })
-    : Response.json({ lock_held: true, lock_pid: 42, pending: 3, done: 9, failed: 1, last_run: "t", last_summary: { reflected: 5, curriculum: { other: {} } }, last_curriculum: { other: "t1", demo: "t2" } }));
+  const up = upstream((seen) => Response.json({
+    world: seen.query["world"], lock_held: true, lock_pid: 42, pending: 1, done: 1, failed: 0, last_run: "t",
+    // A stray world in a reply is dropped, never shown.
+    last_summary: { reflected: ["a"], failed: [], skipped: [], curriculum: { other: {}, demo: { staged: [] } }, duration_s: 2 },
+    last_curriculum: { other: "t1", demo: "t2" },
+  }));
   try {
     const actions = register(up.port);
     const result = await call(actions, "sil.get", { path: "api/worker/status", query: {} });
     expect(result.ok).toBe(true);
     expect(JSON.parse(result.result!.body)).toEqual({
-      lock_held: true, lock_pid: 42, pending: 1, done: 1, failed: 0,
-      last_run: "t", last_summary: null, last_curriculum: { demo: "t2" },
+      lock_held: true, lock_pid: 42, pending: 1, done: 1, failed: 0, last_run: "t",
+      last_summary: { reflected: ["a"], failed: [], skipped: [], curriculum: { demo: { staged: [] } }, duration_s: 2 },
+      last_curriculum: { demo: "t2" },
     });
+    expect(up.seen.map((s) => [s.path, s.query["world"]])).toEqual([["/api/worker/status", "demo"]]);
   } finally {
     await up.server.stop(true);
   }
@@ -283,11 +288,13 @@ test("queue.list and config.get show only this gateway's world", async () => {
   writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
   const up = upstream((seen) => seen.path === "/api/queue/list"
     ? Response.json({
+        // The row of another world checks the proxy's own filter.
         pending: [{ session_id: "a", world: "demo" }, { session_id: "b", world: "other" }],
         done: [{ session_id: "c", world: "other" }],
         failed: [{ session_id: "d", world: "demo" }],
         hidden: { done: 0, failed: 0 },
         cleared: { done: null, failed: null },
+        world: seen.query["world"],
       })
     : Response.json({ hook: {}, worlds: [{ name: "other" }, { name: "demo" }] }));
   try {
@@ -343,4 +350,123 @@ test("a write that times out reports an unknown outcome, not an unreachable serv
   expect(result.error).toContain("did not answer");
   expect(result.error).toContain("may have been applied");
   expect(result.error).not.toContain("unreachable");
+});
+
+test.each([
+  ["sil.admin", { path: "api/config/set", body: { config: { worlds: [{ name: "demo" }] } } }],
+  ["sil.post", { path: "api/config/set", body: { config: { worlds: [{ name: "demo" }] } } }],
+])("refuses config.set through %s without forwarding it", async (id, payload) => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream();
+  try {
+    const result = await call(register(up.port), id, payload);
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("config.set is not available through the gateway");
+    expect(up.seen).toEqual([]);
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test("queue.list and worker.status ask sil web for this world before its row cap", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  // sil web's queue.list: filter by the world argument when given, then keep
+  // the newest 200 rows per bucket.
+  const rows = [
+    ...Array.from({ length: 250 }, (_, i) => ({ session_id: `o${i}`, world: "other", last_stop: `2026-01-02T00:00:${String(i % 60).padStart(2, "0")}Z` })),
+    { session_id: "mine", world: "demo", last_stop: "2026-01-01T00:00:00Z" },
+  ];
+  const up = upstream((seen) => {
+    if (seen.path === "/api/queue/list") {
+      const world = seen.query["world"];
+      const pending = rows.filter((r) => world === undefined || r.world === world).slice(0, 200);
+      return Response.json({ pending, done: [], failed: [], hidden: { done: world === undefined ? 7 : 0, failed: 0 }, cleared: { done: null, failed: null }, ...(world === undefined ? {} : { world }) });
+    }
+    const world = seen.query["world"];
+    const pending = rows.filter((r) => world === undefined || r.world === world).length;
+    return Response.json({ lock_held: false, lock_pid: null, pending, done: 0, failed: 0, last_run: null, last_summary: null, last_curriculum: {}, ...(world === undefined ? {} : { world }) });
+  });
+  try {
+    const actions = register(up.port);
+    const queue = JSON.parse((await call(actions, "sil.get", { path: "api/queue/list", query: {} })).result!.body);
+    expect(queue.pending.map((r: { session_id: string }) => r.session_id)).toEqual(["mine"]);
+    expect(queue.hidden).toEqual({ done: 0, failed: 0 });
+    const status = JSON.parse((await call(actions, "sil.get", { path: "api/worker/status", query: {} })).result!.body);
+    expect(status.pending).toBe(1);
+    expect(up.seen.map((s) => [s.path, s.query["world"]])).toEqual([["/api/queue/list", "demo"], ["/api/worker/status", "demo"]]);
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test.each([
+  ["queue.list", "api/queue/list", { pending: [], done: [], failed: [], hidden: { done: 9, failed: 0 }, cleared: { done: null, failed: null } }],
+  ["worker.status", "api/worker/status", { lock_held: false, lock_pid: null, pending: 0, done: 9, failed: 0, last_run: null, last_summary: null, last_curriculum: {} }],
+])("refuses a %s reply that sil web did not hold to this world", async (_op, path, reply) => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream(() => Response.json(reply));
+  try {
+    const result = await call(register(up.port), "sil.get", { path, query: {} });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("was not held to world \"demo\"");
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+describe("against a real sil web", () => {
+  const SIL_KEYS = ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR"];
+  let saved: Record<string, string | undefined>;
+  let server: { port?: number; stop(force?: boolean): unknown } | null = null;
+
+  beforeEach(() => {
+    saved = Object.fromEntries(SIL_KEYS.map((k) => [k, process.env[k]]));
+    for (const k of SIL_KEYS) process.env[k] = join(dir, k.toLowerCase());
+  });
+
+  afterEach(async () => {
+    await server?.stop(true);
+    server = null;
+    closeState();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  function row(sessionId: string, world: string, lastStop: string) {
+    return {
+      session_id: sessionId, transcript_path: "/tmp/t.jsonl", cwd: "/tmp", world, git_head: null,
+      first_stop: lastStop, last_stop: lastStop, stops: 1, ended: true, tool_uses: 1, attempts: 0, result: "recorded",
+    };
+  }
+
+  test("worker.status counts this world's rows uncapped after a queue.clear, and shows its own last run", async () => {
+    // 230 done rows of demo, 300 newer ones of other, then a clear that hides them all.
+    for (let i = 0; i < 230; i++) writeEntry("done", row(`d${i}`, "demo", "2026-01-01T00:00:00.000Z"));
+    for (let i = 0; i < 300; i++) writeEntry("done", row(`o${i}`, "other", "2026-02-01T00:00:00.000Z"));
+    setQueueCleared("done", "2026-03-01T00:00:00.000Z");
+    saveDoc("worker_status", null, {
+      last_run: "2026-03-02T00:00:00.000Z",
+      last_summary: { reflected: ["d1", "o1"], failed: [], skipped: [], curriculum: { other: {}, demo: {} }, duration_s: 1 },
+      by_world: {
+        demo: { last_run: "2026-03-01T12:00:00.000Z", last_summary: { reflected: ["d1"], failed: [], skipped: [], curriculum: {}, duration_s: 1 } },
+        other: { last_run: "2026-03-02T00:00:00.000Z", last_summary: { reflected: ["o1"], failed: [], skipped: [], curriculum: {}, duration_s: 1 } },
+      },
+    });
+    writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+    server = createServer({ port: 0, host: "127.0.0.1", token: "fixture-token" });
+    const actions = register(server.port!);
+
+    const result = await call(actions, "sil.get", { path: "api/worker/status", query: {} });
+    expect(result.ok).toBe(true);
+    const status = JSON.parse(result.result!.body);
+    expect([status.pending, status.done, status.failed]).toEqual([0, 230, 0]);
+    expect(status.last_run).toBe("2026-03-01T12:00:00.000Z");
+    expect(status.last_summary.reflected).toEqual(["d1"]);
+
+    const queue = JSON.parse((await call(actions, "sil.get", { path: "api/queue/list", query: {} })).result!.body);
+    expect(queue.done).toEqual([]);
+    expect(queue.hidden).toEqual({ done: 230, failed: 0 });
+  });
 });

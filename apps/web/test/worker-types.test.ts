@@ -2,7 +2,7 @@
 // unsafe `as Record<string, RunReport>` cast in WorkerStatus.svelte.
 
 import { describe, expect, test } from "bun:test";
-import { normalizeCurriculum, type RunReport } from "../src/lib/worker-types.ts";
+import { noRunText, normalizeCurriculum, type RunReport } from "../src/lib/worker-types.ts";
 
 describe("normalizeCurriculum", () => {
   test("keys the exact {error} shape the worker writes on a curriculum throw", () => {
@@ -49,5 +49,17 @@ describe("normalizeCurriculum", () => {
     const raw: Record<string, unknown> = { world_a: { error: "boom" } };
     const asOldCodeAssumed = Object.values(raw) as RunReport[];
     expect(() => asOldCodeAssumed[0].staged.join(", ")).toThrow();
+  });
+});
+
+describe("noRunText", () => {
+  test("standalone sil web says the worker has not run", () => {
+    expect(noRunText(false)).toEqual({ title: "No run recorded yet.", detail: "Run the worker to reflect on queued sessions." });
+  });
+
+  test("the gateway does not claim the worker never ran", () => {
+    const text = noRunText(true);
+    expect(text.title).toBe("No run recorded for this world yet.");
+    expect(text.detail).toContain("runs from before this version are not split by world");
   });
 });

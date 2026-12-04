@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { type ActionId, actionFor, isApiPath, isReadAction, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
+import { type ActionId, actionFor, gatewayRefusal, isApiPath, isReadAction, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
 import type { Settings } from "./settings.ts";
 
 const TOKEN = /^[A-Za-z0-9_-]{1,4096}$/;
@@ -109,6 +109,9 @@ function filterReply(op: string, body: string, world: string): string {
   if (op === "config.get") {
     out["worlds"] = ofWorld(op, out["worlds"], world, "name");
   } else if (op === "queue.list") {
+    // hidden counts the rows a queue.clear cut off; only a reply sil web held
+    // to this world counts them for this world alone.
+    if (out["world"] !== world) throw new Error(`sil web ${op} was not held to world "${world}"`);
     for (const bucket of ["pending", "done", "failed"]) out[bucket] = ofWorld(op, out[bucket], world, "world");
   } else {
     throw new Error(`no reply filter for ${op}`);
@@ -194,6 +197,8 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
     const path = payload["path"];
     if (!isApiPath(path)) return { ok: false, error: "not a sil web API path" };
     const op = opForPath(path);
+    const refusal = gatewayRefusal(op);
+    if (refusal !== null) return { ok: false, error: refusal };
     const read = isReadAction(id);
     const args = read ? (payload["query"] ?? {}) : payload["body"];
     if (args === null || typeof args !== "object" || Array.isArray(args)) return { ok: false, error: "arguments must be an object" };
@@ -221,7 +226,12 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
 
     let res: Reply;
     if (read) {
-      res = await get(path, args as Record<string, unknown>);
+      // queue.list cuts each bucket to its newest rows across every world, so
+      // the world goes upstream and is filtered before that cut; hidden then
+      // counts this world only. worker.status counts, last run and summary
+      // come back for this world. Both replies are checked again below.
+      const query = op === "queue.list" || op === "worker.status" ? { ...(args as Record<string, unknown>), world } : args as Record<string, unknown>;
+      res = await get(path, query);
     } else {
       res = await send(new URL(`/${path}`, base()), {
         method: "POST",
@@ -239,33 +249,42 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
     return { ok: true, result: { status: res.status, body } };
   }
 
-  /** worker.status in the shape the console reads, held to this world: queue
-   * counts are this world's, last_curriculum keeps only this world, and
-   * last_summary (a run over every world) is withheld. */
+  /** worker.status in the shape the console reads, held to this world. sil
+   * web computes it for the world sent upstream: counts uncapped and blind to
+   * queue.clear, this world's last run and run summary. A reply not held to
+   * this world is refused, never passed through. */
   async function workerStatusOf(body: string, world: string): Promise<string> {
     const status = parseReply("worker.status", body);
+    if (field(status, "world") !== world) throw new Error(`sil web worker.status was not held to world "${world}"`);
     const lockHeld = field(status, "lock_held");
     const lockPid = field(status, "lock_pid");
     const lastRun = field(status, "last_run");
+    const summary = field(status, "last_summary");
     const curriculum = field(status, "last_curriculum");
+    const counts = ["pending", "done", "failed"].map((bucket) => field(status, bucket));
     if (typeof lockHeld !== "boolean" || !(lockPid === null || typeof lockPid === "number")
       || !(lastRun === null || typeof lastRun === "string")
+      || !counts.every((n) => typeof n === "number")
+      || !(summary === null || (typeof summary === "object" && !Array.isArray(summary)))
       || curriculum === null || typeof curriculum !== "object" || Array.isArray(curriculum)) {
       throw new Error("sil web worker.status did not return the expected fields");
     }
-    const queue = await get("api/queue/list", {});
-    if (!queue.ok) throw new Error(`sil web queue.list failed (${queue.status})`);
-    const lists = parseReply("queue.list", queue.body);
-    const count = (bucket: string) => ofWorld("queue.list", field(lists, bucket), world, "world").length;
     const own = (curriculum as Record<string, unknown>)[world];
+    let ownSummary: unknown = null;
+    if (summary !== null) {
+      const runs = field(summary, "curriculum");
+      if (runs === null || typeof runs !== "object" || Array.isArray(runs)) throw new Error("sil web worker.status did not return the expected fields");
+      const ownRun = (runs as Record<string, unknown>)[world];
+      ownSummary = { ...(summary as Record<string, unknown>), curriculum: ownRun === undefined ? {} : { [world]: ownRun } };
+    }
     return JSON.stringify({
       lock_held: lockHeld,
       lock_pid: lockPid,
-      pending: count("pending"),
-      done: count("done"),
-      failed: count("failed"),
+      pending: counts[0],
+      done: counts[1],
+      failed: counts[2],
       last_run: lastRun,
-      last_summary: null,
+      last_summary: ownSummary,
       last_curriculum: typeof own === "string" ? { [world]: own } : {},
     });
   }

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { call } from "../lib/api.ts";
+  import { runtime } from "../lib/runtime.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
 
   let editorText = $state("");
@@ -10,6 +11,9 @@
   let newCanonical = $state("");
 
   const aliasRows = $derived(Object.entries(aliases));
+  // The gateway shows config.yaml cut down to its own world, so saving that
+  // view would drop every other world. The proxy refuses config.set too.
+  const configReadOnly = runtime.gateway;
 
   async function loadConfig() {
     try {
@@ -91,12 +95,18 @@
   <div class="panel__body">
     <div class="field editor">
       <label for="config-editor">Configuration, JSON view</label>
-      <textarea id="config-editor" spellcheck="false" bind:value={editorText}></textarea>
-      <span class="hint">Edited as JSON. It is parsed and validated before it is written back to config.yaml.</span>
+      <textarea id="config-editor" spellcheck="false" readonly={configReadOnly} bind:value={editorText}></textarea>
+      {#if configReadOnly}
+        <span class="hint">Read only here: this view holds only this gateway's world. Edit config.yaml with standalone <code>sil web</code> or the sil CLI.</span>
+      {:else}
+        <span class="hint">Edited as JSON. It is parsed and validated before it is written back to config.yaml.</span>
+      {/if}
     </div>
     <div class="toolbar">
       <button onclick={loadConfig}>Reload</button>
-      <button class="primary" onclick={saveConfig}>Save config</button>
+      {#if !configReadOnly}
+        <button class="primary" onclick={saveConfig}>Save config</button>
+      {/if}
     </div>
   </div>
 </div>

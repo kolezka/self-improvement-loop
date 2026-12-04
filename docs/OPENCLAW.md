@@ -34,8 +34,10 @@ first. The config sets `sil`, `world`, `agents`, `cacheFile`, `webPort` (from
 `web.port` in the sil config), and `tokenFile`. With `--enable` the same values
 also go into `plugins.entries.self-improvement-loop.config` in `openclaw.json`,
 because `openclaw plugins install` replaces the plugin dir and drops
-`sil-config.json`. Entry config wins over the file. Keys you added to the entry
-config yourself are kept.
+`sil-config.json`. Entry config wins over the file. Only keys the plugin
+manifest's `configSchema` defines are kept: the schema rejects any other key,
+so legacy keys such as `reflect`, `sync`, `bootstrapFile` and `stateDir` are
+dropped on upgrade.
 
 - `--agents` is the hook allowlist. When empty, the plugin injects nothing and
   spawns nothing. The review page does not depend on this list.
@@ -43,7 +45,11 @@ config yourself are kept.
   `config`, `hooks.allowConversationAccess: true` and, for a
   world with `skills_link_dir`, adds that dir's real path to
   `skills.load.allowSymlinkTargets`. Both edits go in one write with one backup,
-  `openclaw.json.sil-bak`. Nothing else in `openclaw.json` is touched, in
+  `openclaw.json.sil-bak`. The backup is written only when none exists, so it
+  stays the config from before the first sil install; delete it to take a new
+  one. Both files keep the permission bits of the original `openclaw.json`.
+  `openclaw.json` is written before the plugin is copied, so a refused write
+  leaves no plugin copy. Nothing else in `openclaw.json` is touched, in
   particular not `skills.load.extraDirs`.
 
 The plugin needs conversation access (`hooks.allowConversationAccess: true` on
@@ -62,11 +68,21 @@ sil schedule install --systemd --web \
 On top of the worker timer and the web service this writes:
 
 - `sil-openclaw-scan.timer`: every 10 minutes,
-  `sil openclaw scan --agents <ids> --max-age-hours 24`. A session that never
+  `sil openclaw scan --agents <ids> --max-age-hours 24 --world <world>`, so
+  gateway sessions land in the gateway world, not the catch-all. A session that never
   ends still gets reflected.
 - `sil-deliver.timer`: every 2 minutes, `sil openclaw deliver --world <world>`.
   The worker service also runs it after each pass (`ExecStartPost`), so an
   accepted lesson reaches the agent within minutes.
+
+The web service writes its stdout to the web log, so `sil web` prints the
+token in the URL only when stdout is a terminal. Under a supervisor it prints
+the URL without the `#<token>` fragment and names the token file. `logs.tail`
+and the console log stream also blank a token-shaped URL fragment. Releases
+before this change printed the token into the web log, where any console
+reader (read-only gateway operators included) could see it. On an existing
+install, rotate it: delete `web-token` in the sil state dir and restart the web
+service.
 
 Every unit reads `EnvironmentFile=%h/.config/sil/env` (mode 600). Put
 `LITELLM_API_KEY` and `SIL_REDACTION_PATTERNS` there. A missing file fails the
@@ -126,7 +142,9 @@ worlds:
 
 - `skills_link_dir`: an accepted skill is symlinked here instead of into the
   Claude config dir. Retire removes the link, `sil artifacts relink` repairs it,
-  and a real directory already at that path is refused. The dir should be one
+  and a real directory already at that path is refused. Worlds may share one
+  link dir: a link there that resolves into another world's skills is never
+  replaced on accept or removed on retire, the accept is refused instead. The dir should be one
   of the gateway's `skills.load.extraDirs`. The gateway skips a symlinked skill
   that resolves outside its root unless the real target is in
   `skills.load.allowSymlinkTargets`, which is what `install --enable` adds.

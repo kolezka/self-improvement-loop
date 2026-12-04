@@ -33,6 +33,9 @@ export interface WebOptions {
   open?: boolean;
   host?: string;
   watch?: boolean;
+  // Whether stdout is a terminal; defaults to process.stdout.isTTY. The token
+  // is printed only to a terminal, never into a supervisor log.
+  tty?: boolean;
 }
 
 /** What a running SIL web UI says about itself on health.build. */
@@ -86,9 +89,10 @@ export async function cmdWeb(opts: WebOptions): Promise<number> {
   const cfg = loadConfig();
   const port = opts.port ?? cfg.web.port;
   const host = opts.host ?? cfg.web.host;
+  const tty = opts.tty ?? process.stdout.isTTY === true;
   let server: ReturnType<typeof serve>;
   try {
-    server = serve({ host, port, token: opts.token, allowedHosts: cfg.web.allowed_hosts });
+    server = serve({ host, port, token: opts.token, allowedHosts: cfg.web.allowed_hosts, tty });
   } catch (err) {
     if (fsx.errnoCode(err) !== "EADDRINUSE") throw err;
     const running = await probeRunningWeb(host, port);
@@ -102,7 +106,9 @@ export async function cmdWeb(opts: WebOptions): Promise<number> {
     // off loopback, where the running instance requires it.
     const token = isLoopbackHost(host) ? null : storedToken();
     const url = `http://${urlHost(host)}:${port}/${token ? `#${token}` : ""}`;
-    console.log(`web UI already running: ${url}`);
+    const shown = tty ? url : `http://${urlHost(host)}:${port}/`;
+    console.log(`web UI already running: ${shown}`);
+    if (token && !tty) console.log(`token not printed (stdout is not a terminal): append #<token> from ${paths.webTokenFile()}`);
     const since = running.server_started ? `, started ${running.server_started}` : "";
     const from = running.plugin_root ? `, from ${running.plugin_root}` : "";
     console.log(`sil ${running.version}${since}${from}`);

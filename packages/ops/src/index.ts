@@ -62,7 +62,7 @@ register({ name: "lessons.list", tier: "read", gate: "none", args: Args.WorldArg
 register({ name: "logs.tail", tier: "read", gate: "none", args: Args.LogArgs, fn: logs.logsTail, doc: "Last N lines of one engine log." });
 
 // web console: live logs and revise
-export { tailLines } from "./handlers/logs.ts";
+export { redactLogLine, tailLines } from "./handlers/logs.ts";
 register({ name: "review.revise", tier: "local", gate: "reviewed_state", args: Args.ReviseArgs, fn: review.reviewRevise, doc: "Ask the drafter to revise a staged proposal from a human instruction; reviewed_state must match." });
 
 // web console: preview and verify

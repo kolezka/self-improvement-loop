@@ -47,6 +47,14 @@ export function tailLines(path: string, n: number, io: TailIo = REAL_TAIL_IO, kn
   return lines.slice(-n);
 }
 
+// A web token in a URL fragment (base64url, 32 random bytes = 43 chars). Older
+// releases printed it into the web log, which any console reader can tail.
+const URL_TOKEN_RE = /(:\/\/[^\s/#]{1,256}\/#)[A-Za-z0-9_-]{32,}/g;
+
+export function redactLogLine(line: string): string {
+  return line.replace(URL_TOKEN_RE, "$1<redacted>");
+}
+
 export function logsTail(args: LogArgs) {
   const path = paths.logFile(args.name);
   // One statSync instead of existsSync-then-statSync: the two-call form can
@@ -67,5 +75,5 @@ export function logsTail(args: LogArgs) {
   } catch (err) {
     throw new StateReadError(`the ${args.name} log cannot be read (${fsx.errnoCode(err)})`);
   }
-  return { name: args.name, path, exists: true, size, lines };
+  return { name: args.name, path, exists: true, size, lines: lines.map(redactLogLine) };
 }

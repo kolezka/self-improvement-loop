@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { evidencePack, loadRedactionPatterns, redactEvidencePack, redactText, RedactionConfigError, type EvidencePack } from "../src/index.ts";
 import { sampleRecords, writeTranscript } from "./fixture.ts";
 import { FAKE } from "../../core/test/secret-fixtures.ts";
+import { redactSecrets } from "@sil/core/redact";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -36,6 +37,18 @@ describe("evidence redaction", () => {
       git: { ...pack.git, diff_excerpt: "diff <REDACTED:anthropic_key>" } });
     expect(pack.prompts).toEqual([`prompt ${secret}`]);
     expect(result).not.toBe(pack);
+  });
+
+  test("configured patterns plus the provider scrubber never leave a PEM key body", () => {
+    const body = "NOTASECRETPEMBODYSENTINEL0123456789abcdef";
+    const pem = `key:\n-----BEGIN RSA PRIVATE KEY-----\n${body}\n${body}\n-----END RSA PRIVATE KEY-----\ntail`;
+    for (const config of [[], [["anthropic_key", "sk-ant-[a-z0-9]+", "g"]]]) {
+      const patterns = loadRedactionPatterns(patternFile(config));
+      const pack = { prompts: [pem], truncated: [pem.slice(0, pem.indexOf("-----END"))] } as unknown as EvidencePack;
+      const prompt = redactSecrets(JSON.stringify(redactEvidencePack(pack, patterns)));
+      expect(prompt).not.toContain(body);
+      expect(redactSecrets(redactText(pem, patterns))).not.toContain(body);
+    }
   });
 
   test("redacts all occurrences of the built-in secret pattern", () => {

@@ -59,6 +59,22 @@ describe("sil web on a port that is already bound", () => {
     expect(err).toEqual([]);
   });
 
+  test("a running tokened UI: the token is not printed when stdout is not a terminal", async () => {
+    const sentinel = "NOTATOKENSENTINEL_abcdefghijklmnopqrstuvwxyz0123";
+    writeFileSync(join(process.env["SIL_STATE_DIR"]!, "web-token"), sentinel + "\n");
+    const running = createServer({ port: 0, host: "0.0.0.0", token: sentinel });
+    stops.push(() => running.stop(true));
+    const port = running.port!;
+
+    const code = await cmdWeb({ port, host: "0.0.0.0", watch: false, tty: false });
+
+    expect(code).toBe(0);
+    const text = out.join("\n");
+    expect(text).toContain("already running");
+    expect(text).not.toContain(sentinel);
+    expect(text).toContain(`http://127.0.0.1:${port}/`);
+  });
+
   test("a foreign listener: names the port, exits 1, no throw", async () => {
     const other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("not sil", { status: 404 }) });
     stops.push(() => other.stop(true));

@@ -521,7 +521,7 @@ describe("OpenClaw gateway jobs", () => {
   test("systemd adds the scan and deliver timers, reads the env file and delivers after a worker pass", () => {
     const units = renderSystemd(60, true, OS_MINIMAL_PATH, OC);
     for (const name of SYSTEMD_OPENCLAW_UNITS) expect(Object.keys(units)).toContain(name);
-    expect(units["sil-openclaw-scan.service"]).toContain(`${shimPath()} openclaw scan --agents software-factory,sre --max-age-hours 24`);
+    expect(units["sil-openclaw-scan.service"]).toContain(`${shimPath()} openclaw scan --agents software-factory,sre --max-age-hours 24 --world synergy`);
     expect(units["sil-openclaw-scan.timer"]).toContain("OnUnitActiveSec=10min");
     expect(units["sil-deliver.service"]).toContain(`ExecStart=${shimPath()} openclaw deliver --world synergy`);
     expect(units["sil-deliver.timer"]).toContain("OnUnitActiveSec=2min");
@@ -550,6 +550,7 @@ describe("OpenClaw gateway jobs", () => {
   test("launchd adds a scan and a deliver agent", () => {
     const units = renderLaunchd(60, false, OS_MINIMAL_PATH, OC);
     for (const name of LAUNCHD_OPENCLAW_PLISTS) expect(Object.keys(units)).toContain(name);
+    expect(units[LAUNCHD_OPENCLAW_PLISTS[0]]).toContain("<string>--world</string>\n    <string>synergy</string>");
     expect(units[LAUNCHD_OPENCLAW_PLISTS[1]]).toContain("<string>deliver</string>");
     expect(units[LAUNCHD_OPENCLAW_PLISTS[1]]).toContain("<integer>120</integer>");
     expect(unitPath("launchd", units[LAUNCHD_OPENCLAW_PLISTS[0]]!)).not.toBeNull();

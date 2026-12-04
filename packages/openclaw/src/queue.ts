@@ -2,12 +2,26 @@
 // use. The worker reads one queue and does not care which host wrote it: the
 // transcript parser detects the format from the file.
 
-import { fsx, SKIPPED_BELOW_MIN_TOOL_USES, worldForCwd, worldNamed, type Config, type QueueEntry } from "@sil/core";
+import { existsSync } from "node:fs";
+import {
+  fsx,
+  SKIPPED_BELOW_MIN_TOOL_USES,
+  SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX,
+  worldForCwd,
+  worldNamed,
+  type Config,
+  type QueueEntry,
+} from "@sil/core";
 import { loadEntry, writeEntry } from "@sil/store";
 import type { OpenclawSession } from "./sessions.ts";
 import { listSessions } from "./sessions.ts";
+import { materializedFile, materializeSession, SKIPPED_NO_EVENTS } from "./materialize.ts";
+import { agentStoreFile, checkSchema, listWindows, openStore, TranscriptDecodeError, TranscriptSchemaError, type StoreWindow } from "./store.ts";
+import type { Database } from "bun:sqlite";
 
-export type EnqueueStatus = "queued" | "updated" | "skipped";
+/** `failed`: the session was written to the failed bucket. `error`: nothing
+ * was written (an agent without a store), the caller reports it and exits 1. */
+export type EnqueueStatus = "queued" | "updated" | "skipped" | "failed" | "error";
 
 export interface EnqueueResult {
   session_id: string;
@@ -38,6 +52,9 @@ export function enqueueSession(cfg: Config, session: OpenclawSession, opts: Enqu
     // and has no Stop hook to re-queue it, so the next scan must be able to,
     // or a session that grows past the bar is never reflected on.
     if (bucket === "done" && prior.result === SKIPPED_BELOW_MIN_TOOL_USES) continue;
+    // Same for a session OpenClaw reported unavailable at session_end: once a
+    // scan finds its events it is reflected like any other.
+    if (bucket === "done" && prior.result?.startsWith(SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX) === true) continue;
     return { session_id: session.session_id, status: "skipped", world, reason: `already ${bucket}` };
   }
 
@@ -83,6 +100,138 @@ export function scanSessions(cfg: Config, opts: ScanOptions = {}): EnqueueResult
   for (const session of listSessions(opts.env ?? process.env)) {
     if (cutoff && session.mtime_ms < cutoff) continue;
     out.push(enqueueSession(cfg, session, { ended: opts.ended, world: opts.world }));
+  }
+  return out;
+}
+
+export interface StoreEnqueueOptions extends EnqueueOptions {
+  /** OpenClaw's reason the transcript was unavailable at session_end. Used
+   * only when the store holds no events for the session. */
+  unavailable?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Retire a store session without a reflection, unless it is already queued
+ * or reflected. */
+function retire(cfg: Config, agentId: string, sessionId: string, bucket: "done" | "failed", result: string, opts: EnqueueOptions): EnqueueResult {
+  for (const b of ["pending", "done", "failed"] as const) {
+    if (loadEntry(b, sessionId) !== null) return { session_id: sessionId, status: "skipped", world: opts.world ?? "", reason: `already ${b}` };
+  }
+  const world = opts.world !== undefined ? worldNamed(cfg, opts.world).name : "";
+  const now = fsx.nowIso();
+  writeEntry(bucket, {
+    session_id: sessionId,
+    transcript_path: materializedFile(agentId, sessionId),
+    // No cwd is known without a decoded session header; the worker never
+    // reads a retired entry.
+    cwd: "",
+    world,
+    world_forced: opts.world !== undefined,
+    git_head: null,
+    first_stop: now,
+    last_stop: now,
+    stops: 1,
+    ended: opts.ended === true,
+    tool_uses: 0,
+    attempts: 0,
+    result,
+  });
+  return { session_id: sessionId, status: bucket === "done" ? "skipped" : "failed", world, reason: result };
+}
+
+function enqueueWindow(cfg: Config, db: Database, agentId: string, window: StoreWindow, opts: StoreEnqueueOptions): EnqueueResult {
+  const sessionId = window.session_id;
+  let out;
+  try {
+    out = materializeSession(db, agentId, window);
+  } catch (err) {
+    if (err instanceof TranscriptDecodeError) return retire(cfg, agentId, sessionId, "failed", err.message, opts);
+    throw err;
+  }
+  if ("skipped" in out) {
+    if (out.skipped === SKIPPED_NO_EVENTS) {
+      if (opts.unavailable === undefined) return { session_id: sessionId, status: "skipped", world: opts.world ?? "", reason: SKIPPED_NO_EVENTS };
+      return retire(cfg, agentId, sessionId, "done", SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX + opts.unavailable, opts);
+    }
+    return retire(cfg, agentId, sessionId, "done", out.skipped, opts);
+  }
+  return enqueueSession(
+    cfg,
+    { agent_id: agentId, session_id: sessionId, file: out.file, cwd: out.cwd, mtime_ms: out.mtime_ms },
+    { ended: opts.ended, world: opts.world },
+  );
+}
+
+function openChecked(agentId: string, env: NodeJS.ProcessEnv): Database {
+  const db = openStore(agentStoreFile(agentId, env));
+  try {
+    checkSchema(db);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  return db;
+}
+
+/** Queue one session from an agent's SQLite store, read by primary key. */
+export function enqueueStoreSession(cfg: Config, agentId: string, sessionId: string, opts: StoreEnqueueOptions = {}): EnqueueResult {
+  const env = opts.env ?? process.env;
+  let db: Database;
+  try {
+    db = openChecked(agentId, env);
+  } catch (err) {
+    if (err instanceof TranscriptSchemaError) return retire(cfg, agentId, sessionId, "failed", err.message, opts);
+    throw err;
+  }
+  try {
+    const window = db
+      .query("SELECT session_id, session_key, started_at, ended_at, status, transcript_updated_at FROM session_windows WHERE session_id = ?")
+      .get(sessionId) as StoreWindow | null;
+    if (window === null) throw new Error(`no OpenClaw session ${sessionId} in the ${agentId} store`);
+    return enqueueWindow(cfg, db, agentId, window, opts);
+  } finally {
+    db.close();
+  }
+}
+
+export interface StoreScanOptions {
+  /** Agent ids whose stores are read. Required: there is no default agent. */
+  agents: string[];
+  /** Only sessions updated within this many hours. 0 means no age limit. */
+  maxAgeHours: number;
+  world?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Queue every session in the allowlisted agents' stores updated within the
+ * window. A store that is missing or whose schema changed is one `error`
+ * result for that agent; the other agents are still scanned. */
+export function scanStore(cfg: Config, opts: StoreScanOptions): EnqueueResult[] {
+  if (opts.agents.length === 0) throw new Error("scanStore needs at least one agent id");
+  const env = opts.env ?? process.env;
+  const since = opts.maxAgeHours > 0 ? Date.now() - opts.maxAgeHours * 3_600_000 : 0;
+  const out: EnqueueResult[] = [];
+  for (const agentId of opts.agents) {
+    const file = agentStoreFile(agentId, env);
+    if (!existsSync(file)) {
+      out.push({ session_id: "", status: "error", world: opts.world ?? "", reason: `agent ${agentId}: no OpenClaw store at ${file}` });
+      continue;
+    }
+    let db: Database;
+    try {
+      db = openChecked(agentId, env);
+    } catch (err) {
+      if (!(err instanceof TranscriptSchemaError)) throw err;
+      out.push({ session_id: "", status: "error", world: opts.world ?? "", reason: `agent ${agentId}: ${err.message}` });
+      continue;
+    }
+    try {
+      for (const window of listWindows(db, since)) {
+        out.push(enqueueWindow(cfg, db, agentId, window, { world: opts.world, env }));
+      }
+    } finally {
+      db.close();
+    }
   }
   return out;
 }

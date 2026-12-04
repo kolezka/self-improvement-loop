@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { loadEntry } from "@sil/store";
+import { agentStoreFile } from "@sil/openclaw";
+import { buildStore, sampleEvents } from "../../../packages/openclaw/test/fixtures/store.ts";
 import { run } from "../src/main.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..");
@@ -128,6 +131,56 @@ describe("sil openclaw scan and enqueue", () => {
     installOpenclaw();
     expect(await run(["init"])).toBe(0);
     expect(await run(["openclaw", "enqueue", "--session", "nope"])).toBe(1);
+  });
+});
+
+describe("sil openclaw scan and enqueue from the SQLite store", () => {
+  function storeFor(agentId: string, ids: string[], events = true): void {
+    const file = agentStoreFile(agentId, { OPENCLAW_CONFIG_DIR: ocDir });
+    mkdirSync(join(file, ".."), { recursive: true });
+    const now = Date.now();
+    buildStore(file, ids.map((id, i) => ({ id, key: `agent:${agentId}:${id}`, events: events ? sampleEvents(id, tmp) : [], updatedAt: now - i * 1000 })));
+  }
+
+  test("scan --agents queues only the listed agents' sessions", async () => {
+    installOpenclaw();
+    storeFor("software-factory", ["sf1"]);
+    storeFor("inkitt", ["ik1"]);
+    expect(await run(["init"])).toBe(0);
+    out = [];
+    expect(await run(["openclaw", "scan", "--agents", "software-factory", "--max-age-hours", "24", "--json"])).toBe(0);
+    const results = JSON.parse(out.join("\n")) as Array<Record<string, unknown>>;
+    expect(results.map((r) => [r["session_id"], r["status"]])).toEqual([["sf1", "queued"]]);
+    expect(loadEntry("pending", "ik1")).toBeNull();
+  });
+
+  test("scan --agents with an agent that has no store prints an error line and exits 1", async () => {
+    installOpenclaw();
+    storeFor("software-factory", ["sf1"]);
+    expect(await run(["init"])).toBe(0);
+    out = [];
+    expect(await run(["openclaw", "scan", "--agents", "software-factory,ghost"])).toBe(1);
+    expect(out.some((l) => l.startsWith("error") && l.includes(agentStoreFile("ghost", { OPENCLAW_CONFIG_DIR: ocDir })))).toBe(true);
+    expect(loadEntry("pending", "sf1")).not.toBeNull();
+  });
+
+  test("enqueue --agent reads the store and --ended marks the entry", async () => {
+    installOpenclaw();
+    storeFor("software-factory", ["s1"]);
+    expect(await run(["init"])).toBe(0);
+    out = [];
+    expect(await run(["openclaw", "enqueue", "--session", "s1", "--agent", "software-factory", "--ended", "--json"])).toBe(0);
+    const result = (JSON.parse(out.join("\n")) as Array<Record<string, unknown>>)[0]!;
+    expect(result["status"]).toBe("queued");
+    expect(loadEntry("pending", "s1")?.ended).toBe(true);
+  });
+
+  test("enqueue --unavailable records the reason when the store has no events", async () => {
+    installOpenclaw();
+    storeFor("software-factory", ["s1"], false);
+    expect(await run(["init"])).toBe(0);
+    expect(await run(["openclaw", "enqueue", "--session", "s1", "--agent", "software-factory", "--ended", "--unavailable", "incognito"])).toBe(0);
+    expect(loadEntry("done", "s1")?.result).toBe("skipped: transcript unavailable: incognito");
   });
 });
 

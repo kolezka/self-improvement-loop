@@ -446,6 +446,14 @@ draft, tag included, so the two numbers are comparable. `sil verify` uses the
 same function, so it does not report a violation for a rule the cap
 grandfathers.
 
+The total budget, `promotion.max_total_rule_chars`, is grandfathered the same
+way. `ruleBudgetProblem()` lets a redraft through when the managed block would
+fit `max(budget, current)`, where current is the block as it stands, this
+pattern's live bullet included. A block already over a lowered budget can then
+shrink one redraft at a time; a redraft that grows it, or a new rule added to
+it, is still refused. Only the curriculum's draft path checks the total budget:
+accept and the human revise path do not.
+
 
 ## Reflection document
 

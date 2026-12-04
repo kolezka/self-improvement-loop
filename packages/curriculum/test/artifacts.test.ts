@@ -201,8 +201,10 @@ describe("managed rules block", () => {
     const blockChars = block.trim().length;
 
     expect(artifacts.ruleBudgetProblem(world, PATTERN, long, blockChars, root)).toBe("");
-    expect(artifacts.ruleBudgetProblem(world, PATTERN, long, blockChars - 1, root)).toContain(
-      `would hold ${blockChars} of ${blockChars - 1} chars`,
+    // Over budget, the block keeps its current size but may not grow.
+    expect(artifacts.ruleBudgetProblem(world, PATTERN, long, blockChars - 1, root)).toBe("");
+    expect(artifacts.ruleBudgetProblem(world, PATTERN, long + "y", blockChars - 1, root)).toContain(
+      `would hold ${blockChars + 1} of ${blockChars - 1} chars`,
     );
 
     // A refine is measured as a delta, so shortening fits a block that is
@@ -213,6 +215,33 @@ describe("managed rules block", () => {
     );
     // 0 disables the check.
     expect(artifacts.ruleBudgetProblem(world, PATTERN, "- " + "z".repeat(300), 0, root)).toBe("");
+  });
+
+  test("a block already over a lowered budget may shrink, never grow", () => {
+    const world = makeWorld();
+    const root = join(env.tmp, "target");
+    const path = writeRules(root, MARKED);
+    // The other rules alone exceed the budget, as after lowering
+    // max_total_rule_chars below a live block.
+    artifacts.writeArtifact(world, "rule", "other-pattern", "- " + "x".repeat(400), root);
+    artifacts.writeArtifact(world, "rule", PATTERN, "- " + "y".repeat(200), root);
+    const [, block] = artifacts.splitManagedBlock(readFileSync(path, "utf8"));
+    const current = block.trim().length;
+    const budget = 100;
+    expect(current).toBeGreaterThan(budget);
+
+    // Shrinking this pattern's rule fits, though the block stays over budget.
+    expect(artifacts.ruleBudgetProblem(world, PATTERN, "- " + "y".repeat(50), budget, root)).toBe("");
+    // The same size is not growth.
+    expect(artifacts.ruleBudgetProblem(world, PATTERN, "- " + "y".repeat(200), budget, root)).toBe("");
+    // Growing it is still refused.
+    expect(artifacts.ruleBudgetProblem(world, PATTERN, "- " + "y".repeat(201), budget, root)).toContain(
+      `would hold ${current + 1} of ${budget} chars`,
+    );
+    // A new pattern into an over-budget block is still refused, however short.
+    expect(artifacts.ruleBudgetProblem(world, "new-pattern", "- n", budget, root)).toContain(
+      "retire or shrink a rule first",
+    );
   });
 
   test("remove drops only this pattern's bullet and never the file", () => {

@@ -1,6 +1,7 @@
 // Domain schemas. zod is the single source of truth; types are inferred.
 
 import { z } from "zod";
+import { duplicateWorldRepo, duplicateWorldRepoProblem } from "./hook-snapshot.ts";
 import { DEFAULT_MAX_RULE_CHARS, DEFAULT_MAX_TOTAL_RULE_CHARS, ROLES, SLUG_RE, WORLD_NAME_RE } from "./consts.ts";
 
 export const slug = z.string().regex(SLUG_RE).max(64);
@@ -156,6 +157,9 @@ export const Config = z.object({
     }
     seen.add(w.name);
   }
+  // One repo in two worlds would go to whichever is listed first.
+  const dupRepo = duplicateWorldRepo(cfg.worlds);
+  if (dupRepo !== null) ctx.addIssue({ code: "custom", path: ["worlds"], message: duplicateWorldRepoProblem(dupRepo) });
 });
 export type Config = z.infer<typeof Config>;
 

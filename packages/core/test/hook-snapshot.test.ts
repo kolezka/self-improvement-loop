@@ -285,4 +285,14 @@ describe("ownerWorld", () => {
     expect(snap.malformed).toBe('world name "w" appears more than once');
     expect(resolveWorld(snap, "/a/x", identity)).toBeNull();
   });
+
+  test("a snapshot listing one repo in two worlds is malformed and owns nothing", () => {
+    const snap = coerceSnapshot({ worlds: [{ name: "a", repos: ["/r"] }, { name: "b", repos: ["/r/"] }] }, DEFAULTS);
+    expect(snap.malformed).toBe('repo "/r" is listed by both world "a" and world "b"');
+    expect(resolveWorld(snap, "/r/x", identity)).toBeNull();
+    // Positive control: nested repos in different worlds stay legal.
+    const nested = coerceSnapshot({ worlds: [{ name: "a", repos: ["/r"] }, { name: "b", repos: ["/r/x"] }] }, DEFAULTS);
+    expect(nested.malformed).toBeUndefined();
+    expect(resolveWorld(nested, "/r/x/y", identity)?.name).toBe("b");
+  });
 });

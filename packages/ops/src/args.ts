@@ -71,6 +71,11 @@ export const FeedbackArgs = z.object({
 });
 export type FeedbackArgs = z.infer<typeof FeedbackArgs>;
 
+// A ref from artifacts.external: looked up in that list, never used as a path.
+// Bounded and printable only; the lookup is what refuses anything else.
+export const ExternalPreviewArgs = WorldArgs.extend({ ref: z.string().min(3).max(300).regex(/^[\x21-\x7e]+$/) });
+export type ExternalPreviewArgs = z.infer<typeof ExternalPreviewArgs>;
+
 export const LogArgs = z.object({
   name: z.enum(LOG_NAMES),
   lines: z.coerce.number().int().min(1).max(2000).default(200),

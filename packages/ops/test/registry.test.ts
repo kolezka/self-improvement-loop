@@ -1,7 +1,7 @@
-// Registry self-checks and the full 59-op tier/gate table. Every test that
+// Registry self-checks and the full 61-op tier/gate table. Every test that
 // mutates REGISTRY (self-check tests register throwaway ops) restores the
 // snapshot taken at the start of the test so other test files still see the
-// real 59 ops registered by the side-effecting "../src/index.ts" import.
+// real 61 ops registered by the side-effecting "../src/index.ts" import.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { z } from "zod";
@@ -96,6 +96,8 @@ const EXPECTED: Record<string, [Tier, GateKind]> = {
   "review.revise": ["local", "reviewed_state"],
   // web console: preview and verify
   "artifacts.preview": ["read", "none"],
+  "artifacts.external": ["read", "none"],
+  "artifacts.externalPreview": ["read", "none"],
   "artifacts.verify": ["local", "none"],
   // web console: refine and escalated review
   "artifacts.refine": ["local", "none"],
@@ -119,7 +121,7 @@ const EXPECTED: Record<string, [Tier, GateKind]> = {
   "console.proposalPage": ["read", "none"],
 };
 
-describe("the 59 real ops", () => {
+describe("the 61 real ops", () => {
   test("registry has exactly the expected op names", () => {
     expect(new Set(REGISTRY.keys())).toEqual(new Set(Object.keys(EXPECTED)));
   });

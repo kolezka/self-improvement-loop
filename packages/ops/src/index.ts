@@ -7,6 +7,7 @@ import * as aliases from "./handlers/aliases.ts";
 import * as artifacts from "./handlers/artifacts.ts";
 import * as consoleOps from "./handlers/console.ts";
 import * as curriculum from "./handlers/curriculum.ts";
+import * as external from "./handlers/external.ts";
 import * as health from "./handlers/health.ts";
 import * as history from "./handlers/history.ts";
 import * as llm from "./handlers/llm.ts";
@@ -57,6 +58,8 @@ register({ name: "router.delete", tier: "local", gate: "confirm", args: Args.Del
 register({ name: "router.inventory", tier: "read", gate: "none", args: Args.WorldArgs, fn: review.routerInventory, doc: "Router state joined with scorecards." });
 register({ name: "artifacts.scorecards", tier: "read", gate: "none", args: Args.WorldArgs, fn: artifacts.artifactsScorecards, doc: "Per-artifact usage scorecards." });
 register({ name: "artifacts.rebuild", tier: "local", gate: "none", args: Args.WorldArgs, fn: artifacts.artifactsRebuild, doc: "Recompute scorecards for a world." });
+register({ name: "artifacts.external", tier: "read", gate: "none", args: Args.WorldArgs, fn: external.artifactsExternal, doc: "Skills, agents, hooks and rules files already on the host that are not in the world's ledger; capped, with truncated." });
+register({ name: "artifacts.externalPreview", tier: "read", gate: "none", args: Args.ExternalPreviewArgs, fn: external.artifactsExternalPreview, doc: "The body of one artifacts.external row, looked up by ref in the current list; never takes a path." });
 register({ name: "feedback.add", tier: "local", gate: "none", args: Args.FeedbackArgs, fn: artifacts.feedbackAdd, doc: "Record a human good/bad vote on an artifact." });
 register({ name: "lessons.list", tier: "read", gate: "none", args: Args.WorldArgs, fn: artifacts.lessonsList, doc: "Inbox lessons for a world." });
 register({ name: "logs.tail", tier: "read", gate: "none", args: Args.LogArgs, fn: logs.logsTail, doc: "Last N lines of one engine log." });

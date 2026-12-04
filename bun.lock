@@ -156,6 +156,7 @@
         "@sil/critic": "workspace:*",
         "@sil/curriculum": "workspace:*",
         "@sil/feedback": "workspace:*",
+        "@sil/openclaw": "workspace:*",
         "@sil/providers": "workspace:*",
         "@sil/review": "workspace:*",
         "@sil/statedb": "workspace:*",

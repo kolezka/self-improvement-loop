@@ -447,6 +447,32 @@ describe("queue.list", () => {
   });
 });
 
+describe("queue.list with a world", () => {
+  test("filters by world before the cap and counts hidden rows for that world only", async () => {
+    for (let i = 0; i < 250; i++) {
+      const ts = new Date(Date.UTC(2026, 0, 2, 0, 0, i)).toISOString();
+      writeEntry("pending", { ...fakeEntry(`o${String(i).padStart(4, "0")}`, ts), world: "other" });
+      writeEntry("done", { ...fakeEntry(`d${String(i).padStart(4, "0")}`, ts), world: "other" });
+    }
+    writeEntry("pending", { ...fakeEntry("mine", "2026-01-01T00:00:00.000Z"), world: "demo" });
+    writeEntry("done", { ...fakeEntry("mine-done", "2026-01-01T00:00:00.000Z"), world: "demo" });
+
+    const scoped = (await invoke("queue.list", { world: "demo" })) as { pending: { session_id: string }[]; done: { session_id: string }[]; hidden: { done: number; failed: number } };
+    expect(scoped.pending.map((e) => e.session_id)).toEqual(["mine"]);
+    expect(scoped.done.map((e) => e.session_id)).toEqual(["mine-done"]);
+    expect(scoped.hidden).toEqual({ done: 0, failed: 0 });
+
+    // Without a world the installation-wide cap is unchanged.
+    const all = (await invoke("queue.list", {})) as { pending: { session_id: string }[] };
+    expect(all.pending).toHaveLength(200);
+    expect(all.pending.some((e) => e.session_id === "mine")).toBe(false);
+  });
+
+  test("rejects a malformed world", async () => {
+    await expect(invoke("queue.list", { world: "../x" })).rejects.toThrow();
+  });
+});
+
 describe("config.set", () => {
   test("validates, saves config.yaml and refreshes the hook snapshot", async () => {
     const result = (await invoke("config.set", { config: { worlds: [{ name: "w1" }] } })) as { worlds: { name: string }[] };

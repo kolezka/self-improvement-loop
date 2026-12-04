@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
-import { AliasSemanticConfig, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
+import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
 import { closeState, openState, readRecords } from "@sil/statedb";
 import { entryPath, listQueue, loadEntry, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
@@ -23,6 +23,9 @@ import {
 import { setSilDirs, restoreEnv, writeSampleTranscript } from "../../transcript/test/fixture.ts";
 import { sessionLock, upsertStopQueue } from "../../../apps/hook/src/queue.ts";
 import { cmdQueueRequeue } from "../../../apps/cli/src/commands/queue.ts";
+import { enqueueStoreSession } from "../../openclaw/src/queue.ts";
+import { agentStoreFile } from "../../openclaw/src/store.ts";
+import { buildStore } from "../../openclaw/test/fixtures/store.ts";
 
 let tmpDir: string;
 let savedEnv: Record<string, string | undefined>;
@@ -1195,5 +1198,35 @@ describe("ModelNotConfigured does not burn attempts", () => {
     const second = loadEntry("pending", "s-config-b")!;
     expect(second.attempts).toBe(0);
     expect(second.result).toBeNull();
+  });
+});
+
+// --- the OpenClaw scan retires the row while the critic runs ---------------------
+
+describe("pending row retired to failed during the model call", () => {
+  test("the worker neither writes done nor reaps the session dir", async () => {
+    prepareEnv();
+    const entry = writePending("sess-retired", { ended: true });
+    const sessionDir = paths.sessionDir(entry.session_id);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, "transcript.jsonl"), "{}\n", "utf8");
+    // A store whose schema lost a column: enqueueStoreSession takes the
+    // retireLocked "failed" path under the real session lock.
+    const ocDir = join(tmpDir, "openclaw");
+    const storeFile = agentStoreFile("main", { OPENCLAW_CONFIG_DIR: ocDir });
+    mkdirSync(dirname(storeFile), { recursive: true });
+    buildStore(storeFile, [], { omitEventColumns: ["event_zstd"] });
+    let retired: { status: string } | null = null;
+    const chat = async (): Promise<string> => {
+      retired = enqueueStoreSession(ConfigSchema.parse({}), "main", entry.session_id, { env: { OPENCLAW_CONFIG_DIR: ocDir } });
+      return goodAnswer();
+    };
+
+    await runOnce(cfg(), { reflect: true, curriculum: false, chat });
+
+    expect(retired!.status).toBe("failed");
+    const buckets = (["pending", "done", "failed"] as const).filter((b) => loadEntry(b, entry.session_id) !== null);
+    expect(buckets).toEqual(["failed"]);
+    expect(existsSync(join(sessionDir, "transcript.jsonl"))).toBe(true);
   });
 });

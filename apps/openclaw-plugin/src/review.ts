@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { type ActionId, actionFor, isApiPath, isReadAction, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
+import { type ActionId, actionFor, gatewayRefusal, isApiPath, isReadAction, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
 import type { Settings } from "./settings.ts";
 
 const TOKEN = /^[A-Za-z0-9_-]{1,4096}$/;
@@ -194,6 +194,8 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
     const path = payload["path"];
     if (!isApiPath(path)) return { ok: false, error: "not a sil web API path" };
     const op = opForPath(path);
+    const refusal = gatewayRefusal(op);
+    if (refusal !== null) return { ok: false, error: refusal };
     const read = isReadAction(id);
     const args = read ? (payload["query"] ?? {}) : payload["body"];
     if (args === null || typeof args !== "object" || Array.isArray(args)) return { ok: false, error: "arguments must be an object" };
@@ -221,7 +223,11 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
 
     let res: Reply;
     if (read) {
-      res = await get(path, args as Record<string, unknown>);
+      // queue.list cuts each bucket to its newest rows across every world, so
+      // the world goes upstream and is filtered before that cut; hidden then
+      // counts this world only. filterReply still checks every row.
+      const query = op === "queue.list" ? { ...(args as Record<string, unknown>), world } : args as Record<string, unknown>;
+      res = await get(path, query);
     } else {
       res = await send(new URL(`/${path}`, base()), {
         method: "POST",
@@ -253,7 +259,7 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
       || curriculum === null || typeof curriculum !== "object" || Array.isArray(curriculum)) {
       throw new Error("sil web worker.status did not return the expected fields");
     }
-    const queue = await get("api/queue/list", {});
+    const queue = await get("api/queue/list", { world });
     if (!queue.ok) throw new Error(`sil web queue.list failed (${queue.status})`);
     const lists = parseReply("queue.list", queue.body);
     const count = (bucket: string) => ofWorld("queue.list", field(lists, bucket), world, "world").length;

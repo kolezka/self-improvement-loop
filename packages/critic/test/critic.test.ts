@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AliasSemanticConfig, fsx, SECTIONS, World as WorldSchema, type Config, type LlmConfig, type QueueEntry, type World } from "@sil/core";
@@ -363,6 +363,48 @@ describe("reflectSession record false path", () => {
 });
 
 // --- no env vars or transcript_path reach the model -------------------------
+
+describe("reflectSession redaction configuration", () => {
+  test("redacts configured secrets before sending transcript evidence to the model", async () => {
+    const prior = process.env["SIL_REDACTION_PATTERNS"];
+    const file = join(tmpDir, "patterns.json");
+    writeFileSync(file, JSON.stringify([["anthropic_key", "sk-ant-[a-z0-9]+", "g"]]));
+    process.env["SIL_REDACTION_PATTERNS"] = file;
+    const e = entry();
+    writeFileSync(e.transcript_path, JSON.stringify({ type: "user", sessionId: e.session_id,
+      message: { role: "user", content: "Check sk-ant-example123 now" } }) + "\n");
+    let captured: ChatMessage[] = [];
+    const w = world();
+    try {
+      await reflectSession(e, { cfg: cfg(w), world: w, llm: llm(), chat: async (_role, messages) => {
+        captured = messages;
+        return JSON.stringify({ record: false });
+      } });
+      expect(JSON.stringify(captured)).toContain("Check <REDACTED:anthropic_key> now");
+      expect(JSON.stringify(captured)).not.toContain("sk-ant-example123");
+    } finally {
+      if (prior === undefined) delete process.env["SIL_REDACTION_PATTERNS"];
+      else process.env["SIL_REDACTION_PATTERNS"] = prior;
+    }
+  });
+
+  test("rejects an unreadable pattern file before calling the model", async () => {
+    const prior = process.env["SIL_REDACTION_PATTERNS"];
+    process.env["SIL_REDACTION_PATTERNS"] = join(tmpDir, "missing-patterns.json");
+    let called = false;
+    const w = world();
+    try {
+      await expect(reflectSession(entry(), { cfg: cfg(w), world: w, llm: llm(), chat: async () => {
+        called = true;
+        return JSON.stringify({ record: false });
+      } })).rejects.toMatchObject({ name: "RedactionConfigError" });
+      expect(called).toBe(false);
+    } finally {
+      if (prior === undefined) delete process.env["SIL_REDACTION_PATTERNS"];
+      else process.env["SIL_REDACTION_PATTERNS"] = prior;
+    }
+  });
+});
 
 describe("reflectSession never leaks secrets", () => {
   test("no env var value or transcript_path in any message", async () => {

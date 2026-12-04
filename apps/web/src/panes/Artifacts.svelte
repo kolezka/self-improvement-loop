@@ -752,7 +752,8 @@
 
   .row-actions {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    white-space: nowrap;
     gap: 0.4rem;
   }
 

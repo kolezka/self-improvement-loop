@@ -7,6 +7,14 @@
   import { filterLessons, groupByPattern } from "../lib/lessons.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
   import { isCurrentVerifyPattern } from "../lib/verify-guard.ts";
+  import {
+    canVoteExternal,
+    externalSources,
+    filterExternal,
+    type ExternalList,
+    type ExternalPreview,
+    type ExternalRow,
+  } from "../lib/external-artifacts.ts";
   import type { PreviewResult, RefineResult, VerifyResult } from "../lib/api-types.ts";
 
   interface RateWindow {
@@ -280,11 +288,70 @@
     }
   }
 
-  onMount(loadInventory);
+  let external = $state<ExternalRow[]>([]);
+  let externalTruncated = $state(false);
+  let externalLoaded = $state(false);
+  let externalError = $state<string | null>(null);
+  let externalQuery = $state("");
+  let externalSource = $state("");
+  const externalSourceList = $derived(externalSources(external));
+  const visibleExternal = $derived(filterExternal(external, externalQuery, externalSource));
+
+  async function loadExternal() {
+    externalError = null;
+    try {
+      const res = (await call("artifacts.external", { world: appState.world })) as ExternalList;
+      external = res.rows;
+      externalTruncated = res.truncated;
+    } catch (e) {
+      // Shown in the panel, not as an empty list: an unreadable dir must not
+      // read as "nothing on this host".
+      external = [];
+      externalTruncated = false;
+      externalError = (e as Error).message;
+    } finally {
+      externalLoaded = true;
+    }
+  }
+
+  let externalPreviewOpen = $state(false);
+  let externalPreviewLoading = $state(false);
+  let externalPreviewData = $state<ExternalPreview | null>(null);
+  let externalPreviewError = $state<string | null>(null);
+
+  async function openExternalPreview(ref: string) {
+    externalPreviewOpen = true;
+    externalPreviewLoading = true;
+    externalPreviewData = null;
+    externalPreviewError = null;
+    try {
+      externalPreviewData = (await call("artifacts.externalPreview", { world: appState.world, ref })) as ExternalPreview;
+    } catch (e) {
+      externalPreviewError = (e as Error).message;
+    } finally {
+      externalPreviewLoading = false;
+    }
+  }
+
+  async function voteExternal(ref: string, v: "good" | "bad") {
+    try {
+      await call("feedback.add", { world: appState.world, ref, vote: v, note: "" });
+      toast(`${ref}: ${v} vote recorded`, "ok");
+    } catch (e) {
+      toast(`Could not record the vote on ${ref}: ${(e as Error).message}`);
+    }
+  }
+
+  function refreshAll() {
+    void loadInventory();
+    void loadExternal();
+  }
+
+  onMount(refreshAll);
 </script>
 
 <div class="toolbar">
-  <button onclick={loadInventory}>Refresh</button>
+  <button onclick={refreshAll}>Refresh</button>
   <button onclick={rebuild}>Rebuild scorecards</button>
 </div>
 
@@ -392,6 +459,82 @@
 
 <div class="panel">
   <div class="panel__head">
+    <h3>Already on this host</h3>
+    {#if externalLoaded && !externalError}
+      <span class="chip"><strong>{external.length}</strong> found</span>
+      {#if externalTruncated}
+        <span class="chip warn">truncated: the list stopped at its cap</span>
+      {/if}
+    {/if}
+  </div>
+  <div class="panel__body">
+    <p class="muted">Skills, agents, hooks and rules files the host already loads that sil did not promote. sil does not own them, so there is no refine, retire or delete here.</p>
+    {#if !externalLoaded}
+      <p class="muted">Scanning the host for {appState.world}.</p>
+    {:else if externalError}
+      <div class="notice error">Could not list what is on this host: {externalError}</div>
+    {:else if external.length === 0}
+      <div class="empty"><strong>Nothing else found.</strong> No skills, agents, hooks or rules files outside the ledger.</div>
+    {:else}
+      <div class="toolbar">
+        <div class="field">
+          <label for="external-filter">Filter</label>
+          <input id="external-filter" type="search" placeholder="Name, ref or path" bind:value={externalQuery} />
+        </div>
+        <div class="field">
+          <label for="external-source">Source</label>
+          <select id="external-source" bind:value={externalSource}>
+            <option value="">All sources</option>
+            {#each externalSourceList as src (src)}
+              <option value={src}>{src}</option>
+            {/each}
+          </select>
+        </div>
+      </div>
+      {#if visibleExternal.length === 0}
+        <p class="muted">No row matches the filter.</p>
+      {:else}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Type</th>
+                <th scope="col">Source</th>
+                <th scope="col" class="num">Uses, 30 days</th>
+                <th scope="col">Path</th>
+                <th scope="col">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each visibleExternal as row (row.ref)}
+                <tr>
+                  <td class="mono">{row.name}</td>
+                  <td>{row.artifact_type}</td>
+                  <td class="mono">{row.source}</td>
+                  <td class="num">{row.uses_30d ?? "-"}</td>
+                  <td class="mono">{row.path}</td>
+                  <td>
+                    <div class="row-actions">
+                      <button class="small" onclick={() => openExternalPreview(row.ref)}>Preview</button>
+                      {#if canVoteExternal(row)}
+                        <button class="small" onclick={() => voteExternal(row.ref, "good")}>Good</button>
+                        <button class="small" onclick={() => voteExternal(row.ref, "bad")}>Bad</button>
+                      {/if}
+                    </div>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    {/if}
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel__head">
     <h3>Lessons waiting for delivery</h3>
     <span class="chip"><strong>{lessons.length}</strong> queued</span>
   </div>
@@ -473,6 +616,23 @@
       </div>
     {/if}
     <pre class="file">{previewData.body}</pre>
+  {/if}
+</Drawer>
+
+<Drawer bind:open={externalPreviewOpen} title="Preview">
+  {#if externalPreviewLoading}
+    <p class="muted">Loading the file.</p>
+  {:else if externalPreviewError}
+    <div class="notice error">Could not load the preview: {externalPreviewError}</div>
+  {:else if externalPreviewData}
+    <div class="preview-meta">
+      <span class="chip">{externalPreviewData.ref}</span>
+      <span class="badge mono">{externalPreviewData.path}</span>
+      {#if externalPreviewData.truncated}
+        <span class="chip warn">cut at 256 KB</span>
+      {/if}
+    </div>
+    <pre class="file">{externalPreviewData.body}</pre>
   {/if}
 </Drawer>
 

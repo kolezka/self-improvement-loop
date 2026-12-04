@@ -4,7 +4,7 @@
 
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as paths from "@sil/core/paths";
@@ -16,6 +16,10 @@ import { closeHookDb, openSpillPath } from "@sil/statedb/hook";
 import { ingestSpool, ORPHAN_SPOOL_OLDER_THAN_MS, sweepOrphanSpools } from "../src/spool-ingest.ts";
 import { cleanupHookEnv, createLoopState, makeHookEnv, runHook } from "./helpers.ts";
 import type { HookEnv } from "./helpers.ts";
+
+// Literal on purpose: the claim names are part of the on-disk contract.
+const SPOOL_CLAIM_SUFFIX = ".ingesting";
+const SPOOL_INTERRUPTED_SUFFIX = ".interrupted";
 
 const MAIN_TS = new URL("../src/main.ts", import.meta.url).pathname;
 
@@ -181,6 +185,60 @@ describe("ingestSpool", () => {
 
     const second = ingestSpool(sessionId);
     expect(second).toEqual({ appends: 0, moves: 0, skipped: 0 });
+    expect(readJsonl(openSpillPath(paths.usageEventsFile())).length).toBe(1);
+  });
+
+  // Regression: the spool used to be applied first and deleted after, with the
+  // delete's failure only logged. A spool that survived its own ingest was
+  // applied again by the next one, so one usage event became two.
+  test("a spool that cannot be taken away is not applied, and the next ingest commits it once", () => {
+    const sessionId = "sess-undeletable";
+    writeSpool(sessionId, {
+      appends: [{ target: { kind: "usage-events" }, line: JSON.stringify({ kind: "skill", ref: "skill:once" }) }],
+    });
+    const dir = paths.sessionDir(sessionId);
+    chmodSync(dir, 0o555);
+    let first: { appends: number; moves: number; skipped: number } | undefined;
+    try {
+      first = ingestSpool(sessionId);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+    // Still in place: the module reads that as "not ingested" and offers the
+    // lines again, so nothing may have been applied behind its back.
+    const stillThere = existsSync(spoolFile(sessionId));
+
+    const second = ingestSpool(sessionId);
+    expect(readJsonl(openSpillPath(paths.usageEventsFile())).map((r) => r["ref"])).toEqual(["skill:once"]);
+    expect({ stillThere, first, second }).toEqual({
+      stillThere: true,
+      first: { appends: 0, moves: 0, skipped: 0 },
+      second: { appends: 1, moves: 0, skipped: 0 },
+    });
+  });
+
+  test("a claim left by an ingest that died after applying is set aside, never applied again", () => {
+    const sessionId = "sess-crashed";
+    // A crash between apply and delete leaves the claimed file behind.
+    const live = writeSpool(sessionId, {
+      appends: [{ target: { kind: "usage-events" }, line: JSON.stringify({ kind: "skill", ref: "skill:applied-before-crash" }) }],
+    });
+    const leftover = `${paths.sessionDir(sessionId)}/module-spool.4242.1700000000000.0${SPOOL_CLAIM_SUFFIX}`;
+    renameSync(live, leftover);
+    // The module's next generation, written after the crash.
+    writeSpool(sessionId, {
+      appends: [{ target: { kind: "usage-events" }, line: JSON.stringify({ kind: "skill", ref: "skill:next" }) }],
+    });
+
+    const result = ingestSpool(sessionId);
+    expect(result).toEqual({ appends: 1, moves: 0, skipped: 0 });
+    expect(readJsonl(openSpillPath(paths.usageEventsFile())).map((r) => r["ref"])).toEqual(["skill:next"]);
+    expect(existsSync(leftover)).toBe(false);
+    expect(existsSync(`${leftover.slice(0, -SPOOL_CLAIM_SUFFIX.length)}${SPOOL_INTERRUPTED_SUFFIX}`)).toBe(true);
+    const leftovers = readdirSync(paths.sessionDir(sessionId)).filter((n) => n.endsWith(SPOOL_CLAIM_SUFFIX));
+    expect(leftovers).toEqual([]);
+
+    expect(ingestSpool(sessionId)).toEqual({ appends: 0, moves: 0, skipped: 0 });
     expect(readJsonl(openSpillPath(paths.usageEventsFile())).length).toBe(1);
   });
 

@@ -22,11 +22,11 @@ import {
   type World,
 } from "@sil/core";
 import type { ChatFn } from "@sil/providers";
-import { InvalidCriticOutput, reflectSession } from "@sil/critic";
+import { completeReflection, InvalidCriticOutput, reflectSession } from "@sil/critic";
 import { compactUsageEvents, rebuild as rebuildScorecards, recordReflectRun, trimStreams } from "@sil/feedback";
 import { entryPath, listQueue, listQueueStrict, loadEntry, moveEntry, pendingGenerationState, reflectedSessions, writeEntry, type Bucket } from "@sil/store";
 import { DirLockTimeout, withDirLock } from "@sil/nudges";
-import { readDoc, saveDoc } from "@sil/statedb";
+import { readDoc, readRecords, saveDoc } from "@sil/statedb";
 import { countToolUses } from "@sil/transcript";
 import { run as curriculumRun } from "@sil/curriculum";
 import { exportNew } from "./outline.ts";
@@ -525,6 +525,37 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
   return summary;
 }
 
+/** Completes a reflection whose critic run was interrupted after the file was
+ * written: the feedback lines and inbox lesson it stored (completeReflection)
+ * and this session's reflect run, which is appended only when no run of this
+ * session in this world is on record at or after the entry's first stop. A
+ * finished duplicate writes nothing. Returns what was replayed, for the queue
+ * entry's result, or null when there was nothing to do. */
+function completeInterruptedReflection(world: string, sessionId: string, writtenAt: number, firstStopMs: number): string | null {
+  const since = Math.min(writtenAt, Number.isFinite(firstStopMs) ? firstStopMs : writtenAt);
+  const completed = completeReflection(world, sessionId, since);
+  if (completed === null) return null;
+  const parts: string[] = [];
+  if (!completed.replayable) parts.push("its feedback predates replay and was not checked");
+  if (completed.feedback_replayed > 0) parts.push(`replayed ${completed.feedback_replayed} feedback line(s)`);
+  if (completed.lesson_replayed) parts.push("replayed its lesson");
+
+  const runs = readRecords("reflect_runs", "tolerant").records;
+  const hasRun = runs.some((r) => {
+    if (r["world"] !== world || r["session_id"] !== sessionId) return false;
+    const at = Date.parse(String(r["ts"] ?? ""));
+    return Number.isFinite(at) && at >= since;
+  });
+  if (!hasRun) {
+    // The second of two places a run is recorded: the critic did finish for
+    // this session, the crash only cost its record. Timestamped at the
+    // reflection, so a rate window counts it where the first run would have.
+    recordReflectRun({ ts: new Date(completed.created_ms).toISOString(), world, session_id: sessionId, recorded: true, pattern: completed.pattern });
+    parts.push("recorded its reflect run");
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
 async function reflectPending(
   cfg: Config,
   worldByName: Map<string, World>,
@@ -673,7 +704,27 @@ async function reflectPending(
     // count: a resumed session keeps its id and the new work is new evidence.
     const writtenAt = reflectedIn(entry.world).get(entry.session_id);
     if (writtenAt !== undefined && !(writtenAt < Date.parse(entry.first_stop))) {
-      const done = "done: a reflection for this session already exists";
+      // The reflection file is written before its feedback lines, its lesson
+      // and the reflect run below. A crash in between left those missing, and
+      // a plain "done" here would lose them for good, so they are completed
+      // from what the reflection stored, once, without a second critic call.
+      let done = "done: a reflection for this session already exists";
+      try {
+        const completed = completeInterruptedReflection(entry.world, entry.session_id, writtenAt, Date.parse(entry.first_stop));
+        if (completed) done = `${done}; ${completed}`;
+      } catch (e) {
+        const err = e as Error;
+        const reason = `could not complete the existing reflection: ${err.constructor.name}: ${err.message}`.slice(0, 300);
+        log({ action: "reflect-complete-failed", session_id: entry.session_id, error: reason });
+        // Retried on the next pass: completing costs no model call. A reason
+        // that never clears ends as done after MAX_ATTEMPTS, as before.
+        if (entry.attempts + 1 < MAX_ATTEMPTS) {
+          tryRewritePending(entry, { ...entry, attempts: entry.attempts + 1, result: reason });
+          summary.skipped.push(entry.session_id);
+          continue;
+        }
+        done = `${done}; ${reason}`;
+      }
       finalize(entry, "done", done);
       summary.skipped.push(entry.session_id);
       log({ action: "reflect", session_id: entry.session_id, result: done });

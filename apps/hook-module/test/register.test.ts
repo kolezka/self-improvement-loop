@@ -310,9 +310,9 @@ describe("classic.SessionStart", () => {
 
     expect(text).toContain("Promoted rules for world default:");
     expect(text).toContain("always check twice");
-    expect(text).toContain("Lesson (newest): remember newest");
-    expect(text).toContain("Lesson (third): remember third");
-    expect(text).toContain("Lesson (second): remember second");
+    expect(text).toContain("Lesson (unreviewed, newest, reflection newest): remember newest");
+    expect(text).toContain("Lesson (unreviewed, third, reflection third): remember third");
+    expect(text).toContain("Lesson (unreviewed, second, reflection second): remember second");
     expect(text).not.toContain("remember oldest");
     expect(text).toContain("self-improvement-loop is active:");
     cleanup();
@@ -438,15 +438,37 @@ describe("classic.SessionStart", () => {
     cleanup();
   });
 
+  test("lessons_delivery off delivers no lesson and leaves the inbox file untouched", async () => {
+    const f = fixture();
+    writeFileSync(
+      join(f.state, "hook-config.json"),
+      JSON.stringify({
+        version: 1,
+        worlds: [{ name: "default", repos: [], nudges_dir: "", rules_file: "", rules_inject: false, lessons_delivery: "off" }],
+        worker: {},
+        plugin_root: f.pluginRoot,
+      }),
+      "utf8",
+    );
+    const path = writeLesson(f, "only", { created: "2026-01-01" });
+    const before = readFileSync(path, "utf8");
+
+    const result = await f.engine.fire("classic.SessionStart", sessionStart(f), {});
+    expect(contextOf(result).join("\n")).not.toContain("remember only");
+    expect(contextOf(result).join("\n")).not.toContain("Lesson (");
+    expect(readFileSync(path, "utf8")).toBe(before);
+    cleanup();
+  });
+
   test("a second SessionStart in the same process redelivers nothing", async () => {
     const f = fixture();
     writeLesson(f, "only", { created: "2026-01-01" });
 
     const first = await f.engine.fire("classic.SessionStart", sessionStart(f), {});
-    expect(contextOf(first)[0]).toContain("Lesson (only)");
+    expect(contextOf(first)[0]).toContain("Lesson (unreviewed, only, reflection only)");
 
     const second = await f.engine.fire("classic.SessionStart", { ...sessionStart(f), source: "compact" }, {});
-    expect(contextOf(second)[0]).not.toContain("Lesson (only)");
+    expect(contextOf(second)[0]).not.toContain("Lesson (unreviewed, only, reflection only)");
     cleanup();
   });
 
@@ -467,7 +489,7 @@ describe("classic.SessionStart", () => {
     });
     (register as unknown as RegisterFn)(engine.on, {});
     const result = await engine.fire("classic.SessionStart", sessionStart(f), {});
-    expect(contextOf(result)[0]).not.toContain("Lesson (only)");
+    expect(contextOf(result)[0]).not.toContain("Lesson (unreviewed, only, reflection only)");
     cleanup();
   });
 
@@ -486,7 +508,7 @@ describe("classic.SessionStart", () => {
     const f = fixture();
     writeLesson(f, "elsewhere", { created: "2026-01-01", repo: join(f.root, "other-repo") });
     const result = await f.engine.fire("classic.SessionStart", sessionStart(f), {});
-    expect(contextOf(result)[0]).not.toContain("Lesson (elsewhere)");
+    expect(contextOf(result)[0]).not.toContain("Lesson (unreviewed, elsewhere, reflection elsewhere)");
     cleanup();
   });
 });
@@ -545,8 +567,8 @@ describe("classic.UserPromptSubmit", () => {
     const result = await f.engine.fire("classic.UserPromptSubmit", userPrompt(f), CORE_CONTEXT);
     const context = contextOf(result);
     expect(context[0]).toBe("from core");
-    expect(context[1]).toContain("Lesson (arrived)");
-    expect(context[1]).not.toContain("Lesson (stale)");
+    expect(context[1]).toContain("Lesson (unreviewed, arrived, reflection arrived)");
+    expect(context[1]).not.toContain("Lesson (unreviewed, stale, reflection stale)");
     cleanup();
   });
 

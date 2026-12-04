@@ -76,7 +76,7 @@ describe("coerceSnapshot", () => {
       DEFAULTS,
     );
     expect(snap.version).toBe(1);
-    expect(snap.worlds).toEqual([{ name: "w", repos: ["/r"], nudges_dir: "", rules_file: "", rules_inject: true }]);
+    expect(snap.worlds).toEqual([{ name: "w", repos: ["/r"], nudges_dir: "", rules_file: "", rules_inject: true, lessons_delivery: "inject" }]);
     expect(snap.worker).toEqual({ ...DEFAULT_WORKER, auto_kick: false, min_tool_uses: 1 });
     expect(snap.plugin_root).toBe("/plugin");
   });
@@ -84,6 +84,25 @@ describe("coerceSnapshot", () => {
   test("rules_inject is on unless it is exactly false", () => {
     const snap = coerceSnapshot({ worlds: [{ name: "a", rules_inject: false }, { name: "b", rules_inject: "no" }] }, DEFAULTS);
     expect(snap.worlds.map((w) => w.rules_inject)).toEqual([false, true]);
+  });
+
+  test("lessons_delivery is inject when absent, off when off, and off for any unknown value", () => {
+    const snap = coerceSnapshot(
+      { worlds: [{ name: "a" }, { name: "b", lessons_delivery: "off" }, { name: "c", lessons_delivery: "nope" }, { name: "d", lessons_delivery: "inject" }] },
+      DEFAULTS,
+    );
+    expect(snap.worlds.map((w) => w.lessons_delivery)).toEqual(["inject", "off", "off", "inject"]);
+  });
+
+  test("the built-in fallback world keeps an opted-out default world's lessons_delivery", () => {
+    const identity = (p: string) => p;
+    const snap = coerceSnapshot(
+      { worlds: [{ name: "default", repos: ["/owned"], lessons_delivery: "off" }] },
+      DEFAULTS,
+    );
+    const w = resolveWorld(snap, "/elsewhere", identity, defaultWorldFor("/t"));
+    expect(w.name).toBe("default");
+    expect(w.lessons_delivery).toBe("off");
   });
 
   test("a non-finite version falls back", () => {
@@ -94,7 +113,7 @@ describe("coerceSnapshot", () => {
     // path.resolve("") is the process cwd, so a kept "" would make this
     // world's repos match every cwd in resolveWorld.
     const snap = coerceSnapshot({ worlds: [{ name: "w", repos: ["/r", ""] }] }, DEFAULTS);
-    expect(snap.worlds).toEqual([{ name: "w", repos: ["/r"], nudges_dir: "", rules_file: "", rules_inject: true }]);
+    expect(snap.worlds).toEqual([{ name: "w", repos: ["/r"], nudges_dir: "", rules_file: "", rules_inject: true, lessons_delivery: "inject" }]);
   });
 });
 

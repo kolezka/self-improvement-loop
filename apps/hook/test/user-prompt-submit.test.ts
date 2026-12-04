@@ -3,7 +3,7 @@
 // exercised through the real hook entry point end to end.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import * as paths from "@sil/core/paths";
 import { cleanupHookEnv, makeHookEnv, runHook } from "./helpers.ts";
 import type { HookEnv } from "./helpers.ts";
@@ -23,13 +23,13 @@ afterEach(() => {
   cleanupHookEnv(hookEnv);
 });
 
-function writeSnapshot(): void {
+function writeSnapshot(world: Record<string, unknown> = {}): void {
   mkdirSync(paths.stateDir(), { recursive: true });
   writeFileSync(
     paths.hookSnapshotFile(),
     JSON.stringify({
       version: 1,
-      worlds: [{ name: "default", repos: [], nudges_dir: "", rules_file: "", rules_inject: false }],
+      worlds: [{ name: "default", repos: [], nudges_dir: "", rules_file: "", rules_inject: false, ...world }],
       worker: { idle_minutes: 10, curriculum_interval_minutes: 60, min_tool_uses: 6, auto_kick: false },
       plugin_root: hookEnv.pluginRoot,
     }),
@@ -68,6 +68,22 @@ describe("UserPromptSubmit", () => {
     const text = JSON.parse(out).hookSpecificOutput.additionalContext as string;
     expect(text).toContain("lesson body fresh-lesson");
     expect(text).not.toContain("lesson body old-lesson");
+  });
+});
+
+describe("UserPromptSubmit with lessons.delivery off", () => {
+  test("delivers no lesson, even one that arrived after session start", () => {
+    writeSnapshot({ lessons_delivery: "off" });
+    const sessionId = "sess-ups-off";
+    expect(runHook(MAIN_TS, hookEnv, { session_id: sessionId, hook_event_name: "SessionStart", source: "startup", cwd: hookEnv.root }).exitCode).toBe(0);
+    const path = writeLesson("fresh-off", "2026-01-01T00:00:00.000Z");
+
+    const result = runHook(MAIN_TS, hookEnv, { session_id: sessionId, hook_event_name: "UserPromptSubmit", prompt: "next?" });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).not.toContain("lesson body fresh-off");
+    expect(result.stdout).not.toContain("Lesson (");
+    // Not counted as delivered either: switching back to inject still serves it.
+    expect(JSON.parse(readFileSync(path, "utf8")).deliveries).toBeUndefined();
   });
 });
 

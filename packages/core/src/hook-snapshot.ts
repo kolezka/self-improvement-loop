@@ -8,6 +8,7 @@
 // not pay for them at runtime.
 
 import { isWithin } from "./layout.ts";
+import { lessonsDeliverable } from "./lessons.ts";
 
 export interface HookWorld {
   name: string;
@@ -15,6 +16,9 @@ export interface HookWorld {
   nudges_dir: string;
   rules_file: string;
   rules_inject: boolean;
+  /** World config `lessons.delivery`. Optional so a snapshot written before
+   * the option existed keeps the old behavior. */
+  lessons_delivery?: "inject" | "off";
   /** Accepted skills and agents. Only the DeepSeek Harness adapter reads
    * these: Claude Code finds them through the symlinks review makes. */
   skills_dir?: string;
@@ -117,6 +121,7 @@ function coerceWorld(v: unknown): HookWorld | null {
     nudges_dir: str(v["nudges_dir"], ""),
     rules_file: str(v["rules_file"], ""),
     rules_inject: v["rules_inject"] !== false,
+    lessons_delivery: lessonsDeliverable(v) ? "inject" : "off",
   };
 }
 
@@ -192,5 +197,8 @@ export function resolveWorld(
   }
   if (best) return best.world;
   if (fallback) return fallback;
-  return fallbackWorld;
+  // The built-in fallback reads the inbox of the configured world with its
+  // name, so it must honor that world's opt-out too.
+  const named = worlds.find((w) => w && typeof w === "object" && w.name === fallbackWorld.name);
+  return named && named.lessons_delivery !== undefined ? { ...fallbackWorld, lessons_delivery: named.lessons_delivery } : fallbackWorld;
 }

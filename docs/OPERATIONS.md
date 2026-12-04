@@ -14,6 +14,41 @@
 5. You rate artifacts as they turn out to help or misfire (`/feedback` or
    `sil feedback add`). The next curriculum pass reads that back in.
 
+### Unreviewed inbox lessons (`lessons.delivery`)
+
+Next to the reflection, the critic writes its own one-line `lesson_short` to the
+world's inbox when its confidence is at least 0.5. Hooks serve those lessons to
+later sessions in the same world: up to 3 at SessionStart and up to 2 that arrived
+since session start at UserPromptSubmit. This path skips staged review and
+`promotion.auto_merge`: no human sees the text before a session does. Each line is
+marked as such and points at the reflection holding the evidence:
+
+```
+Lesson (unreviewed, <pattern>, reflection <reflection id>): <text>
+```
+
+The line is collapsed to one line, the text is capped at 300 characters and the
+pattern and id at 80 each, so a lesson cannot grow into a block of instructions.
+Read the reflection (`sil reflections`) before acting on one.
+
+Set this per world in `config.yaml` to stop the delivery:
+
+```yaml
+worlds:
+  - name: default
+    lessons:
+      delivery: off      # inject (default) | off
+```
+
+`inject` keeps the behavior described above. `off` leaves lessons in the inbox
+(`sil lessons` still lists them, and they are not counted as delivered) and the
+hooks inject none. Any other value is a config error. The hooks read the setting
+from the hook snapshot. After editing the file by hand, run `sil hook-snapshot`
+(or `sil init`) to rewrite it; the next worker pass also rewrites it. A snapshot written before
+this option existed reads as `inject`. The default stays `inject` so an upgrade
+does not silently change what sessions receive; worlds that need every injected
+instruction to pass a human should set `off`.
+
 ## Reviewing, rejecting, rehoming, retiring, rating
 
 ```

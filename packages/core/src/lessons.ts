@@ -32,8 +32,32 @@ export const LESSON_ARCHIVE_AT_DELIVERIES = 5;
 // cap instead of two copies that can drift.
 export const MAX_RULES_BYTES = 256 * 1024;
 
+// A lesson is the critic's own text from one transcript, never reviewed by a
+// human. The caps keep it one bounded line in a later session's context.
+export const LESSON_TEXT_MAX_CHARS = 300;
+export const LESSON_LABEL_MAX_CHARS = 80;
+
+/** One line, whitespace collapsed, cut to `max` chars ending in "...". */
+function oneLine(v: unknown, max: number): string {
+  const text = (typeof v === "string" ? v : v == null ? "" : String(v)).replace(/[\s\u0085]+/g, " ").trim();
+  return text.length > max ? `${text.slice(0, max - 3)}...` : text;
+}
+
+/** The injected line. It says the text is unreviewed and names the
+ * reflection it came from, so a reader can check the evidence first. */
 export function formatLesson(lesson: Lesson): string {
-  return `Lesson (${lesson["pattern"] ?? ""}): ${lesson["text"] ?? ""}`;
+  const pattern = oneLine(lesson["pattern"], LESSON_LABEL_MAX_CHARS) || "unknown";
+  const reflection = oneLine(lesson["reflection_id"] ?? lesson["id"], LESSON_LABEL_MAX_CHARS) || "unknown";
+  const text = oneLine(lesson["text"], LESSON_TEXT_MAX_CHARS);
+  return `Lesson (unreviewed, ${pattern}, reflection ${reflection}): ${text}`;
+}
+
+/** Whether a world's inbox lessons may be injected into sessions. The one
+ * place `lessons_delivery` is decided, so the command hook and the sandboxed
+ * module cannot disagree. Absent means "inject" (a snapshot written before
+ * the option existed); any value other than "inject" fails closed. */
+export function lessonsDeliverable(world: { lessons_delivery?: unknown }): boolean {
+  return world.lessons_delivery === undefined || world.lessons_delivery === "inject";
 }
 
 /** Whether a world's rules file is eligible for live injection right now.

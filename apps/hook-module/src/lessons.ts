@@ -7,7 +7,14 @@
 // append and a spool move that the Stop command hook applies.
 
 import { posixBasename, posixJoin } from "@sil/core/layout";
-import { formatLesson, LESSON_ARCHIVE_AT_DELIVERIES, rulesBlockFrom, rulesInjectable, selectLessons } from "@sil/core/lessons";
+import {
+  formatLesson,
+  LESSON_ARCHIVE_AT_DELIVERIES,
+  lessonsDeliverable,
+  rulesBlockFrom,
+  rulesInjectable,
+  selectLessons,
+} from "@sil/core/lessons";
 import { claudeMdImportsRules, MAX_CLAUDE_MD_BYTES } from "@sil/core/rules-import";
 import type { LessonCandidate } from "@sil/core/lessons";
 import type { EngineInterface } from "claude-code";
@@ -87,6 +94,7 @@ export async function deliverLessons(
   limit: number,
   minMtime: number | null,
 ): Promise<string[]> {
+  if (!lessonsDeliverable(state.world)) return [];
   const inbox = state.layout.inboxDir(state.worldName);
   const entries = await listDirIfPresent($, inbox);
   if (entries === null) return [];

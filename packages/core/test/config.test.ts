@@ -120,6 +120,19 @@ describe("hook snapshot", () => {
     expect(snap.worlds[0].agents_dir).toBe(join(paths.defaultTarget("default"), "agents"));
     expect(snap.worker.auto_kick).toBe(true);
   });
+
+  test("lessons.delivery defaults to inject and reaches the snapshot as lessons_delivery", () => {
+    const defaults = JSON.parse(readFileSync(writeHookSnapshot(Config.parse({})), "utf8"));
+    expect(defaults.worlds[0].lessons_delivery).toBe("inject");
+    const off = Config.parse({ worlds: [{ name: "w", lessons: { delivery: "off" } }] });
+    expect(off.worlds[0]!.lessons?.delivery).toBe("off");
+    const snap = JSON.parse(readFileSync(writeHookSnapshot(off), "utf8"));
+    expect(snap.worlds[0].lessons_delivery).toBe("off");
+  });
+
+  test("an unknown lessons.delivery value is a config error, not a silent default", () => {
+    expect(() => Config.parse({ worlds: [{ name: "w", lessons: { delivery: "maybe" } }] })).toThrow();
+  });
 });
 
 describe("broken yaml", () => {

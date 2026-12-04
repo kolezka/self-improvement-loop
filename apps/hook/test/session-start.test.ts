@@ -103,6 +103,30 @@ describe("SessionStart", () => {
     expect(second.length).toBe(2);
   });
 
+  test("injects the lesson as one unreviewed line that names its reflection", () => {
+    writeSnapshot();
+    writeLesson("lesson-label");
+    const result = runHook(MAIN_TS, hookEnv, { session_id: "sess-start-label", hook_event_name: "SessionStart", source: "startup", cwd: hookEnv.root });
+    const text = JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext as string;
+    expect(text).toContain("Lesson (unreviewed, test-pattern, reflection lesson-label): a useful lesson");
+  });
+
+  test("delivers no lesson when lessons_delivery is off, and does not count it delivered", () => {
+    writeSnapshot({ lessons_delivery: "off" });
+    writeFileSync(`${hookEnv.root}/RULES.md`, "<!--loop-rules:start-->\nAlways run tests.\n<!--loop-rules:end-->\n");
+    writeLesson("lesson-off");
+    const result = runHook(MAIN_TS, hookEnv, { session_id: "sess-start-off", hook_event_name: "SessionStart", source: "startup", cwd: hookEnv.root });
+    expect(result.exitCode).toBe(0);
+    const text = JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext as string;
+    // Rules and the status line are untouched; only the lesson is held back.
+    expect(text).toContain("Always run tests.");
+    expect(text).toContain("self-improvement-loop is active");
+    expect(text).not.toContain("a useful lesson");
+    expect(text).not.toContain("Lesson (");
+    const stored = JSON.parse(readFileSync(`${paths.inboxDir("default")}/lesson-off.json`, "utf8"));
+    expect(stored.deliveries).toBeUndefined();
+  });
+
   test("records no rule usage when injection is off", () => {
     writeSnapshot({ rules_inject: false });
     writeFileSync(`${hookEnv.root}/RULES.md`, "<!--loop-rules:start-->\n- Rule one. <!--rule:alpha-rule-->\n<!--loop-rules:end-->\n");

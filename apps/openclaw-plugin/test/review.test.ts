@@ -44,6 +44,7 @@ const OPS = [
   { name: "logs.tail", tier: "read" },
   { name: "health.report", tier: "read" },
   { name: "config.get", tier: "read" },
+  { name: "config.set", tier: "local" },
   { name: "lessons.get", tier: "read" },
   { name: "lessons.capture", tier: "local" },
   { name: "mystery.op", tier: "read" },
@@ -343,4 +344,20 @@ test("a write that times out reports an unknown outcome, not an unreachable serv
   expect(result.error).toContain("did not answer");
   expect(result.error).toContain("may have been applied");
   expect(result.error).not.toContain("unreachable");
+});
+
+test.each([
+  ["sil.admin", { path: "api/config/set", body: { config: { worlds: [{ name: "demo" }] } } }],
+  ["sil.post", { path: "api/config/set", body: { config: { worlds: [{ name: "demo" }] } } }],
+])("refuses config.set through %s without forwarding it", async (id, payload) => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream();
+  try {
+    const result = await call(register(up.port), id, payload);
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("config.set is not available through the gateway");
+    expect(up.seen).toEqual([]);
+  } finally {
+    await up.server.stop(true);
+  }
 });

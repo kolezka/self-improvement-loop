@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { type ActionId, actionFor, isApiPath, isReadAction, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
+import { type ActionId, actionFor, gatewayRefusal, isApiPath, isReadAction, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
 import type { Settings } from "./settings.ts";
 
 const TOKEN = /^[A-Za-z0-9_-]{1,4096}$/;
@@ -194,6 +194,8 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
     const path = payload["path"];
     if (!isApiPath(path)) return { ok: false, error: "not a sil web API path" };
     const op = opForPath(path);
+    const refusal = gatewayRefusal(op);
+    if (refusal !== null) return { ok: false, error: refusal };
     const read = isReadAction(id);
     const args = read ? (payload["query"] ?? {}) : payload["body"];
     if (args === null || typeof args !== "object" || Array.isArray(args)) return { ok: false, error: "arguments must be an object" };

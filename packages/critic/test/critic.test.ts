@@ -6,7 +6,7 @@ import { AliasSemanticConfig, fsx, SECTIONS, type Config, type LlmConfig, type Q
 import { listLessons, listReflections, writeReflection } from "@sil/store";
 import type { ChatMessage } from "@sil/providers";
 import { closeState, readRecords } from "@sil/statedb";
-import { buildMessages, installedArtifacts, parseAnswer, reflectSession } from "../src/index.ts";
+import { InvalidCriticOutput, buildMessages, installedArtifacts, parseAnswer, reflectSession } from "../src/index.ts";
 import { setSilDirs, restoreEnv, writeSampleTranscript } from "../../transcript/test/fixture.ts";
 
 let tmpDir: string;
@@ -127,6 +127,16 @@ describe("parseAnswer", () => {
     expect(answer.record).toBe(false);
     expect(answer.pattern).toBeNull();
     expect(answer.reason).toBeTruthy();
+  });
+
+  test("a top-level array is invalid output, even when it wraps an object", () => {
+    for (const text of ['[{"record":false}]', '[{"record":true,"pattern":"valid-slug"}]', '[{"record":true,"pattern":"valid-slug"}', "```json\n[{\"record\":false}]\n```"]) {
+      expect(() => parseAnswer(text)).toThrow(InvalidCriticOutput);
+    }
+  });
+
+  test("an object wrapped in prose still parses", () => {
+    expect(parseAnswer('Here is my answer: {"record":false} done').record).toBe(false);
   });
 
   test("treats unparseable replies as invalid output", () => {

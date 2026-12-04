@@ -253,6 +253,17 @@ export function parseAnswer(text: string): CriticAnswer {
   const fence = FENCE_RE.exec(cleaned);
   if (fence) cleaned = fence[1]!.trim();
 
+  // A whole reply that is valid JSON must itself be the object; slicing from
+  // the first "{" would unwrap an array and accept the object inside it.
+  if (cleaned.startsWith("[")) throw new InvalidCriticOutput("critic reply JSON is not an object");
+  try {
+    const whole: unknown = JSON.parse(cleaned);
+    if (!whole || typeof whole !== "object" || Array.isArray(whole)) throw new InvalidCriticOutput("critic reply JSON is not an object");
+    return validated(whole as Record<string, unknown>);
+  } catch (e) {
+    if (e instanceof InvalidCriticOutput) throw e;
+  }
+
   const start = cleaned.indexOf("{");
   const end = cleaned.lastIndexOf("}");
   if (start === -1 || end === -1 || end < start) throw new InvalidCriticOutput("no JSON object found in critic reply");

@@ -437,6 +437,20 @@ recurring. The critic's prompt tells it the closed slug may not be returned and
 gives mechanism examples, so the split is one prompt paragraph plus the
 validation above, not a taxonomy in code.
 
+A world can close more slugs without a code change. `closed_patterns` in the
+world's `config.yaml` entry (default none, each entry a pattern slug) is added
+to the built-in `CLOSED_PATTERNS` for that world only: `closedPatterns(world)`
+feeds both the prompt's CLOSED list and the verdict check, so closing a slug in
+one world leaves another world's critic free to return it. The hook snapshot does
+not carry the field, because hooks never run the critic.
+
+```yaml
+worlds:
+  - name: default
+    closed_patterns:
+      - diagnostic-probe-contract-mismatch
+```
+
 Lowering `promotion.max_rule_chars` used to freeze every rule longer than the
 new cap, because each redraft of such a rule was refused on length alone and a
 rule that is never accepted can never shrink. `patternCaps()` therefore returns
@@ -445,6 +459,14 @@ grow. `liveRuleChars()` measures the live bullet the way `lintRule` measures a
 draft, tag included, so the two numbers are comparable. `sil verify` uses the
 same function, so it does not report a violation for a rule the cap
 grandfathers.
+
+The total budget, `promotion.max_total_rule_chars`, is grandfathered the same
+way. `ruleBudgetProblem()` lets a redraft through when the managed block would
+fit `max(budget, current)`, where current is the block as it stands, this
+pattern's live bullet included. A block already over a lowered budget can then
+shrink one redraft at a time; a redraft that grows it, or a new rule added to
+it, is still refused. Only the curriculum's draft path checks the total budget:
+accept and the human revise path do not.
 
 
 ## Reflection document

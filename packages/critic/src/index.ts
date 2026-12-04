@@ -42,6 +42,14 @@ export interface ReflectOptions { cfg: Config; world: World; llm?: LlmConfig; ch
 // because they recreate the category under a new slug.
 export const CLOSED_PATTERNS: ReadonlySet<string> = new Set(["evidence-level-overclaim"]);
 
+/** The closed set for one world: the built-in set plus the world's own
+ * `closed_patterns`. Per world, so closing a catch-all in one world leaves
+ * another world's critic free to return that slug. */
+export function closedPatterns(world: Pick<World, "closed_patterns"> | null | undefined): ReadonlySet<string> {
+  const extra = world?.closed_patterns ?? [];
+  return extra.length === 0 ? CLOSED_PATTERNS : new Set([...CLOSED_PATTERNS, ...extra]);
+}
+
 // Whole-slug refusals: these name an evidence grade, not a cause.
 const VAGUE_MECHANISMS: ReadonlySet<string> = new Set([
   "overclaim", "overclaimed", "unverified", "insufficient-evidence", "claim",
@@ -185,7 +193,7 @@ function nudgePattern(p: string, strict = false): string {
 // --- prompt ------------------------------------------------------------------
 
 export function buildMessages(pack: EvidencePack, opts: BuildOptions): ChatMessage[] {
-  const closed = [...CLOSED_PATTERNS].sort();
+  const closed = [...closedPatterns(opts.world)].sort();
   const system =
     "You are a reporter, not a fixer. Audit the claims in this evidence pack " +
     "against the recorded tool calls and their results, not the assistant's " +
@@ -250,7 +258,8 @@ const FENCE_RE = /^```[a-zA-Z]*\s*\n([\s\S]*?)\n?```\s*$/;
 
 export class InvalidCriticOutput extends Error {}
 
-export function parseAnswer(text: string): CriticAnswer {
+/** `closed` defaults to the built-in set; `reflectSession` passes the world's. */
+export function parseAnswer(text: string, closed: ReadonlySet<string> = CLOSED_PATTERNS): CriticAnswer {
   let cleaned = (text ?? "").trim();
   const fence = FENCE_RE.exec(cleaned);
   if (fence) cleaned = fence[1]!.trim();
@@ -261,7 +270,7 @@ export function parseAnswer(text: string): CriticAnswer {
   try {
     const whole: unknown = JSON.parse(cleaned);
     if (!whole || typeof whole !== "object" || Array.isArray(whole)) throw new InvalidCriticOutput("critic reply JSON is not an object");
-    return validated(whole as Record<string, unknown>);
+    return validated(whole as Record<string, unknown>, closed);
   } catch (e) {
     if (e instanceof InvalidCriticOutput) throw e;
   }
@@ -277,7 +286,7 @@ export function parseAnswer(text: string): CriticAnswer {
     throw new InvalidCriticOutput(`unparseable critic reply: ${(e as Error).message}`);
   }
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new InvalidCriticOutput("critic reply JSON is not an object");
-  return validated(data as Record<string, unknown>);
+  return validated(data as Record<string, unknown>, closed);
 }
 
 function rejected(reason: string): CriticAnswer {
@@ -305,7 +314,7 @@ function slugField(raw: unknown): string | null {
   return String(raw).trim().toLowerCase().replace(/ /g, "-").replace(/-+/g, "-");
 }
 
-function validated(data: Record<string, unknown>): CriticAnswer {
+function validated(data: Record<string, unknown>, closed: ReadonlySet<string>): CriticAnswer {
   const record = data["record"];
   if (typeof record !== "boolean") throw new InvalidCriticOutput("critic reply record must be a boolean");
   const pattern = slugField(data["pattern"]);
@@ -319,11 +328,11 @@ function validated(data: Record<string, unknown>): CriticAnswer {
   // `mechanism` answers a closed pattern, nothing else. A critic that fills it
   // for every row would turn it into a second pattern field with no reader.
   let named: string | null = null;
-  if (record && pattern !== null && CLOSED_PATTERNS.has(pattern)) {
+  if (record && pattern !== null && closed.has(pattern)) {
     if (mechanism === null || !isSlug(mechanism)) {
       return rejected(`closed pattern ${pattern} needs a concrete mechanism slug, got ${JSON.stringify(mechanism)}`);
     }
-    if (CLOSED_PATTERNS.has(mechanism)) return rejected(`mechanism ${mechanism} is itself a closed pattern`);
+    if (closed.has(mechanism)) return rejected(`mechanism ${mechanism} is itself a closed pattern`);
     if (vagueMechanism(mechanism)) {
       return rejected(`mechanism ${mechanism} is a catch-all, not a cause`);
     }
@@ -397,7 +406,7 @@ export async function reflectSession(entry: QueueEntry, opts: ReflectOptions): P
     recentTitles,
   });
   const raw = await chatFn("critic", messages, { world: opts.world, llm: llmCfg, jsonMode: true });
-  const answer = parseAnswer(raw);
+  const answer = parseAnswer(raw, closedPatterns(opts.world));
 
   if (!answer.record || !answer.pattern) {
     return {

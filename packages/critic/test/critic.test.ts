@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AliasSemanticConfig, fsx, SECTIONS, type Config, type LlmConfig, type QueueEntry, type World } from "@sil/core";
+import { AliasSemanticConfig, fsx, SECTIONS, World as WorldSchema, type Config, type LlmConfig, type QueueEntry, type World } from "@sil/core";
 import { listLessons, listReflections, writeReflection } from "@sil/store";
 import type { ChatMessage } from "@sil/providers";
 import { closeState, readRecords } from "@sil/statedb";
@@ -266,6 +266,64 @@ describe("reflectSession recorded path", () => {
     const misfired = fbLines.find((l) => l.verdict === "misfired")!;
     expect(misfired.ref).toBe("hook:noisy-thing");
     expect(misfired.reason).toBe("fired on an unrelated file");
+  });
+});
+
+// --- per-world closed patterns ----------------------------------------------
+
+describe("per-world closed patterns", () => {
+  const CATCH_ALL = "diagnostic-probe-contract-mismatch";
+
+  function closedWorld(name = "default"): World {
+    return { ...world(name), closed_patterns: [CATCH_ALL] };
+  }
+
+  async function reflectAs(w: World, answer: Record<string, unknown>, sessionId = "sess-1") {
+    const fakeChat = async () => JSON.stringify({ ...JSON.parse(goodAnswer(CATCH_ALL)), ...answer });
+    return reflectSession(entry(sessionId, w.name), { cfg: cfg(w), world: w, llm: llm(), chat: fakeChat });
+  }
+
+  test("the prompt lists a world-configured closed slug, and only in that world", () => {
+    const pack = {
+      session_id: "s1", cwd: "/tmp", prompts: [], final_assistant_texts: [], tool_calls: [], bash: [],
+      test_like: [], skills_used: [], agents_used: [], hooks: {}, errors: [],
+      counts: { tool_uses: 0, turns: 0, user_prompts: 0, attachments: 0 },
+      git: { head_at_start: null, head_now: null, diff_stat: "", diff_excerpt: "", files_changed: [] },
+    };
+    const system = (w: World) =>
+      buildMessages(pack, { world: w, existingPatterns: {}, installedArtifacts: [], recentTitles: [] })
+        .find((m) => m.role === "system")!.content;
+    expect(system(closedWorld())).toContain(JSON.stringify(["diagnostic-probe-contract-mismatch", "evidence-level-overclaim"]));
+    expect(system(world("other"))).toContain(JSON.stringify(["evidence-level-overclaim"]));
+    expect(system(world("other"))).not.toContain(CATCH_ALL);
+  });
+
+  test("a world-closed pattern without a concrete mechanism is refused", async () => {
+    const missing = await reflectAs(closedWorld(), {});
+    expect(missing.recorded).toBe(false);
+    expect(missing.reason).toContain(`closed pattern ${CATCH_ALL} needs a concrete mechanism slug`);
+
+    const vague = await reflectAs(closedWorld(), { mechanism: "general-evidence" }, "sess-2");
+    expect(vague.recorded).toBe(false);
+    expect(vague.reason).toContain("catch-all");
+  });
+
+  test("a world-closed pattern takes the mechanism as its pattern", async () => {
+    const result = await reflectAs(closedWorld(), { mechanism: "helper-subcommand-unread" });
+    expect(result.recorded).toBe(true);
+    expect(result.pattern).toBe("helper-subcommand-unread");
+  });
+
+  test("a world without the closed slug still records it: worlds stay separate", async () => {
+    const result = await reflectAs(world("other"), {}, "sess-3");
+    expect(result.recorded).toBe(true);
+    expect(result.pattern).toBe(CATCH_ALL);
+  });
+
+  test("closed_patterns entries must be slugs", () => {
+    expect(WorldSchema.parse({ name: "w", closed_patterns: [CATCH_ALL] }).closed_patterns).toEqual([CATCH_ALL]);
+    expect(WorldSchema.parse({ name: "w" }).closed_patterns).toBeUndefined();
+    expect(() => WorldSchema.parse({ name: "w", closed_patterns: ["Not A Slug"] })).toThrow();
   });
 });
 

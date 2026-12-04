@@ -372,9 +372,15 @@ function count(text: string, needle: string): number {
  * world's total rule budget. "" when it fits.
  *
  * The whole block is injected at every session start, so its size is the
- * context the rules cost. Measured as a delta, because a refine replaces this
- * pattern's own bullet: shortening one always fits, and a rule already counted
- * is not counted twice. `budget` of 0 disables the check.
+ * context the rules cost. A refine replaces this pattern's own bullet, so a rule
+ * already counted is not counted twice. `budget` of 0 disables the check.
+ *
+ * Grandfathered like `patternCaps`: the limit is `max(budget, current)`, where
+ * current is the block as it holds now, this pattern's live bullet included.
+ * Lowering `promotion.max_total_rule_chars` below a block that is already over
+ * it must not refuse every redraft, or the block could never shrink back under.
+ * A redraft that grows an over-budget block, and a new rule into one, still
+ * refuse.
  *
  * Read-only and checked before the judge, so an over-budget draft costs no
  * judge call. The human revise path is deliberately not gated: an operator
@@ -397,12 +403,17 @@ export function ruleBudgetProblem(
   }
   const [, block] = splitManagedBlock(text);
   const tag = ruleTag(pattern);
-  const others = block.split("\n").filter((line) => line.trim() && !line.replace(/\s+$/, "").endsWith(tag));
+  const lines = block.split("\n").map((line) => line.replace(/\s+$/, "")).filter((line) => line.trim());
+  const others = lines.filter((line) => !line.endsWith(tag));
+  const live = lines.filter((line) => line.endsWith(tag));
   const held = others.length > 0 ? others.join("\n").length : 0;
-  const next = (others.length > 0 ? held + 1 : 0) + bullet.length + 1 + tag.length;
-  if (next <= budget) return "";
+  const lead = others.length > 0 ? held + 1 : 0;
+  const next = lead + bullet.length + 1 + tag.length;
+  const current = live.length > 0 ? lead + live.join("\n").length : held;
+  if (next <= Math.max(budget, current)) return "";
+  const over = current > budget ? `; the block already holds ${current}, so a redraft may not grow it` : "";
   return (
-    `rule budget: the block would hold ${next} of ${budget} chars (${others.length} rule(s) hold ${held} now); ` +
+    `rule budget: the block would hold ${next} of ${budget} chars (${others.length} rule(s) hold ${held} now${over}); ` +
     "retire or shrink a rule first"
   );
 }

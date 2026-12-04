@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Config, World, worldClaudeConfigDir } from "../src/index.ts";
+import { Config, World, worldClaudeConfigDir, worldSkillsLinkDir } from "../src/index.ts";
 
 let saved: string | undefined;
 beforeEach(() => {
@@ -44,5 +44,31 @@ describe("worldClaudeConfigDir", () => {
   test("an existing config without the field still loads", () => {
     const cfg = Config.parse({ worlds: [{ name: "default" }, { name: "inkitt", repos: ["/x"] }] });
     expect(cfg.worlds.map((w) => w.claude_config_dir)).toEqual([null, null]);
+  });
+});
+
+describe("worldSkillsLinkDir", () => {
+  test("defaults to <claude config dir>/skills", () => {
+    const world = World.parse({ name: "default", claude_config_dir: "/opt/claude-a" });
+    expect(worldSkillsLinkDir(world)).toBe("/opt/claude-a/skills");
+  });
+
+  test("skills_link_dir wins and ~ is expanded", () => {
+    const world = World.parse({ name: "default", claude_config_dir: "/opt/claude-a", skills_link_dir: "~/.openclaw/skills-live" });
+    expect(worldSkillsLinkDir(world)).toBe(join(homedir(), ".openclaw", "skills-live"));
+  });
+
+  test.each(["", "relative/skills", "./x"])("a relative skills_link_dir is refused (%p)", (bad) => {
+    expect(World.safeParse({ name: "default", skills_link_dir: bad }).success).toBe(false);
+  });
+
+  test.each(["", "relative/skills"])("a relative skill_inventory_dirs item is refused (%p)", (bad) => {
+    expect(World.safeParse({ name: "default", skill_inventory_dirs: ["/abs", bad] }).success).toBe(false);
+  });
+
+  test("an existing config without the fields still loads", () => {
+    const world = World.parse({ name: "default" });
+    expect(world.skills_link_dir).toBeNull();
+    expect(world.skill_inventory_dirs).toEqual([]);
   });
 });

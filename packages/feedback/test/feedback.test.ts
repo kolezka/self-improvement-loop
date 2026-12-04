@@ -48,7 +48,7 @@ function world(name = "default"): World {
     remote: "none",
     rules_inject: true,
     outline: null,
-    llm_config: null, claude_config_dir: null,
+    llm_config: null, claude_config_dir: null, skills_link_dir: null, skill_inventory_dirs: [],
   };
 }
 

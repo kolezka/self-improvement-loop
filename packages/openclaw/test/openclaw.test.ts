@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Config, fsx, paths, RULE_END, RULE_START, SKIPPED_BELOW_MIN_TOOL_USES, World } from "@sil/core";
@@ -12,6 +12,7 @@ import {
   enqueueSession,
   findSession,
   installIntegration,
+  installSkillTargets,
   listSessions,
   paths as ocPaths,
   pluginEnabled,
@@ -326,5 +327,111 @@ describe("install", () => {
 
   test("enabling without an openclaw.json fails loud", () => {
     expect(() => enablePlugin()).toThrow(/openclaw config missing/);
+  });
+});
+
+describe("skill symlink targets", () => {
+  function gwWorld(): World {
+    const target = join(tmp, "target");
+    mkdirSync(join(target, "skills"), { recursive: true });
+    return World.parse({ name: "default", target, skills_link_dir: join(ocDir, "skills-live") });
+  }
+  const readCfg = (): Record<string, Record<string, Record<string, unknown>>> =>
+    JSON.parse(readFileSync(ocPaths.configFile(), "utf8")) as Record<string, Record<string, Record<string, unknown>>>;
+
+  test("reports the world's target skills dir as not listed and writes nothing without enable", () => {
+    writeOpenclawConfig({ skills: { load: { extraDirs: ["~/.openclaw/skills-live"] } } });
+    const before = readFileSync(ocPaths.configFile(), "utf8");
+    const out = installSkillTargets({ world: gwWorld() });
+    expect(out).toEqual({ target: realpathSync(join(tmp, "target", "skills")), listed: false, written: false });
+    expect(readFileSync(ocPaths.configFile(), "utf8")).toBe(before);
+    expect(existsSync(`${ocPaths.configFile()}.sil-bak`)).toBe(false);
+  });
+
+  test("enable adds the real target to allowSymlinkTargets, keeps extraDirs and a backup, and a second run is a no-op", () => {
+    writeOpenclawConfig({ skills: { load: { extraDirs: ["~/.openclaw/skills-live"], allowSymlinkTargets: ["/srv/other"] } }, plugins: { entries: {} } });
+    const before = readFileSync(ocPaths.configFile(), "utf8");
+    const world = gwWorld();
+    const target = realpathSync(join(tmp, "target", "skills"));
+
+    const out = installSkillTargets({ world, enable: true });
+    expect(out).toEqual({ target, listed: true, written: true });
+    const load = readCfg()["skills"]!["load"] as Record<string, unknown>;
+    expect(load["allowSymlinkTargets"]).toEqual(["/srv/other", target]);
+    expect(load["extraDirs"]).toEqual(["~/.openclaw/skills-live"]);
+    expect(readFileSync(`${ocPaths.configFile()}.sil-bak`, "utf8")).toBe(before);
+
+    const after = readFileSync(ocPaths.configFile(), "utf8");
+    expect(installSkillTargets({ world: gwWorld(), enable: true })).toEqual({ target, listed: true, written: false });
+    expect(readFileSync(ocPaths.configFile(), "utf8")).toBe(after);
+    expect(readFileSync(`${ocPaths.configFile()}.sil-bak`, "utf8")).toBe(before);
+  });
+
+  test("install reports the check and backs up both config changes together", () => {
+    writeOpenclawConfig({ skills: { load: { extraDirs: ["~/skills-live"] } } });
+    const before = readFileSync(ocPaths.configFile(), "utf8");
+    const world = gwWorld();
+    expect(installIntegration({ world: "default", workspace: join(tmp, "ws"), skillWorld: world }).skill_targets).toEqual({
+      target: realpathSync(join(tmp, "target", "skills")),
+      listed: false,
+      written: false,
+    });
+    const result = installIntegration({ world: "default", workspace: join(tmp, "ws"), skillWorld: world, enable: true });
+    expect(result.skill_targets?.listed).toBe(true);
+    expect(pluginEnabled()).toBe(true);
+    expect(readCfg()["skills"]?.["load"]?.["extraDirs"]).toEqual(["~/skills-live"]);
+    expect(readFileSync(`${ocPaths.configFile()}.sil-bak`, "utf8")).toBe(before);
+  });
+
+  test("uses the real target and the explicit OpenClaw config directory before any skills exist", () => {
+    const world = gwWorld();
+    const seedTarget = join(tmp, "real-target");
+    const alternateConfigDir = join(tmp, "other-openclaw");
+    mkdirSync(seedTarget);
+    mkdirSync(alternateConfigDir);
+    const alias = join(tmp, "alias");
+    symlinkSync(seedTarget, alias);
+    const env = { OPENCLAW_CONFIG_DIR: alternateConfigDir };
+    fsx.writeJson(join(alternateConfigDir, "openclaw.json"), {});
+
+    expect(installSkillTargets({ world: { ...world, target: alias }, enable: true, env })).toEqual({
+      target: join(realpathSync(seedTarget), "skills"), listed: true, written: true,
+    });
+    expect(existsSync(join(seedTarget, "skills"))).toBe(false);
+    expect(existsSync(ocPaths.configFile())).toBe(false);
+  });
+
+  test("does not broaden the grant outside the world's target repo", () => {
+    writeOpenclawConfig({});
+    const world = gwWorld();
+    symlinkSync(tmp, join(tmp, "target", "escaped"));
+    for (const skills_dir of ["..", ".", "escaped"]) {
+      expect(() => installSkillTargets({ world: { ...world, layout: { ...world.layout, skills_dir } }, enable: true }))
+        .toThrow(/skills directory.*inside/);
+    }
+    expect(readCfg()).toEqual({});
+    expect(existsSync(`${ocPaths.configFile()}.sil-bak`)).toBe(false);
+  });
+
+  test("recognizes an existing allowlist entry by its real path", () => {
+    const world = gwWorld();
+    const alias = join(tmp, "skills-alias");
+    symlinkSync(join(tmp, "target", "skills"), alias);
+    writeOpenclawConfig({ skills: { load: { allowSymlinkTargets: [alias] } } });
+    expect(installSkillTargets({ world, enable: true })).toEqual({
+      target: realpathSync(join(tmp, "target", "skills")), listed: true, written: false,
+    });
+  });
+
+  test("refuses to overwrite a malformed allowlist", () => {
+    writeOpenclawConfig({ skills: { load: { allowSymlinkTargets: "not-an-array" } } });
+    const before = readFileSync(ocPaths.configFile(), "utf8");
+    expect(() => installSkillTargets({ world: gwWorld(), enable: true })).toThrow(/allowSymlinkTargets.*array/);
+    expect(readFileSync(ocPaths.configFile(), "utf8")).toBe(before);
+    expect(existsSync(`${ocPaths.configFile()}.sil-bak`)).toBe(false);
+  });
+
+  test("enable without an openclaw.json fails loud", () => {
+    expect(() => installSkillTargets({ world: gwWorld(), enable: true })).toThrow(/openclaw config missing/);
   });
 });

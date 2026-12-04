@@ -15,7 +15,7 @@
 
 import { existsSync, lstatSync, readlinkSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { type ArtifactType, type Config, fsx, type Ledger, type Reflection, ReviewError, servedType, targetRoot, type World, worldClaudeConfigDir } from "@sil/core";
+import { type ArtifactType, type Config, fsx, type Ledger, type Reflection, ReviewError, servedType, targetRoot, type World, worldClaudeConfigDir, worldSkillsLinkDir } from "@sil/core";
 import { MAX_RULES_BYTES, rulesInjectable } from "@sil/core/lessons";
 import type { ChatFn } from "@sil/providers";
 import * as providers from "@sil/providers";
@@ -130,29 +130,27 @@ function symlinkResolvesTo(link: string, target: string): boolean {
   }
 }
 
-/** Whether an inline artifact's own file sits where Claude Code would
- * actually load it from.
+/** Whether an inline artifact sits in a location its host loads.
  *
  * `register()` only checks that the path is an absolute, existing regular
  * file; it never checks that Claude Code reads it from anywhere. A skill or
  * agent registered at an arbitrary path (`/tmp/custom/SKILL.md`) is real on
- * disk and never loaded by anything. Loadable means: the global Claude config
- * location, a project `.claude/<skills|agents>/...` location (recognised by
+ * disk without being loaded. Loadable means: the configured link location,
+ * a project `.claude/<skills|agents>/...` location (recognised by
  * path suffix, since verify has no cwd to resolve "the project" against), or
- * the global location being a hand-made symlink that resolves to this file.
+ * the configured link location being a symlink that resolves to this file.
  * A rule is loadable only as a CLAUDE.md memory file. */
 function inlineLoadLocation(world: World, artifactType: ArtifactType, pattern: string, externalPath: string): boolean {
   const resolved = resolve(externalPath);
-  const claudeDir = worldClaudeConfigDir(world);
   if (artifactType === "skill") {
     if (basename(resolved) !== "SKILL.md") return false;
-    const globalDir = join(claudeDir, "skills", pattern);
+    const globalDir = join(worldSkillsLinkDir(world), pattern);
     if (resolve(globalDir, "SKILL.md") === resolved) return true;
-    if (resolved.endsWith(join(".claude", "skills", pattern, "SKILL.md"))) return true;
+    if (!world.skills_link_dir && resolved.endsWith(join(".claude", "skills", pattern, "SKILL.md"))) return true;
     return symlinkResolvesTo(globalDir, dirname(resolved));
   }
   if (artifactType === "agent") {
-    const globalFile = join(claudeDir, "agents", `${pattern}.md`);
+    const globalFile = join(worldClaudeConfigDir(world), "agents", `${pattern}.md`);
     if (resolved === resolve(globalFile)) return true;
     if (resolved.endsWith(join(".claude", "agents", `${pattern}.md`))) return true;
     return symlinkResolvesTo(globalFile, resolved);
@@ -165,27 +163,29 @@ function inlineLoadLocation(world: World, artifactType: ArtifactType, pattern: s
  *
  * An inline row with an `external_path` is the human's own file; the loop
  * never wires it up, so liveness there is whether that file is somewhere
- * Claude Code actually loads, never just "the file exists" (see
+ * in a configured host load location, never just "the file exists" (see
  * `inlineLoadLocation`). Everything else is checked the way the loop itself
- * would make it live: a skill or agent by its symlink into the Claude config
- * directory, a hook by its file being present and passing the nudge lint, a
- * rule by `rules_inject` and the size cap both allowing it to be served and
+ * would make it live: a skill or agent by its symlink, a hook by its file
+ * being present and passing the nudge lint, a rule by `rules_inject` and
+ * the size cap both allowing it to be served and
  * its tagged bullet being inside the managed block. */
 export function checkLive(world: World, artifactType: ArtifactType, pattern: string, externalPath: string | null = null): LiveCheck {
+  const gatewaySkill = artifactType === "skill" && Boolean(world.skills_link_dir);
   if (externalPath) {
     if (!existsSync(externalPath)) {
       return { live: false, detail: `inline artifact file ${externalPath} does not exist` };
     }
-    return inlineLoadLocation(world, artifactType, pattern, externalPath)
-      ? { live: true, detail: `inline artifact present at ${externalPath}` }
-      : { live: false, detail: "file exists but is not in a location Claude Code loads" };
+    if (inlineLoadLocation(world, artifactType, pattern, externalPath)) {
+      return { live: true, detail: `inline artifact present at ${externalPath}` };
+    }
+    const detail = gatewaySkill ? "file exists but is not in the configured skill link directory"
+      : "file exists but is not in a location Claude Code loads";
+    return { live: false, detail };
   }
   if (artifactType === "skill" || artifactType === "agent") {
     const linked = artifacts.isLinked(world, artifactType, pattern);
-    return {
-      live: linked,
-      detail: linked ? "symlinked into the Claude config directory" : "not symlinked into the Claude config directory",
-    };
+    const dir = gatewaySkill ? "the configured skill link directory" : "the Claude config directory";
+    return { live: linked, detail: `${linked ? "symlinked" : "not symlinked"} into ${dir}` };
   }
   if (artifactType === "hook") {
     const rel = artifacts.artifactRel(world, "hook", pattern);

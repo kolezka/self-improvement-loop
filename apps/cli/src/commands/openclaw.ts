@@ -15,6 +15,7 @@ import {
   enqueueStoreSession,
   findSession,
   installIntegration,
+  installSkillTargets,
   listSessions,
   paths as ocPaths,
   pluginEnabled,
@@ -51,11 +52,12 @@ export function cmdOpenclawInstall(opts: InstallOptions): number {
   requireOpenclaw();
   const cfg = loadConfig();
   const world = resolveWorld(cfg, opts.world);
-  const result = installIntegration({ world: world.name, workspace: opts.workspace, enable: opts.enable === true });
+  const result = installIntegration({ world: world.name, skillWorld: world, workspace: opts.workspace, enable: opts.enable === true });
 
   console.log(`plugin  ${result.plugin_dir}`);
   console.log(`skill   ${result.skill_file}`);
   console.log(`world   ${world.name}`);
+  if (result.skill_targets) console.log(formatSkillTarget(result.skill_targets));
   if (opts.enable === true) {
     console.log(result.enabled ? `enabled in ${result.config_file} (backup at ${result.config_file}.sil-bak)` : "already enabled");
     console.log("restart the OpenClaw gateway to load the plugin");
@@ -150,6 +152,10 @@ export function cmdOpenclawEnqueue(opts: EnqueueOptions): number {
   return 0;
 }
 
+function formatSkillTarget({ target, listed }: { target: string; listed: boolean }): string {
+  return `skill symlink target ${target}: ${listed ? "listed" : "not listed"}`;
+}
+
 export interface StatusOptions {
   json?: boolean;
 }
@@ -158,6 +164,10 @@ export function cmdOpenclawStatus(opts: StatusOptions): number {
   const installed = ocPaths.installed();
   const workspace = installed ? ocPaths.workspaceDir() : null;
   const sessions = installed ? listSessions() : [];
+  const skillTargets = installed ? loadConfig().worlds.filter((world) => world.skills_link_dir).map((world) => {
+    const { target, listed } = installSkillTargets({ world });
+    return { world: world.name, target, listed };
+  }) : [];
 
   const status = {
     openclaw_dir: ocPaths.openclawDir(),
@@ -167,6 +177,7 @@ export function cmdOpenclawStatus(opts: StatusOptions): number {
     plugin_installed: existsSync(join(ocPaths.pluginDir(), "openclaw.plugin.json")),
     plugin_enabled: installed ? pluginEnabled() : false,
     skill_installed: workspace ? existsSync(join(ocPaths.skillDir(workspace), "SKILL.md")) : false,
+    skill_targets: skillTargets,
     sessions: sessions.length,
     queued: sessions.filter((s) => loadEntry("pending", s.session_id) !== null).length,
   };
@@ -179,6 +190,7 @@ export function cmdOpenclawStatus(opts: StatusOptions): number {
   console.log(`workspace        ${status.workspace ?? "-"}`);
   console.log(`plugin           ${status.plugin_installed ? "installed" : "not installed"}, ${status.plugin_enabled ? "enabled" : "not enabled"}`);
   console.log(`skill            ${status.skill_installed ? "installed" : "not installed"}`);
+  for (const target of status.skill_targets) console.log(`${target.world}: ${formatSkillTarget(target)}`);
   console.log(`sessions         ${status.sessions} (${status.queued} pending in queue)`);
   return 0;
 }

@@ -51,7 +51,7 @@ function cfg(): Config {
         rules_inject: true,
         outline: null,
         llm_config: null,
-        claude_config_dir: null,
+        claude_config_dir: null, skills_link_dir: null, skill_inventory_dirs: [],
       } as Config["worlds"][number],
     ],
     promotion: { threshold: 3, per_run_cap: 3, max_rule_chars: 500,

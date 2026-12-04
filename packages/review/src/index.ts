@@ -32,6 +32,7 @@ import {
   targetRoot,
   type World,
   worldClaudeConfigDir,
+  worldSkillsLinkDir,
 } from "@sil/core";
 import { isWithin } from "@sil/core/layout";
 import { artifacts, branchName, git, loadLedger, reflectionHeads, reflectionHeadsStrict, scorecardByPattern } from "@sil/curriculum";
@@ -1113,7 +1114,7 @@ export interface RelinkItem {
 }
 
 export interface StrayLink {
-  /** The symlink, inside another world's Claude config dir. */
+  /** The symlink, inside another world's skill link dir or agents dir. */
   link: string;
   /** Where it resolves, inside this world's target repo. */
   target: string;
@@ -1150,43 +1151,45 @@ function realOr(p: string): string {
   }
 }
 
-/** Symlinks in other worlds' Claude config dirs that resolve into this world's
- * target repo. Read-only: an operator decides what to remove. */
-function strayLinks(world: World, cfg: Config, ownDir: string): StrayLink[] {
+/** Symlinks in other worlds' skill link dirs and agent dirs that resolve
+ * into this world's target repo. Read-only: an operator decides what to
+ * remove. */
+function strayLinks(world: World, cfg: Config, ownDirs: string[]): StrayLink[] {
   const root = resolve(targetRoot(world));
   const realRoot = realOr(root);
-  const dirs = new Set<string>();
+  const dirs = new Map<string, { dir: string; configDir: string }>();
   for (const w of cfg.worlds) {
     if (w.name === world.name) continue;
-    const dir = resolve(worldClaudeConfigDir(w));
-    if (dir !== ownDir) dirs.add(dir);
+    const configDir = resolve(worldClaudeConfigDir(w));
+    for (const dir of [resolve(worldSkillsLinkDir(w)), join(configDir, "agents")]) {
+      const realDir = realOr(dir);
+      if (!ownDirs.includes(realDir) && !dirs.has(realDir)) dirs.set(realDir, { dir, configDir });
+    }
   }
   const out: StrayLink[] = [];
-  for (const dir of [...dirs].sort()) {
-    for (const sub of ["skills", "agents"]) {
-      let names: string[];
+  for (const { dir, configDir } of [...dirs.values()].sort((a, b) => a.dir.localeCompare(b.dir))) {
+    let names: string[];
+    try {
+      names = readdirSync(dir).sort();
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const link = join(dir, name);
       try {
-        names = readdirSync(join(dir, sub)).sort();
+        if (!lstatSync(link).isSymbolicLink()) continue;
+        const target = resolve(dirname(link), readlinkSync(link));
+        if (isWithin(target, root) || isWithin(realOr(target), realRoot)) out.push({ link, target, config_dir: configDir });
       } catch {
-        continue;
-      }
-      for (const name of names) {
-        const link = join(dir, sub, name);
-        try {
-          if (!lstatSync(link).isSymbolicLink()) continue;
-          const target = resolve(dirname(link), readlinkSync(link));
-          if (isWithin(target, root) || isWithin(realOr(target), realRoot)) out.push({ link, target, config_dir: dir });
-        } catch {
-          // gone between readdir and lstat; nothing to report
-        }
+        // gone between readdir and lstat; nothing to report
       }
     }
   }
   return out;
 }
 
-/** Link every live skill and agent of a world into the world's Claude config
- * dir, and report links into this world found in other worlds' dirs.
+/** Repair live skills and agents in their configured link dirs and report
+ * links into this world found in other worlds' dirs.
  *
  * Only live artifacts (the file is on disk) are touched: a dead row is left
  * alone here, because reaping a symlink by name could remove one the operator
@@ -1195,6 +1198,7 @@ function strayLinks(world: World, cfg: Config, ownDir: string): StrayLink[] {
  * rest of the repair. */
 export function relinkWorld(world: World, cfg: Config, opts: { dryRun?: boolean } = {}): RelinkWorldResult {
   const ownDir = resolve(worldClaudeConfigDir(world));
+  const ownDirs = [resolve(worldSkillsLinkDir(world)), join(ownDir, "agents")].map(realOr);
   const ledger = loadLedger(world);
   const items: RelinkItem[] = [];
   for (const pattern of Object.keys(ledger.entries).sort()) {
@@ -1215,7 +1219,7 @@ export function relinkWorld(world: World, cfg: Config, opts: { dryRun?: boolean 
     }
     items.push(item);
   }
-  return { world: world.name, config_dir: ownDir, dry_run: Boolean(opts.dryRun), items, strays: strayLinks(world, cfg, ownDir) };
+  return { world: world.name, config_dir: ownDir, dry_run: Boolean(opts.dryRun), items, strays: strayLinks(world, cfg, ownDirs) };
 }
 
 export { INLINE_TYPES, type InlineType, register, type RegisterOptions, type RegisterResult } from "./register.ts";

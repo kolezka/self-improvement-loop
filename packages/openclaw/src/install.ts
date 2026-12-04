@@ -5,9 +5,10 @@
 // not silently change what the gateway loads. Re-running install overwrites
 // the copy.
 
-import { copyFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { fsx, paths } from "@sil/core";
+import { copyFileSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { ConfigError, fsx, paths, targetRoot, type World } from "@sil/core";
+import { isWithin } from "@sil/core/layout";
 import * as ocPaths from "./paths.ts";
 
 /** Config the plugin reads at load time. */
@@ -50,7 +51,9 @@ function copyDir(from: string, to: string): string[] {
 export interface InstallOptions {
   world: string;
   workspace?: string;
-  /** Also flip plugins.entries.<id>.enabled in openclaw.json. */
+  /** Check the accepted-skill target when the world has a gateway link dir. */
+  skillWorld?: World;
+  /** Enable the plugin and grant its accepted-skill target in openclaw.json. */
   enable?: boolean;
   env?: NodeJS.ProcessEnv;
 }
@@ -61,6 +64,7 @@ export interface InstallResult {
   files: string[];
   enabled: boolean;
   config_file: string;
+  skill_targets?: SkillTargetsResult;
 }
 
 export function installIntegration(opts: InstallOptions): InstallResult {
@@ -69,6 +73,13 @@ export function installIntegration(opts: InstallOptions): InstallResult {
   if (!fsx.exists(src)) {
     throw new Error(`openclaw integration sources missing: ${src}`);
   }
+
+  const gatewayWorld = opts.skillWorld?.skills_link_dir ? opts.skillWorld : undefined;
+  const enable = opts.enable === true;
+  const configFile = ocPaths.configFile(env);
+  const configDoc = gatewayWorld || enable ? readOpenclawConfig(configFile, enable) : undefined;
+  const skillTargets = gatewayWorld && configDoc ? checkSkillTargets(gatewayWorld, enable, configDoc.cfg) : undefined;
+  const enabled = enable && configDoc ? setPluginEnabled(configDoc.cfg) : false;
 
   const pluginDir = ocPaths.pluginDir(env);
   const files = copyDir(join(src, "plugin"), pluginDir);
@@ -89,29 +100,131 @@ export function installIntegration(opts: InstallOptions): InstallResult {
   copyFileSync(join(src, "skill", "SKILL.md"), skillFile);
   files.push(skillFile);
 
-  const enabled = opts.enable === true ? enablePlugin(env) : false;
-  return { plugin_dir: pluginDir, skill_file: skillFile, files, enabled, config_file: ocPaths.configFile(env) };
+  // One backup for both grants, so restoring it undoes the entire config edit.
+  if (configDoc && (enabled || skillTargets?.written)) writeOpenclawConfig(configFile, configDoc);
+  return { plugin_dir: pluginDir, skill_file: skillFile, files, enabled, config_file: configFile, ...(skillTargets && { skill_targets: skillTargets }) };
+}
+
+type JsonObject = Record<string, unknown>;
+
+function configObject(value: unknown, field: string): JsonObject {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError(`openclaw.json: ${field} must be an object`);
+  }
+  return value as JsonObject;
+}
+
+function childObject(parent: JsonObject, key: string, field: string): JsonObject {
+  return Object.hasOwn(parent, key) ? configObject(parent[key], field) : {};
+}
+
+function readOpenclawConfig(path: string, required: boolean): { cfg: JsonObject; before: string | null } {
+  const before = fsx.readTextIfPresent(path);
+  if (before === null) {
+    if (required) throw new ConfigError(`openclaw config missing: ${path}`);
+    return { cfg: {}, before };
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(before);
+  } catch {
+    throw new ConfigError(`invalid JSON in ${path}`);
+  }
+  return { cfg: configObject(value, "root"), before };
+}
+
+function writeOpenclawConfig(path: string, doc: { cfg: JsonObject; before: string | null }): void {
+  if (doc.before === null) throw new ConfigError(`openclaw config missing: ${path}`);
+  fsx.atomicWrite(`${path}.sil-bak`, doc.before);
+  fsx.writeJson(path, doc.cfg);
+}
+
+function setPluginEnabled(cfg: JsonObject): boolean {
+  const plugins = childObject(cfg, "plugins", "plugins");
+  const entries = childObject(plugins, "entries", "plugins.entries");
+  const entry = childObject(entries, ocPaths.PLUGIN_ID, `plugins.entries.${ocPaths.PLUGIN_ID}`);
+  if (entry["enabled"] === true) return false;
+  entry["enabled"] = true;
+  entries[ocPaths.PLUGIN_ID] = entry;
+  plugins["entries"] = entries;
+  cfg["plugins"] = plugins;
+  return true;
 }
 
 /** Set `plugins.entries.<id>.enabled = true` in openclaw.json, keeping a copy
  * of the previous file next to it. The gateway needs a restart afterwards. */
 export function enablePlugin(env: NodeJS.ProcessEnv = process.env): boolean {
   const path = ocPaths.configFile(env);
-  if (!fsx.exists(path)) throw new Error(`openclaw config missing: ${path}`);
-
-  const cfg = fsx.readJson<Record<string, unknown>>(path);
-  const plugins = (cfg["plugins"] as Record<string, unknown> | undefined) ?? {};
-  const entries = (plugins["entries"] as Record<string, unknown> | undefined) ?? {};
-  const entry = (entries[ocPaths.PLUGIN_ID] as Record<string, unknown> | undefined) ?? {};
-  if (entry["enabled"] === true) return false;
-
-  fsx.atomicWrite(`${path}.sil-bak`, fsx.readText(path));
-  entry["enabled"] = true;
-  entries[ocPaths.PLUGIN_ID] = entry;
-  plugins["entries"] = entries;
-  cfg["plugins"] = plugins;
-  fsx.writeJson(path, cfg);
+  const doc = readOpenclawConfig(path, true);
+  if (!setPluginEnabled(doc.cfg)) return false;
+  writeOpenclawConfig(path, doc);
   return true;
+}
+
+export interface SkillTargetsResult {
+  target: string;
+  listed: boolean;
+  written: boolean;
+}
+
+/** A fresh target repo may not have a skill yet. Resolve existing ancestors
+ * without creating directories or silently treating dangling links as absent. */
+function realDirectory(path: string): string {
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch (err) {
+    if (fsx.errnoCode(err) !== "ENOENT") throw err;
+    return join(realDirectory(dirname(path)), basename(path));
+  }
+  if (stat.isSymbolicLink()) stat = statSync(path);
+  if (!stat.isDirectory()) throw new ConfigError(`not a directory: ${path}`);
+  return realpathSync(path);
+}
+
+function checkSkillTargets(world: World, enable: boolean, cfg: JsonObject): SkillTargetsResult {
+  const root = resolve(targetRoot(world));
+  const skillPath = join(root, world.layout.skills_dir);
+  const outside = () => new ConfigError(`world ${world.name}: the skills directory must be inside its target repo`);
+  if (skillPath === root || !isWithin(skillPath, root)) throw outside();
+  const realRoot = realDirectory(root);
+  const target = realDirectory(skillPath);
+  if (target === realRoot || !isWithin(target, realRoot)) throw outside();
+
+  const skills = childObject(cfg, "skills", "skills");
+  const load = childObject(skills, "load", "skills.load");
+  const key = "allowSymlinkTargets";
+  const entries = Object.hasOwn(load, key) ? load[key] : [];
+  if (!Array.isArray(entries) || !entries.every((value): value is string => typeof value === "string" && value.trim().length > 0)) {
+    throw new ConfigError(`openclaw.json: skills.load.${key} must be an array of paths`);
+  }
+  const listed = entries.some((entry) => {
+    const path = paths.expandHome(entry);
+    if (!isAbsolute(path)) return false;
+    try {
+      return realDirectory(resolve(path)) === target;
+    } catch {
+      // An entry that cannot resolve does not establish this grant.
+      return false;
+    }
+  });
+  if (listed || !enable) return { target, listed, written: false };
+
+  load[key] = [...entries, target];
+  skills["load"] = load;
+  cfg["skills"] = skills;
+  return { target, listed: true, written: true };
+}
+
+/** Check the world's target skills directory and, when enabled, add exactly
+ * that directory to the OpenClaw symlink allowlist. */
+export function installSkillTargets(opts: { world: World; enable?: boolean; env?: NodeJS.ProcessEnv }): SkillTargetsResult {
+  const path = ocPaths.configFile(opts.env);
+  const enable = opts.enable === true;
+  const doc = readOpenclawConfig(path, enable);
+  const result = checkSkillTargets(opts.world, enable, doc.cfg);
+  if (result.written) writeOpenclawConfig(path, doc);
+  return result;
 }
 
 /** True when openclaw.json already enables the plugin. */

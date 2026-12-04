@@ -22,6 +22,7 @@ import {
   ValidationError,
   type World,
   worldClaudeConfigDir,
+  worldSkillsLinkDir,
 } from "@sil/core";
 import { isWithin } from "@sil/core/layout";
 
@@ -230,8 +231,7 @@ export function linkInfo(world: World, artifactType: ArtifactType | string, patt
   const rel = artifactRel(world, artifactType, pattern);
   const full = join(target, rel);
   const source = artifactType === "skill" ? dirname(full) : full;
-  const claudeDir = worldClaudeConfigDir(world);
-  const link = artifactType === "skill" ? join(claudeDir, "skills", pattern) : join(claudeDir, "agents", `${pattern}.md`);
+  const link = artifactType === "skill" ? join(worldSkillsLinkDir(world), pattern) : join(worldClaudeConfigDir(world), "agents", `${pattern}.md`);
   return { link, source, full };
 }
 

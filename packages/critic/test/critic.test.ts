@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AliasSemanticConfig, fsx, SECTIONS, World as WorldSchema, type Config, type LlmConfig, type QueueEntry, type World } from "@sil/core";
+import { AliasSemanticConfig, fsx, SECTIONS, StateReadError, World as WorldSchema, type Config, type LlmConfig, type QueueEntry, type World } from "@sil/core";
 import { listLessons, listReflections, writeReflection } from "@sil/store";
 import type { ChatMessage } from "@sil/providers";
 import { closeState, readRecords } from "@sil/statedb";
@@ -76,7 +76,7 @@ function world(name = "default"): World {
     remote: "none",
     rules_inject: true,
     outline: null,
-    llm_config: null, claude_config_dir: null,
+    llm_config: null, claude_config_dir: null, skills_link_dir: null, skill_inventory_dirs: [],
   };
 }
 
@@ -514,6 +514,60 @@ describe("installedArtifacts", () => {
     const refs = installedArtifacts(w, c);
     expect(refs).toContain("skill:drafted");
     expect(refs.some((r) => r.startsWith("none:"))).toBe(false);
+  });
+});
+
+describe("installedArtifacts skill_inventory_dirs", () => {
+  function inventory(): string {
+    const dir = mkdtempSync(join(tmpdir(), "sil-inventory-"));
+    mkdirSync(join(dir, "shared-skill"), { recursive: true });
+    writeFileSync(join(dir, "shared-skill", "SKILL.md"), "---\nname: shared-skill\n---\n", "utf8");
+    mkdirSync(join(dir, "no-skill-md"), { recursive: true });
+    writeFileSync(join(dir, "no-skill-md", "README.md"), "not a skill\n", "utf8");
+    writeFileSync(join(dir, "loose-file.md"), "not a skill\n", "utf8");
+    return dir;
+  }
+
+  test("a skill found only in an inventory dir is listed; a dir without SKILL.md is not", () => {
+    const dir = inventory();
+    try {
+      const w = { ...world(), skill_inventory_dirs: [dir, join(dir, "missing")] };
+      for (const strict of [false, true]) {
+        const refs = installedArtifacts(w, cfg(w), { strict });
+        expect(refs).toContain("skill:shared-skill");
+        expect(refs).not.toContain("skill:no-skill-md");
+        expect(refs).not.toContain("skill:loose-file.md");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("inventory does not report an unreadable SKILL.md", () => {
+    const dir = inventory();
+    const file = join(dir, "shared-skill", "SKILL.md");
+    chmodSync(file, 0o000);
+    try {
+      const w = { ...world(), skill_inventory_dirs: [dir] };
+      expect(installedArtifacts(w, cfg(w))).not.toContain("skill:shared-skill");
+      expect(() => installedArtifacts(w, cfg(w), { strict: true })).toThrow(StateReadError);
+    } finally {
+      chmodSync(file, 0o644);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an unreadable inventory dir raises when strict and contributes nothing when tolerant", () => {
+    const dir = inventory();
+    chmodSync(dir, 0o000);
+    try {
+      const w = { ...world(), skill_inventory_dirs: [dir] };
+      expect(installedArtifacts(w, cfg(w))).not.toContain("skill:shared-skill");
+      expect(() => installedArtifacts(w, cfg(w), { strict: true })).toThrow(StateReadError);
+    } finally {
+      chmodSync(dir, 0o755);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -315,11 +315,12 @@ describe("verifyArtifact: offline checks", () => {
     void repo;
   });
 
-  test("an inline skill in the Claude config's skills dir is reported live", async () => {
-    const world = makeWorld();
+  test.each([false, true])("an inline skill in its host's skills dir is reported live (gateway=%p)", async (gateway) => {
+    const base = gateway ? join(env.tmp, "skills-live") : join(paths.claudeConfigDir(), "skills");
+    const world = makeWorld(gateway ? { skills_link_dir: base } : {});
     initTarget(world);
     addReflections(world, PATTERN, 3);
-    const dir = join(paths.claudeConfigDir(), "skills", PATTERN);
+    const dir = join(base, PATTERN);
     mkdirSync(dir, { recursive: true });
     const external = join(dir, "SKILL.md");
     writeFileSync(external, "---\nname: verify-callsites\ndescription: Use when something.\n---\n\nbody\n", "utf8");

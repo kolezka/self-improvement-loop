@@ -220,6 +220,27 @@ describe("sil openclaw scan and enqueue from the SQLite store", () => {
     expect(loadEntry("pending", "sf1")).not.toBeNull();
   });
 
+  test("scan --agents skips a locked session, queues the other and exits 0", async () => {
+    installOpenclaw();
+    storeFor("software-factory", ["busy", "free"]);
+    expect(await run(["init"])).toBe(0);
+    const lock = join(process.env["SIL_STATE_DIR"]!, "sessions", "busy", "lock.lockdir");
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, "pid"), `${process.pid}\n`);
+    out = [];
+    let code: number;
+    try {
+      code = await run(["openclaw", "scan", "--agents", "software-factory", "--json"]);
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
+    expect(code).toBe(0);
+    const results = JSON.parse(out.join("\n")) as Array<Record<string, unknown>>;
+    const byId = Object.fromEntries(results.map((r) => [r["session_id"], r]));
+    expect(byId["busy"]).toMatchObject({ status: "skipped", reason: "session locked by another writer, retried next scan" });
+    expect(byId["free"]!["status"]).toBe("queued");
+  });
+
   test("enqueue --agent reads the store and --ended marks the entry", async () => {
     installOpenclaw();
     storeFor("software-factory", ["s1"]);

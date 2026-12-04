@@ -14,7 +14,7 @@ import {
   type Config,
   type QueueEntry,
 } from "@sil/core";
-import { withDirLock } from "@sil/nudges";
+import { DirLockTimeout, withDirLock } from "@sil/nudges";
 import { loadEntry, moveEntry, writeEntry } from "@sil/store";
 import * as ocPaths from "./paths.ts";
 import type { OpenclawSession } from "./sessions.ts";
@@ -47,6 +47,20 @@ export interface EnqueueOptions {
 // path: an enqueue that read the queue outside it could write a pending row
 // the worker then deletes as the generation it already reflected.
 const SESSION_LOCK_DIR = "lock.lockdir";
+
+export const SKIPPED_SESSION_LOCKED = "session locked by another writer, retried next scan";
+
+/** One session of a scan. A lock held past the wait (the worker or a hook
+ * mid-write) skips only that session; the next scan picks it up. Any other
+ * error still aborts the scan. */
+function scanOne(sessionId: string, world: string, fn: () => EnqueueResult): EnqueueResult {
+  try {
+    return fn();
+  } catch (err) {
+    if (!(err instanceof DirLockTimeout)) throw err;
+    return { session_id: sessionId, status: "skipped", world, reason: SKIPPED_SESSION_LOCKED };
+  }
+}
 
 export function withSessionLock<T>(sessionId: string, fn: () => T): T {
   const dir = paths.sessionDir(sessionId);
@@ -147,7 +161,7 @@ export function scanSessions(cfg: Config, opts: ScanOptions = {}): EnqueueResult
 
   for (const session of listSessions(opts.env ?? process.env)) {
     if (cutoff && session.mtime_ms < cutoff) continue;
-    out.push(enqueueSession(cfg, session, { ended: opts.ended, world: opts.world }));
+    out.push(scanOne(session.session_id, opts.world ?? "", () => enqueueSession(cfg, session, { ended: opts.ended, world: opts.world })));
   }
   return out;
 }
@@ -334,7 +348,7 @@ export function scanStore(cfg: Config, opts: StoreScanOptions): EnqueueResult[] 
     }
     try {
       for (const window of listWindows(db, since)) {
-        out.push(enqueueWindow(cfg, db, agentId, window, { world: opts.world, env }));
+        out.push(scanOne(window.session_id, opts.world ?? "", () => enqueueWindow(cfg, db, agentId, window, { world: opts.world, env })));
       }
     } finally {
       db.close();

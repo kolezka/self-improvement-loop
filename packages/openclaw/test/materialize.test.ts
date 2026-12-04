@@ -294,6 +294,25 @@ describe("review fixes", () => {
     expect(loadEntry("pending", "s1")).toEqual(before);
   });
 
+  test("a scan skips a session whose lock is held and queues the rest", () => {
+    store(AGENT, [session("busy", { updatedAt: Date.now() - 2000 }), session("free", { updatedAt: Date.now() - 1000 })]);
+    const lock = holdSessionLock("busy");
+    let results;
+    try {
+      results = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
+    const byId = Object.fromEntries(results.map((r) => [r.session_id, r]));
+    expect(byId["busy"]).toMatchObject({ status: "skipped", reason: "session locked by another writer, retried next scan" });
+    expect(byId["free"]!.status).toBe("queued");
+    expect(loadEntry("pending", "busy")).toBeNull();
+    expect(loadEntry("pending", "free")).not.toBeNull();
+    // The skip leaves nothing behind: the next scan queues it.
+    const again = Object.fromEntries(scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() }).map((r) => [r.session_id, r.status]));
+    expect(again["busy"]).toBe("queued");
+  });
+
   test("an older snapshot is not published over a newer one", () => {
     const file = store(AGENT, [session("s1")]);
     const stale = windowOf(open(file), "s1");

@@ -143,6 +143,7 @@
       "version": "1.7.7",
       "dependencies": {
         "@sil/core": "workspace:*",
+        "@sil/nudges": "workspace:*",
         "@sil/store": "workspace:*",
         "@sil/transcript": "workspace:*",
       },

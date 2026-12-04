@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { loadConfig, saveConfig, worldNamed } from "@sil/core";
 import * as curriculum from "@sil/curriculum";
-import { agentStoreFile, scanStore, writeDeliveryCache } from "@sil/openclaw";
+import { DirLockTimeout } from "@sil/nudges";
+import { agentStoreFile, scanStore, withSessionLock, writeDeliveryCache } from "@sil/openclaw";
 import type { ChatFn } from "@sil/providers";
 import * as review from "@sil/review";
 import { closeState, openState } from "@sil/statedb";
@@ -172,6 +173,23 @@ describe("OpenClaw gateway: a periodic scan during reflection", () => {
     expect((await worker.runOnce(cfg, { curriculum: false, chat: scanningChat })).reflected).toEqual([]);
     expect(criticCalls).toBe(1);
     expect(store.loadEntry("pending", "oc-2")).toBeNull();
+  });
+});
+
+describe("OpenClaw gateway: enqueue and the worker share the session lock", () => {
+  test("the worker cannot finalize a session while an OpenClaw enqueue holds its lock", () => {
+    const workspace = join(tmp, "openclaw", "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const file = agentStoreFile(AGENT, process.env);
+    mkdirSync(dirname(file), { recursive: true });
+    buildStore(file, [{ id: "oc-3", key: `agent:${AGENT}:oc-3`, events: workedSession("oc-3", workspace), updatedAt: Date.now() - 60_000 }]);
+    expect(scanStore(loadConfig(), { agents: [AGENT], maxAgeHours: 24 }).map((r) => r.status)).toEqual(["queued"]);
+    const entry = store.loadEntry("pending", "oc-3")!;
+    withSessionLock("oc-3", () => {
+      expect(() => worker.moveToTerminal(entry, "done", "reflected")).toThrow(DirLockTimeout);
+    });
+    expect(store.loadEntry("pending", "oc-3")).toEqual(entry);
+    expect(store.loadEntry("done", "oc-3")).toBeNull();
   });
 });
 

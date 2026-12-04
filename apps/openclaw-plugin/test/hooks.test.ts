@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DELIVERY_MAX_AGE_MS } from "../src/delivery.ts";
 import { createPlugin, type PluginApi } from "../src/index.ts";
 
 
@@ -52,7 +53,7 @@ function writeCache(overrides = {}) {
   writeFileSync(cacheFile, JSON.stringify({
     version: 1,
     world: "demo",
-    generated_at: "2026-12-04T01:10:00.000Z",
+    generated_at: new Date().toISOString(),
     rules: RULES,
     lessons: [{ id: "l1", text: "Check the first call." }, { id: "l2", text: "Check the second call." }],
     ...overrides,
@@ -148,8 +149,8 @@ test("session_end queues the session and passes the host's unavailable reason", 
   hooks.get("session_end")?.({ sessionId: "s1" }, side);
   hooks.get("session_end")?.({ sessionId: "s2" }, { ...side, endedTranscript: { available: false, reason: "incognito" } });
   expect(calls.map(({ args }) => args)).toEqual([
-    ["openclaw", "enqueue", "--session", "s1", "--agent", "side", "--ended"],
-    ["openclaw", "enqueue", "--session", "s2", "--agent", "side", "--ended", "--unavailable", "incognito"],
+    ["openclaw", "enqueue", "--session", "s1", "--agent", "side", "--world", "demo", "--ended"],
+    ["openclaw", "enqueue", "--session", "s2", "--agent", "side", "--world", "demo", "--ended", "--unavailable", "incognito"],
   ]);
 });
 
@@ -170,4 +171,19 @@ test("a skill read from the gateway skill dir records usage", () => {
   const { hooks } = fixture();
   hooks.get("after_tool_call")?.({ toolName: "read", params: { path: "/home/u/.openclaw/skills-live/check-output/SKILL.md" } }, side);
   expect(calls.map(({ args }) => args)).toEqual([["openclaw", "usage", "--world", "demo", "--session", "s1", "--skill", "check-output"]]);
+});
+
+test("a cache older than the max age injects nothing and warns once", () => {
+  const { hooks, warnings } = fixture();
+  writeCache({ generated_at: new Date(Date.now() - DELIVERY_MAX_AGE_MS - 60_000).toISOString() });
+  expect(hooks.get("before_prompt_build")?.({}, side)).toBeUndefined();
+  expect(hooks.get("before_prompt_build")?.({}, side)).toBeUndefined();
+  expect(warnings).toEqual([expect.stringContaining("stale")]);
+  expect(calls).toEqual([]);
+});
+
+test("a fresh cache within the max age is injected", () => {
+  const { hooks } = fixture();
+  writeCache({ generated_at: new Date(Date.now() - DELIVERY_MAX_AGE_MS + 60_000).toISOString() });
+  expect(hooks.get("before_prompt_build")?.({}, side)).toEqual({ appendSystemContext: RULES, prependContext: "- Check the first call.\n- Check the second call." });
 });

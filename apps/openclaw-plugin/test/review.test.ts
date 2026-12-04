@@ -250,14 +250,18 @@ test("worker.status is readable with operator.read and counts only this gateway'
   const up = upstream((seen) => seen.path === "/api/queue/list"
     ? Response.json({
         pending: [{ session_id: "a", world: "demo" }, { session_id: "b", world: "other" }, { session_id: "c", world: "other" }],
-        done: [], failed: [], hidden: { done: 0, failed: 0 }, cleared: { done: null, failed: null },
+        done: [{ session_id: "d", world: "demo" }, { session_id: "e", world: "other" }],
+        failed: [{ session_id: "f", world: "other" }], hidden: { done: 0, failed: 0 }, cleared: { done: null, failed: null },
       })
-    : Response.json({ lock_held: true, lock_pid: 42, pending: 3, done: 9, failed: 1, last_run: "t", last_summary: "other world text", last_curriculum: null }));
+    : Response.json({ lock_held: true, lock_pid: 42, pending: 3, done: 9, failed: 1, last_run: "t", last_summary: { reflected: 5, curriculum: { other: {} } }, last_curriculum: { other: "t1", demo: "t2" } }));
   try {
     const actions = register(up.port);
     const result = await call(actions, "sil.get", { path: "api/worker/status", query: {} });
     expect(result.ok).toBe(true);
-    expect(JSON.parse(result.result!.body)).toEqual({ lock_held: true, lock_pid: 42, pending: 1 });
+    expect(JSON.parse(result.result!.body)).toEqual({
+      lock_held: true, lock_pid: 42, pending: 1, done: 1, failed: 0,
+      last_run: "t", last_summary: null, last_curriculum: { demo: "t2" },
+    });
   } finally {
     await up.server.stop(true);
   }

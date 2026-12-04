@@ -239,19 +239,35 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
     return { ok: true, result: { status: res.status, body } };
   }
 
-  /** The worker's lock state plus this world's pending count. The installation
-   * wide counts and last summary would describe other worlds, so they are dropped. */
+  /** worker.status in the shape the console reads, held to this world: queue
+   * counts are this world's, last_curriculum keeps only this world, and
+   * last_summary (a run over every world) is withheld. */
   async function workerStatusOf(body: string, world: string): Promise<string> {
     const status = parseReply("worker.status", body);
     const lockHeld = field(status, "lock_held");
     const lockPid = field(status, "lock_pid");
-    if (typeof lockHeld !== "boolean" || !(lockPid === null || typeof lockPid === "number")) {
-      throw new Error("sil web worker.status did not return lock_held and lock_pid");
+    const lastRun = field(status, "last_run");
+    const curriculum = field(status, "last_curriculum");
+    if (typeof lockHeld !== "boolean" || !(lockPid === null || typeof lockPid === "number")
+      || !(lastRun === null || typeof lastRun === "string")
+      || curriculum === null || typeof curriculum !== "object" || Array.isArray(curriculum)) {
+      throw new Error("sil web worker.status did not return the expected fields");
     }
     const queue = await get("api/queue/list", {});
     if (!queue.ok) throw new Error(`sil web queue.list failed (${queue.status})`);
-    const pending = ofWorld("queue.list", field(parseReply("queue.list", queue.body), "pending"), world, "world").length;
-    return JSON.stringify({ lock_held: lockHeld, lock_pid: lockPid, pending });
+    const lists = parseReply("queue.list", queue.body);
+    const count = (bucket: string) => ofWorld("queue.list", field(lists, bucket), world, "world").length;
+    const own = (curriculum as Record<string, unknown>)[world];
+    return JSON.stringify({
+      lock_held: lockHeld,
+      lock_pid: lockPid,
+      pending: count("pending"),
+      done: count("done"),
+      failed: count("failed"),
+      last_run: lastRun,
+      last_summary: null,
+      last_curriculum: typeof own === "string" ? { [world]: own } : {},
+    });
   }
 
   return { call };

@@ -4,7 +4,8 @@
   import type { HistorySeries, WorkerRun } from "../lib/api-types.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
   import { formatTime } from "../lib/format.ts";
-  import { runAdvanced } from "../lib/loop.ts";
+  import { noRunHeadline, runAdvanced } from "../lib/loop.ts";
+  import { runtime } from "../lib/runtime.ts";
   import WorkerStatus from "../components/WorkerStatus.svelte";
   import Skeleton from "../components/Skeleton.svelte";
   import LineChart from "../components/charts/LineChart.svelte";
@@ -192,7 +193,7 @@
 
 {#if status && !status.last_run}
   <div class="empty cta">
-    <strong>The worker has not run yet.</strong>
+    <strong>{noRunHeadline(runtime.gateway, status.done)}</strong>
     Run it once to see reflections, trends and the curriculum plan fill in below.
     <button class="primary" onclick={runOnceNow} disabled={runningOnce}>{runningOnce ? "Starting..." : "Run once now"}</button>
   </div>

@@ -5,6 +5,7 @@
   import CuratedLessons from "../components/CuratedLessons.svelte";
   import { canDelete, canRefine, canRetire, LIVE_STATUSES } from "../lib/artifact-actions.ts";
   import { filterLessons, groupByPattern } from "../lib/lessons.ts";
+  import { plural } from "../lib/format.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
   import { isCurrentVerifyPattern } from "../lib/verify-guard.ts";
   import {
@@ -557,7 +558,7 @@
             <li>
               <div class="row__title">
                 <span class="mono">{group.pattern}</span>
-                <span class="muted">· {group.items.length} lessons</span>
+                <span class="muted">· {plural(group.items.length, "lesson")}</span>
               </div>
               <p class="lesson-text lesson-text--clamped">{group.items[0]!.text}</p>
             </li>
@@ -588,7 +589,7 @@
         <li>
           <div class="row__title">
             <span class="mono">{group.pattern}</span>
-            <span class="muted">· {group.items.length} lessons</span>
+            <span class="muted">· {plural(group.items.length, "lesson")}</span>
           </div>
           {#each group.items as lesson}
             <p class="lesson-text">{lesson.text}</p>

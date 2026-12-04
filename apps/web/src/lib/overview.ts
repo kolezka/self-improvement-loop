@@ -1,7 +1,7 @@
 // Pure helpers for the Overview pane's "Waiting for review" tile: counting
 // escalated curriculum plan patterns, wording the tile's hint from the
 // staged review count and the escalated count, and choosing which pane the
-// tile links to.
+// tile links to. Also the stage hints, so singular counts read right.
 
 export interface PlanActionLike {
   action: string;
@@ -51,4 +51,17 @@ export function resolvedPendingCount(stagedPatterns: readonly string[] | null, e
   if (stagedPatterns === null) return null;
   if (escalatedPatterns === null) return stagedPatterns.length;
   return pendingTotal(stagedPatterns, escalatedPatterns);
+}
+
+/** The "Patterns ready" stage hint. */
+export function thresholdHint(threshold: number | null): string {
+  if (threshold === null) return "Threshold unknown";
+  return threshold === 1 ? "Seen once or more" : `Seen ${threshold} times or more`;
+}
+
+/** The "Reflections" stage hint. `count` is null when the count did not load. */
+export function reflectionsHint(count: number | null, window: number): string {
+  if (count === null) return `Last ${window} in this world`;
+  if (count > window) return `Showing the last ${window} of ${count}`;
+  return count === 1 ? "The only one in this world" : `All ${count} in this world`;
 }

@@ -1,5 +1,6 @@
-// Pure helper for the Loop pane's "run once" poll: deciding whether the
-// worker actually produced a new run since the button was pressed.
+// Pure helpers for the Loop pane: deciding whether the worker actually
+// produced a new run since "run once" was pressed, and the empty-state
+// headline.
 
 /** True when `now` is a later instant than `before`. `before` must be
  * captured before the run was triggered: `status.last_run` can already be
@@ -12,4 +13,20 @@ export function runAdvanced(before: string | null, now: string | null): boolean 
   const nowMs = Date.parse(now);
   if (Number.isNaN(beforeMs) || Number.isNaN(nowMs)) return before !== now;
   return nowMs > beforeMs;
+}
+
+/** Headline when the status has no last run. In the gateway the status is
+ * this world's, so finished sessions with no run here mean the worker has
+ * run, just not for this world yet. */
+export function noRunHeadline(gateway: boolean, done: number): string {
+  return gateway && done > 0 ? "No run recorded for this world yet." : "The worker has not run yet.";
+}
+
+/** The Worlds pane blurb. The gateway holds only its own world, so
+ * config.yaml is read only there; aliases.set is scoped to the world and
+ * stays editable. */
+export function worldsBlurb(gateway: boolean): string {
+  return gateway
+    ? "config.yaml is read only here. The pattern aliases for this world can still be edited."
+    : "Edit config.yaml and the pattern aliases for this world.";
 }

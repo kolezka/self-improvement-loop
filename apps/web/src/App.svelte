@@ -7,6 +7,7 @@
   import { appState, leaveGuards, toast } from "./lib/state.svelte.ts";
   import { applyTheme, loadThemeMode, saveThemeMode, THEME_MODES, watchSystemTheme, type ThemeMode } from "./lib/theme.ts";
   import { resolvedPendingCount } from "./lib/overview.ts";
+  import { worldsBlurb } from "./lib/loop.ts";
   import { finishPoll, INITIAL_FORCE_POLL_STATE, requestPoll, type ForcePollState } from "./lib/poll.ts";
   import Icon, { type IconName } from "./components/Icon.svelte";
   import Toast from "./components/Toast.svelte";
@@ -36,7 +37,7 @@
     artifacts: { title: "Artifacts", blurb: "Promoted skills, hooks, rules and agents, with how they perform.", component: Artifacts },
     loop: { title: "Loop", blurb: "Run the worker or the curriculum, and read the dry-run plan first.", component: Loop },
     models: { title: "Models", blurb: "Endpoints and the model each role calls. Keys stay in your environment.", component: Models },
-    worlds: { title: "Worlds", blurb: "Edit config.yaml and the pattern aliases for this world.", component: Worlds },
+    worlds: { title: "Worlds", blurb: worldsBlurb(runtime.gateway), component: Worlds },
     logs: { title: "Logs", blurb: "Live tail of the hook, worker, web and curriculum logs.", component: Logs },
   };
 

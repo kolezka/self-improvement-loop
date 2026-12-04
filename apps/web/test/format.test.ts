@@ -1,7 +1,7 @@
 // Unit tests for the worker-status formatting helpers.
 
 import { describe, expect, test } from "bun:test";
-import { formatDuration, formatTime } from "../src/lib/format.ts";
+import { formatDuration, formatTime, plural } from "../src/lib/format.ts";
 
 describe("formatTime", () => {
   test("returns a dash-free placeholder for null", () => {
@@ -91,5 +91,13 @@ describe("formatDuration", () => {
     expect(formatDuration(0)).toBe("0 s");
     expect(formatDuration(-5)).toBe("0 s");
     expect(formatDuration(Number.NaN)).toBe("0 s");
+  });
+});
+
+describe("plural", () => {
+  test("singular for 1, plural otherwise", () => {
+    expect(plural(1, "lesson")).toBe("1 lesson");
+    expect(plural(2, "lesson")).toBe("2 lessons");
+    expect(plural(0, "lesson")).toBe("0 lessons");
   });
 });

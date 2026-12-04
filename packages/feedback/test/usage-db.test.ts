@@ -41,7 +41,7 @@ function world(name: string): World {
     rules_inject: true,
     outline: null,
     llm_config: null,
-    claude_config_dir: null,
+    claude_config_dir: null, skills_link_dir: null, skill_inventory_dirs: [],
   };
 }
 

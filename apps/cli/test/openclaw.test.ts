@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { run } from "../src/main.ts";
@@ -99,6 +99,28 @@ describe("sil openclaw install", () => {
 
     const cfg = JSON.parse(readFileSync(join(ocDir, "openclaw.json"), "utf8")) as Record<string, Record<string, Record<string, Record<string, unknown>>>>;
     expect(cfg["plugins"]!["entries"]!["self-improvement-loop"]!["enabled"]).toBe(true);
+  });
+
+  test("install and status report the same world's skill symlink grant", async () => {
+    installOpenclaw();
+    expect(await run(["init"])).toBe(0);
+    const previous = readFileSync(join(ocDir, "openclaw.json"), "utf8");
+    const cfg = join(process.env["SIL_CONFIG_DIR"]!, "config.yaml");
+    const repo = join(tmp, "target");
+    mkdirSync(repo);
+    writeFileSync(cfg, `worlds:\n  - name: default\n    target: ${repo}\n    skills_link_dir: ${join(ocDir, "skills-live")}\n`);
+    const target = join(realpathSync(repo), "skills");
+    const status = async () => {
+      out = [];
+      expect(await run(["openclaw", "status", "--json"])).toBe(0);
+      return (JSON.parse(out.join("\n")) as Record<string, unknown>)["skill_targets"];
+    };
+    expect(await status()).toEqual([{ world: "default", target, listed: false }]);
+    out = [];
+    expect(await run(["openclaw", "install", "--enable"])).toBe(0);
+    expect(out).toContain(`skill symlink target ${target}: listed`);
+    expect(await status()).toEqual([{ world: "default", target, listed: true }]);
+    expect(readFileSync(join(ocDir, "openclaw.json.sil-bak"), "utf8")).toBe(previous);
   });
 
   test("no OpenClaw install is a ConfigError, exit 2", async () => {

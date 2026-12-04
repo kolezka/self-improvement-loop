@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   type Ledger,
@@ -1961,5 +1961,90 @@ describe("a world's own Claude config dir", () => {
     }
     expect(lstatSync(real).isDirectory()).toBe(true);
     expect(readFileSync(join(real, "SKILL.md"), "utf8")).toBe("hand written\n");
+  });
+});
+
+// --- a gateway skill link dir (skills_link_dir) ---------------------------------
+
+describe("a world's skills_link_dir", () => {
+  const claudeDir = (): string => join(env.tmp, "claude-gw");
+  const linkDir = (): string => join(env.tmp, "openclaw", "skills-live");
+  const gwWorld = (): World => makeWorld({ claude_config_dir: claudeDir(), skills_link_dir: linkDir() });
+
+  test("accept links the skill into skills_link_dir and not into the Claude dir", async () => {
+    const world = gwWorld();
+    const repo = seed(world);
+    await stage(world);
+    const out = review.accept(world, cfg(), PATTERN, review.detail(world, cfg(), PATTERN).reviewed_state);
+
+    const link = join(linkDir(), PATTERN);
+    expect(out.link).toBe(link);
+    expect(realpathSync(link)).toBe(realpathSync(join(repo, "skills", PATTERN)));
+    expect(existsSync(join(claudeDir(), "skills"))).toBe(false);
+    expect(artifactsMod.isLinked(world, "skill", PATTERN)).toBe(true);
+  });
+
+  test("retiring reaps the link in skills_link_dir", async () => {
+    const world = gwWorld();
+    const repo = await accepted(world);
+    const link = join(linkDir(), PATTERN);
+    // Isolate retirement from the accept test: start with a link either way.
+    mkdirSync(linkDir(), { recursive: true });
+    if (!existsSync(link)) symlinkSync(join(repo, "skills", PATTERN), link);
+    review.retire(world, cfg(), PATTERN);
+    review.accept(world, cfg(), PATTERN, review.detail(world, cfg(), PATTERN).reviewed_state);
+    expect(() => lstatSync(link)).toThrow();
+  });
+
+  test("relinkWorld repairs a missing gateway skill link", async () => {
+    const world = gwWorld();
+    const repo = await accepted(world);
+    const link = join(linkDir(), PATTERN);
+    const config = makeCfg({ worlds: [world] });
+
+    // Repair: the link was removed by hand.
+    rmSync(link, { force: true });
+    const out = review.relinkWorld(world, config);
+    expect(out.items).toEqual([{ pattern: PATTERN, artifact_type: "skill", link, action: "linked" }]);
+    expect(realpathSync(link)).toBe(realpathSync(join(repo, "skills", PATTERN)));
+
+  });
+
+  test("relinkWorld refuses to replace a real skill directory", async () => {
+    const world = gwWorld();
+    await accepted(world);
+    const link = join(linkDir(), PATTERN);
+    const config = makeCfg({ worlds: [world] });
+    rmSync(link, { force: true });
+    mkdirSync(link, { recursive: true });
+    writeFileSync(join(link, "SKILL.md"), "hand written\n", "utf8");
+    const refused = review.relinkWorld(world, config);
+    expect(refused.items.map((i) => i.action)).toEqual(["refused"]);
+    expect(refused.items[0]!.detail).toContain("refusing to replace");
+    expect(readFileSync(join(link, "SKILL.md"), "utf8")).toBe("hand written\n");
+  });
+
+  test("a stray link in another world's skills_link_dir is reported", async () => {
+    // Accepted while the world still linked into the default Claude dir, then
+    // the other world claims a gateway dir holding a link into this repo.
+    const world = makeWorld({ claude_config_dir: join(env.tmp, "claude-own") });
+    const repo = await accepted(world);
+    const stray = join(linkDir(), PATTERN);
+    mkdirSync(linkDir(), { recursive: true });
+    symlinkSync(join(repo, "skills", PATTERN), stray);
+    const other = makeWorld({ name: "inkitt", repos: ["/nonexistent/inkitt"], claude_config_dir: claudeDir(), skills_link_dir: linkDir() });
+
+    const out = review.relinkWorld(world, makeCfg({ worlds: [world, other] }), { dryRun: true });
+    expect(out.strays.map((s) => s.link)).toEqual([stray]);
+  });
+
+  test("a second world using an alias of the same skill link dir does not make the link stray", async () => {
+    const world = gwWorld();
+    await accepted(world);
+    const alias = join(env.tmp, "skills-alias");
+    symlinkSync(linkDir(), alias);
+    const other = makeWorld({ name: "inkitt", repos: ["/nonexistent/inkitt"], skills_link_dir: alias });
+    const out = review.relinkWorld(world, makeCfg({ worlds: [world, other] }), { dryRun: true });
+    expect(out.strays).toEqual([]);
   });
 });

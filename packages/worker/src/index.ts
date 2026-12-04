@@ -38,7 +38,7 @@ export interface RunCounts { reflected: number; failed: number; skipped: number 
  * because worker state of theirs could not be read (an unreadable
  * finalize-deferred.json). Absent when there were none. */
 export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string> }
-export interface WorkerStatus { lock_held: boolean; lock_pid: number | null; pending: number; done: number; failed: number; last_run: string | null; last_summary: RunSummary | null; last_curriculum: Record<string, string> }
+export interface WorkerStatus { lock_held: boolean; lock_pid: number | null; pending: number; done: number; failed: number; last_run: string | null; last_summary: RunSummary | null; last_curriculum: Record<string, string>; world?: string }
 export interface RunOnceOptions { worldName?: string; reflect?: boolean; curriculum?: boolean; chat?: ChatFn }
 
 export const MAX_ATTEMPTS = 3;
@@ -475,6 +475,7 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
   const config = cfg ?? loadConfig();
   const started = Date.now();
   const summary: RunSummary = { reflected: [], failed: [], skipped: [], curriculum: {}, duration_s: 0 };
+  const sessionWorlds = new Map<string, string>();
 
   try {
     await withLock(async () => {
@@ -484,7 +485,7 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
       const worldByName = new Map(config.worlds.map((w) => [w.name, w]));
 
       if (opts.reflect ?? true) {
-        await reflectPending(config, worldByName, opts.worldName, now, opts.chat, summary);
+        await reflectPending(config, worldByName, opts.worldName, now, opts.chat, summary, sessionWorlds);
       }
 
       reapStaleSessionDirs(now);
@@ -523,7 +524,12 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
       }
 
       summary.duration_s = Math.round(((Date.now() - started) / 1000) * 1000) / 1000;
-      saveDoc("worker_status", null, { last_run: fsx.nowIso(), last_summary: sampleSummary(summary) });
+      const lastRun = fsx.nowIso();
+      saveDoc("worker_status", null, {
+        last_run: lastRun,
+        last_summary: sampleSummary(summary),
+        by_world: byWorld(worlds.map((w) => w.name), summary, sessionWorlds, lastRun),
+      });
       log({ action: "run", reflected: summary.reflected.length, failed: summary.failed.length, skipped: summary.skipped.length });
     });
   } catch (e) {
@@ -571,6 +577,7 @@ async function reflectPending(
   now: Date,
   chat: ChatFn | undefined,
   summary: RunSummary,
+  sessionWorlds: Map<string, string>,
 ): Promise<void> {
   // Per world, read once and only when an entry gets as far as reflecting: a
   // full listing of the reflections directory is not free, and most runs walk
@@ -602,6 +609,7 @@ async function reflectPending(
 
   for (let entry of listQueue("pending")) {
     if (worldName !== undefined && entry.world !== worldName) continue;
+    sessionWorlds.set(entry.session_id, entry.world);
 
     // A finalize a busy session lock pushed to this pass. The compare-and-swap
     // runs against the row as it was read then; a row a Stop rewrote since is
@@ -862,10 +870,20 @@ function statusLockPid(path: string): number | null {
 
 /** The last run's record, or nulls when the worker never wrote one. A
  * legacy file that cannot be imported, or an import still in progress, throws. */
-function statusLastRun(): { last_run: string | null; last_summary: RunSummary | null } {
+function statusLastRun(world?: string): { last_run: string | null; last_summary: RunSummary | null } {
   const raw = readDoc("worker_status", null, "strict");
   if (raw === null) return { last_run: null, last_summary: null };
   if (typeof raw !== "object" || Array.isArray(raw)) throw new StateReadError("the worker status is not a status record");
+  if (world !== undefined) {
+    const stored = (raw as { by_world?: unknown }).by_world;
+    // A status written before by_world existed has no record for any world.
+    if (stored === undefined) return { last_run: null, last_summary: null };
+    if (stored === null || typeof stored !== "object" || Array.isArray(stored)) throw new StateReadError("the worker status has a by_world that is not a record");
+    if (!Object.hasOwn(stored, world)) return { last_run: null, last_summary: null };
+    const run = (stored as Record<string, unknown>)[world];
+    if (!isWorldRun(run)) throw new StateReadError(`the worker status record of world ${JSON.stringify(world)} is malformed`);
+    return { last_run: run.last_run, last_summary: run.last_summary };
+  }
   const rec = raw as { last_run?: unknown; last_summary?: unknown };
   const lastRun = rec.last_run ?? null;
   const lastSummary = rec.last_summary ?? null;
@@ -874,6 +892,41 @@ function statusLastRun(): { last_run: string | null; last_summary: RunSummary | 
     throw new StateReadError("the worker status has a last_summary that is not a record");
   }
   return { last_run: lastRun, last_summary: lastSummary as RunSummary | null };
+}
+
+interface WorldRun { last_run: string; last_summary: RunSummary }
+
+/** This run's record for each world it covered, merged over the stored
+ * records of worlds it did not cover, so a gateway held to one world can show
+ * that world's last run without the sessions of any other. */
+function byWorld(covered: string[], summary: RunSummary, sessionWorlds: Map<string, string>, lastRun: string): Record<string, WorldRun> {
+  const prior = readDoc("worker_status", null, "tolerant");
+  const out: Record<string, WorldRun> = {};
+  const stored = prior === null ? null : prior["by_world"];
+  if (stored !== null && typeof stored === "object" && !Array.isArray(stored)) {
+    for (const [name, run] of Object.entries(stored as Record<string, unknown>)) {
+      if (isWorldRun(run)) out[name] = run;
+    }
+  }
+  for (const name of covered) {
+    const own = (ids: string[]) => ids.filter((id) => sessionWorlds.get(id) === name);
+    const curriculum = Object.hasOwn(summary.curriculum, name) ? { [name]: summary.curriculum[name] } : {};
+    out[name] = {
+      last_run: lastRun,
+      last_summary: sampleSummary({
+        reflected: own(summary.reflected), failed: own(summary.failed), skipped: own(summary.skipped),
+        curriculum, duration_s: summary.duration_s,
+      }),
+    };
+  }
+  return out;
+}
+
+function isWorldRun(value: unknown): value is WorldRun {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const run = value as Record<string, unknown>;
+  const summary = run["last_summary"];
+  return typeof run["last_run"] === "string" && summary !== null && typeof summary === "object" && !Array.isArray(summary);
 }
 
 /** When each world's curriculum last ran, from its marker's mtime. A marker
@@ -902,21 +955,30 @@ function statusLastCurriculum(dir: string): Record<string, string> {
   return out;
 }
 
-export function status(): WorkerStatus {
-  const { last_run, last_summary } = statusLastRun();
-  const lastCurriculum = statusLastCurriculum(paths.stateDir());
+/** With `world`, every count, the last run and the curriculum time are that
+ * world's only, and the reply names the world it was held to. Counts are
+ * uncapped and ignore queue.clear, the same as without. */
+export function status(world?: string): WorkerStatus {
+  const { last_run, last_summary } = statusLastRun(world);
+  const allCurriculum = statusLastCurriculum(paths.stateDir());
+  const lastCurriculum = world === undefined ? allCurriculum : Object.hasOwn(allCurriculum, world) ? { [world]: allCurriculum[world]! } : {};
+  const count = (bucket: Bucket) => {
+    const rows = listQueueStrict(bucket);
+    return world === undefined ? rows.length : rows.filter((e) => e.world === world).length;
+  };
   // Both lock fields come from this one read, never a second, tolerant one.
   const pid = statusLockPid(paths.workerLockFile());
   return {
     lock_held: pid !== null && pidAlive(pid),
     lock_pid: pid,
     // Strict: a count shown as complete must not skip what it cannot read.
-    pending: listQueueStrict("pending").length,
-    done: listQueueStrict("done").length,
-    failed: listQueueStrict("failed").length,
+    pending: count("pending"),
+    done: count("done"),
+    failed: count("failed"),
     last_run,
     last_summary,
     last_curriculum: lastCurriculum,
+    ...(world === undefined ? {} : { world }),
   };
 }
 

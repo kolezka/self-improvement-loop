@@ -2,7 +2,7 @@ import { fsx, ValidationError } from "@sil/core";
 import { SECRET_RE } from "@sil/curriculum";
 import { isHidden, listQueueStrict, listReflectionHeadsStrict, loadEntryStrict, loadQueueCleared, setQueueCleared, type Bucket } from "@sil/store";
 import { readEvidenceRecordsStrict } from "@sil/transcript";
-import type { ClearArgs, NoArgs, QueueListArgs, SessionArgs, WorldArgs } from "../args.ts";
+import type { ClearArgs, QueueListArgs, SessionArgs, WorldArgs, WorldFilterArgs } from "../args.ts";
 import { cfgWorld } from "../cfg-world.ts";
 import { deps } from "../deps.ts";
 import { spawnCli } from "../spawn.ts";
@@ -54,6 +54,9 @@ export function queueList(args: QueueListArgs) {
     failed: failed.visible,
     hidden: { done: done.hidden, failed: failed.hidden },
     cleared,
+    // Names the world the reply was held to, so a caller can tell it apart
+    // from an installation-wide one.
+    ...(args.world === undefined ? {} : { world: args.world }),
   };
 }
 
@@ -150,8 +153,8 @@ export function queueDetail(args: SessionArgs) {
   throw new ValidationError(`unknown session: ${JSON.stringify(args.session_id)}`);
 }
 
-export function workerStatus(_args: NoArgs) {
-  return deps.worker.status();
+export function workerStatus(args: WorldFilterArgs) {
+  return deps.worker.status(args.world);
 }
 
 export function loopRun(args: WorldArgs) {

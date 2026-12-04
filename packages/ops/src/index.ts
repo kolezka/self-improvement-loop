@@ -36,7 +36,7 @@ register({ name: "queue.unclear", tier: "local", gate: "none", args: Args.ClearA
 register({ name: "history.series", tier: "read", gate: "none", args: Args.HistoryArgs, fn: history.historySeries, doc: "Per-day activity counts across sessions, reflections, feedback and proposals." });
 register({ name: "queue.detail", tier: "read", gate: "none", args: Args.SessionArgs, fn: queue.queueDetail, doc: "One queue entry with its reflections and a transcript excerpt." });
 // end: web console: history and queue ops
-register({ name: "worker.status", tier: "read", gate: "none", args: Args.NoArgs, fn: queue.workerStatus, doc: "Worker lock/last-run status." });
+register({ name: "worker.status", tier: "read", gate: "none", args: Args.WorldFilterArgs, fn: queue.workerStatus, doc: "Worker lock/last-run status. With world, counts, last run and summary for that world only." });
 register({ name: "loop.run", tier: "local", gate: "none", args: Args.WorldArgs, fn: queue.loopRun, doc: "Spawn a detached worker --once run." });
 register({ name: "curriculum.plan", tier: "read", gate: "none", args: Args.WorldArgs, fn: curriculum.curriculumPlan, doc: "Dry-run curriculum plan for a world." });
 register({ name: "curriculum.run", tier: "local", gate: "none", args: Args.WorldArgs, fn: curriculum.curriculumRun, doc: "Spawn a detached curriculum run --apply for a world." });

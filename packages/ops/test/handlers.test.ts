@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LlmConfig, loadLlm, paths, QueueEntry, saveLlm, type World } from "@sil/core";
-import { writeEntry, type Bucket } from "@sil/store";
+import { setQueueCleared, writeEntry, type Bucket } from "@sil/store";
 import { deps, invoke, setDeps, type Deps } from "../src/index.ts";
 
 let tmp: string;
@@ -419,6 +419,19 @@ describe("worker.status op", () => {
       restore();
     }
   });
+
+  test("passes a world through to deps.worker.status()", async () => {
+    const seen: unknown[] = [];
+    const restore = setDeps({ worker: { ...deps.worker, status: ((world?: string) => { seen.push(world); return {}; }) as typeof deps.worker.status } });
+    try {
+      await invoke("worker.status", { world: "demo" });
+      await invoke("worker.status", {});
+      expect(seen).toEqual(["demo", undefined]);
+      await expect(invoke("worker.status", { world: "../x" })).rejects.toThrow();
+    } finally {
+      restore();
+    }
+  });
 });
 
 function fakeEntry(sessionId: string, lastStop: string) {
@@ -461,6 +474,7 @@ describe("queue.list with a world", () => {
     expect(scoped.pending.map((e) => e.session_id)).toEqual(["mine"]);
     expect(scoped.done.map((e) => e.session_id)).toEqual(["mine-done"]);
     expect(scoped.hidden).toEqual({ done: 0, failed: 0 });
+    expect((scoped as { world?: string }).world).toBe("demo");
 
     // Without a world the installation-wide cap is unchanged.
     const all = (await invoke("queue.list", {})) as { pending: { session_id: string }[] };
@@ -470,6 +484,19 @@ describe("queue.list with a world", () => {
 
   test("rejects a malformed world", async () => {
     await expect(invoke("queue.list", { world: "../x" })).rejects.toThrow();
+  });
+
+  test("counts hidden rows for that world only", async () => {
+    for (let i = 0; i < 5; i++) writeEntry("done", { ...fakeEntry(`old-other${i}`, "2026-01-01T00:00:00.000Z"), world: "other" });
+    writeEntry("done", { ...fakeEntry("old-mine", "2026-01-01T00:00:00.000Z"), world: "demo" });
+    writeEntry("done", { ...fakeEntry("new-mine", "2026-03-01T00:00:00.000Z"), world: "demo" });
+    setQueueCleared("done", "2026-02-01T00:00:00.000Z");
+    const scoped = (await invoke("queue.list", { world: "demo" })) as { done: { session_id: string }[]; hidden: { done: number } };
+    expect(scoped.done.map((e) => e.session_id)).toEqual(["new-mine"]);
+    expect(scoped.hidden.done).toBe(1);
+    const all = (await invoke("queue.list", {})) as { hidden: { done: number }; world?: string };
+    expect(all.hidden.done).toBe(6);
+    expect(all.world).toBeUndefined();
   });
 });
 

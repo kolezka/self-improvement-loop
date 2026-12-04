@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
 import { closeState, openState, readRecords } from "@sil/statedb";
-import { entryPath, listQueue, loadEntry, writeEntry } from "@sil/store";
+import { entryPath, listQueue, loadEntry, setQueueCleared, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
 import {
   ABANDONED_AFTER_DAYS,
@@ -1230,3 +1230,62 @@ describe("pending row retired to failed during the model call", () => {
     expect(existsSync(join(sessionDir, "transcript.jsonl"))).toBe(true);
   });
 });
+
+// --- worker status held to one world ---------------------------------------------
+
+describe("status for one world", () => {
+  function twoWorlds(): Config {
+    return { ...cfg(), worlds: [world("alpha"), world("beta")] };
+  }
+
+  test("counts that world's rows uncapped and ignores queue.clear hiding", () => {
+    for (let i = 0; i < 230; i++) {
+      writeEntry("done", { ...doneRow(`a${i}`), world: "alpha" });
+    }
+    for (let i = 0; i < 300; i++) writeEntry("done", { ...doneRow(`b${i}`), world: "beta" });
+    writeEntry("failed", { ...doneRow("af"), world: "alpha" });
+    saveQueueCleared();
+    const own = workerStatus("alpha");
+    expect([own.pending, own.done, own.failed]).toEqual([0, 230, 1]);
+    expect(own.world).toBe("alpha");
+    expect(workerStatus().done).toBe(530);
+  });
+
+  test("returns that world's last run and a summary limited to its sessions", async () => {
+    prepareEnv();
+    const cfgTwo = twoWorlds();
+    writeEntry("pending", { ...writePending("sess-a", { ended: true, world: "alpha" }), world_forced: true });
+    writeEntry("pending", { ...writePending("sess-b", { ended: true, world: "beta" }), world_forced: true });
+    await runOnce(cfgTwo, { reflect: true, curriculum: false, chat: goodChat });
+
+    const alpha = workerStatus("alpha");
+    expect(alpha.last_run).not.toBeNull();
+    expect(alpha.last_summary!.reflected).toEqual(["sess-a"]);
+    expect(alpha.last_summary!.counts).toEqual({ reflected: 1, failed: 0, skipped: 0 });
+    const beta = workerStatus("beta");
+    expect(beta.last_summary!.reflected).toEqual(["sess-b"]);
+
+    // A later run of beta alone keeps alpha's record.
+    writeEntry("pending", { ...writePending("sess-b2", { ended: true, world: "beta" }), world_forced: true });
+    await runOnce(cfgTwo, { reflect: true, curriculum: false, chat: goodChat, worldName: "beta" });
+    expect(workerStatus("alpha").last_summary!.reflected).toEqual(["sess-a"]);
+    expect(workerStatus("beta").last_summary!.reflected).toEqual(["sess-b2"]);
+  });
+
+  test("a world with no run on record has no last run", () => {
+    const none = workerStatus("alpha");
+    expect([none.last_run, none.last_summary]).toEqual([null, null]);
+  });
+});
+
+function doneRow(sessionId: string): QueueEntry {
+  return {
+    session_id: sessionId, transcript_path: "/tmp/t.jsonl", cwd: "/tmp", world: "default", git_head: null,
+    first_stop: "2026-01-01T00:00:00.000Z", last_stop: "2026-01-01T00:00:00.000Z", stops: 1, ended: true, tool_uses: 1, attempts: 0, result: "recorded",
+  };
+}
+
+function saveQueueCleared(): void {
+  setQueueCleared("done", "2027-01-01T00:00:00.000Z");
+  setQueueCleared("failed", "2027-01-01T00:00:00.000Z");
+}

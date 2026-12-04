@@ -8,7 +8,8 @@ const id = "self-improvement-loop";
 const name = "Self-improvement loop";
 const description = "Queues finished sessions, delivers rules and lessons, and serves the loop console.";
 const CONFIG_FILE = new URL("./sil-config.json", import.meta.url);
-const SKILL_PATH = /(?:^|\/)skills\/([A-Za-z0-9][A-Za-z0-9._-]*)\/SKILL\.md$/;
+// Any <dir>/<name>/SKILL.md: extraDirs such as skills-live are named freely.
+const SKILL_PATH = /(?:^|\/)([A-Za-z0-9][A-Za-z0-9._-]*)\/SKILL\.md$/;
 const SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const MAX_SEEN = 10000;
 let warnedMissingTab = false;
@@ -78,10 +79,17 @@ function register(api, loadRuntime) {
     if (!settings.cacheFile) return;
     const { lessonIds, ...contribution } = readDelivery(settings.cacheFile, warn, settings.world);
     const session = ctx.sessionId ?? event?.sessionId;
-    if (typeof session === "string" && SESSION_ID.test(session) && lessonIds.length > 0 && !seen.has(session)) {
-      seen.add(session);
-      if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value);
-      runSil(settings.sil, ["openclaw", "delivered", "--world", settings.world, "--session", session, "--lessons", lessonIds.join(",")], warn);
+    if (typeof session === "string" && SESSION_ID.test(session)) {
+      // Per lesson: a long session sees lessons added to the cache later, and
+      // a failed count is released so the next turn tries again.
+      const fresh = lessonIds.filter((lesson) => !seen.has(`${session}\0${lesson}`));
+      if (fresh.length > 0) {
+        const keys = fresh.map((lesson) => `${session}\0${lesson}`);
+        for (const key of keys) seen.add(key);
+        while (seen.size > MAX_SEEN) seen.delete(seen.values().next().value);
+        runSil(settings.sil, ["openclaw", "delivered", "--world", settings.world, "--session", session, "--lessons", fresh.join(",")], warn,
+          () => { for (const key of keys) seen.delete(key); });
+      }
     }
     if (contribution.appendSystemContext || contribution.prependContext) return contribution;
   }));

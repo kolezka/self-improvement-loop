@@ -16,6 +16,7 @@ let cacheFile: string;
 let tokenFile: string;
 let calls: Array<{ cmd: string; args: string[]; opts: unknown }>;
 let spawnSpy: ReturnType<typeof spyOn>;
+let children: EventEmitter[];
 
 type Hook = (event: unknown, ctx: unknown) => unknown;
 type Route = { path: string; auth: string; match: string; handler: (req: IncomingMessage, res: ServerResponse) => Promise<boolean> };
@@ -25,9 +26,12 @@ beforeEach(() => {
   cacheFile = join(dir, "cache.json");
   tokenFile = join(dir, "token");
   calls = [];
+  children = [];
   spawnSpy = spyOn(childProcess, "spawn").mockImplementation((cmd: string, args: string[], opts: unknown) => {
     calls.push({ cmd, args, opts });
-    return Object.assign(new EventEmitter(), { unref() {} }) as ChildProcess;
+    const child = Object.assign(new EventEmitter(), { unref() {} });
+    children.push(child);
+    return child as ChildProcess;
   });
 });
 
@@ -115,6 +119,26 @@ test("reads rules verbatim and lessons in their own channel, counting only one d
   expect(calls).toEqual([{ cmd: "/test/sil", args: ["openclaw", "delivered", "--world", "demo", "--session", "s1", "--lessons", "l1,l2"], opts: { detached: true, stdio: "ignore" } }]);
 });
 
+test("a lesson added to the cache mid-session is counted for that session, and only it", () => {
+  const { hooks } = fixture();
+  writeCache();
+  hooks.get("before_prompt_build")?.({}, side);
+  writeCache({ lessons: [{ id: "l1", text: "Check the first call." }, { id: "l3", text: "Check the third call." }] });
+  hooks.get("before_prompt_build")?.({}, side);
+  expect(calls.map(({ args }) => args.at(-1))).toEqual(["l1,l2", "l3"]);
+});
+
+test("a failed count is released so the next turn tries again", () => {
+  const { hooks, warnings } = fixture();
+  writeCache();
+  hooks.get("before_prompt_build")?.({}, side);
+  children[0]!.emit("exit", 1, null);
+  hooks.get("before_prompt_build")?.({}, side);
+  hooks.get("before_prompt_build")?.({}, side);
+  expect(calls.map(({ args }) => args.at(-1))).toEqual(["l1,l2", "l1,l2"]);
+  expect(warnings).toEqual([expect.stringContaining("exit 1")]);
+});
+
 test("a missing delivery cache provides no context and logs only once", () => {
   const { hooks, warnings } = fixture();
   const prompt = hooks.get("before_prompt_build");
@@ -185,6 +209,12 @@ test("only a successful skill read records usage and sends no free-form params",
   expect(calls.map(({ args }) => args)).toEqual([
     ["openclaw", "usage", "--world", "demo", "--session", "s1", "--skill", "check-output"],
   ]);
+});
+
+test("a skill read from the gateway skill dir records usage", () => {
+  const { hooks } = fixture();
+  hooks.get("after_tool_call")?.({ toolName: "read", params: { path: "/home/u/.openclaw/skills-live/check-output/SKILL.md" } }, side);
+  expect(calls.map(({ args }) => args)).toEqual([["openclaw", "usage", "--world", "demo", "--session", "s1", "--skill", "check-output"]]);
 });
 
 // Lookup stays optional during RED so the assertions check observable behavior.

@@ -7,7 +7,8 @@
 // toolResult; assistant content holds `toolCall` blocks. Translating here
 // keeps one parser instead of two.
 
-const SKILL_PATH_RE = /(?:^|\/)skills\/([A-Za-z0-9][A-Za-z0-9._-]*)\/SKILL\.md$/;
+// Any <dir>/<name>/SKILL.md: extraDirs such as skills-live are named freely.
+const SKILL_PATH_RE = /(?:^|\/)([A-Za-z0-9][A-Za-z0-9._-]*)\/SKILL\.md$/;
 
 // OpenClaw runs shell commands through `exec`. The parser keys its bash and
 // test detection off the Claude Code tool name, so this one name is mapped.

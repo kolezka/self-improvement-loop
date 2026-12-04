@@ -182,7 +182,7 @@ records into the Claude Code shape:
 - `message.role` `user` / `assistant` / `toolResult` become `user` / `assistant`
   records with `text`, `tool_use` and `tool_result` blocks.
 - `exec` is renamed to `Bash`, so bash and test-command detection keeps working.
-- A `read` of `skills/<name>/SKILL.md` is renamed to a `Skill` tool call, so
+- A `read` of any `<dir>/<name>/SKILL.md` (`skills/`, `skills-live/`, Workshop) is renamed to a `Skill` tool call, so
   skill usage is counted. The call is renamed, not duplicated: one tool call
   stays one tool call in the evidence counts.
 - `thinking` blocks, `model_change`, `thinking_level_change` and `custom`

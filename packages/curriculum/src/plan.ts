@@ -441,7 +441,7 @@ export function redraftPolicy(
 function inlineReason(entry: PromotionEntry, card: Scorecard | undefined): string {
   const where = entry.external_path ?? entry.served_by?.path ?? "?";
   const proposal =
-    card && (card.proposal === "refine" || card.proposal === "retire-candidate")
+    card && (card.proposal === "refine" || card.proposal === "retire-candidate" || card.proposal === "ineffective")
       ? `; scorecard proposes ${card.proposal} (${card.reason || "no reason"}), edit it by hand`
       : "";
   return `inline artifact at ${where}${proposal}`;
@@ -459,7 +459,9 @@ function inlineReason(entry: PromotionEntry, card: Scorecard | undefined): strin
  *   below-threshold  not enough evidence yet, and never promoted
  *   done             in the ledger, no new evidence since its watermark, or an
  *                    inline artifact, which is edited by hand
- *   retire-candidate promoted and unused; surfaced for a human, never executed */
+ *   retire-candidate promoted and unused; surfaced for a human, never executed
+ *   ineffective      promoted, measured, recurring at least as often as before;
+ *                    surfaced for a human, never executed */
 export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanReport {
   const threshold = cfg.promotion.threshold;
   const cap = cfg.promotion.per_run_cap;
@@ -515,6 +517,9 @@ export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanRep
       } else if (card.proposal === "retire-candidate") {
         action = "retire-candidate";
         reason = card.reason || "scorecard proposes retirement";
+      } else if (card.proposal === "ineffective") {
+        action = "ineffective";
+        reason = card.reason || "scorecard measures no improvement since promotion";
       } else {
         action = "done";
         reason = `watermark ${mark}, ${count} reflection(s)`;
@@ -549,6 +554,9 @@ export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanRep
     } else if (card.proposal === "retire-candidate") {
       const reason = card.reason || "scorecard proposes retirement";
       actions.push({ pattern, count: entry.promoted_at_count, watermark: mark, action: "retire-candidate", sources: [], reason, feedback: null });
+    } else if (card.proposal === "ineffective") {
+      const reason = card.reason || "scorecard measures no improvement since promotion";
+      actions.push({ pattern, count: entry.promoted_at_count, watermark: mark, action: "ineffective", sources: [], reason, feedback: null });
     }
   }
 

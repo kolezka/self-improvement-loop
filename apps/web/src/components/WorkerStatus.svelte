@@ -30,6 +30,11 @@
     return total === undefined ? 0 : Math.max(0, total - shown.length);
   }
 
+  function escalationsTitle(report: RunReport): string {
+    const items = report.escalations ?? [];
+    return items.length === 0 ? "none" : items.map((e) => `${e.pattern}: ${e.reason} (options: ${e.options.join(", ")})`).join("; ");
+  }
+
   function gatedOutTitle(report: RunReport): string {
     const entries = Object.entries(report.gated_out);
     return entries.length === 0 ? "none" : entries.map(([pattern, reason]) => `${pattern}: ${reason}`).join(", ");
@@ -136,6 +141,7 @@
                 <th scope="col" class="num">merged</th>
                 <th scope="col" class="num">gated out</th>
                 <th scope="col" class="num">dropped</th>
+                <th scope="col" class="num">escalated</th>
                 <th scope="col">started</th>
                 <th scope="col">duration</th>
                 <th scope="col">error</th>
@@ -165,12 +171,13 @@
                     <td class="num">{report.merged.length}</td>
                     <td class="num" title={gatedOutTitle(report)}>{Object.keys(report.gated_out).length}</td>
                     <td class="num" title={droppedTitle(report)}>{droppedTotal(report)}</td>
+                    <td class="num" title={escalationsTitle(report)}>{report.escalations?.length ?? 0}</td>
                     <td>{formatTime(report.started)}</td>
                     <td>{runDuration(report)}</td>
                     <td class={report.error ? "error-text" : ""}>{report.error ?? ""}</td>
                   {:else}
                     <td>{entry.world}</td>
-                    <td colspan="7" class="error-text">{entry.error ?? "Unknown error."}</td>
+                    <td colspan="8" class="error-text">{entry.error ?? "Unknown error."}</td>
                   {/if}
                 </tr>
               {/each}

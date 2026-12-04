@@ -16,6 +16,7 @@ import {
   type PlanAction,
   type PromotionEntry,
   RULE_END,
+  RunReport,
   RULE_START,
   ruleTag,
   saveLlm,
@@ -169,6 +170,35 @@ describe("dry run", () => {
     expect(chat.calls).toEqual([]);
     // Not even the built-in target repo is created.
     expect(existsSync(targetRoot(world))).toBe(false);
+  });
+});
+
+describe("escalations in the run report", () => {
+  const planned = (pattern: string, action: PlanAction["action"], reason: string): PlanAction => ({ pattern, count: 5, watermark: 3, action, sources: [], reason, feedback: null });
+
+  test("an escalated pattern is reported with its reason and the options, and nothing runs for it", async () => {
+    const world = makeWorld();
+    const chat = new FakeChat({ draft: skillDraft(PATTERN, QUOTE) });
+    const reason = "revised 2 time(s), still recurring at 150 per 1000 against 160 per 1000 before";
+    const actions = [
+      planned("stuck-pattern", "escalate", reason),
+      planned("quiet-pattern", "observing", "current version seen in 3/20 reflected sessions"),
+      planned("idle-pattern", "retire-candidate", "never used"),
+      planned("flat-pattern", "ineffective", "measured"),
+    ];
+
+    for (const apply of [false, true]) {
+      const report = await run(world, makeCfg(), opts({ apply, chat: chat.fn, actions }));
+      expect(report.escalations).toEqual([{ pattern: "stuck-pattern", reason, options: ["split", "convert-to-hook", "retire"] }]);
+      expect(report.staged).toEqual([]);
+      expect(report.gated_out).toEqual({});
+    }
+    expect(chat.calls).toEqual([]);
+  });
+
+  test("a report written before escalations existed still parses, with none", () => {
+    const old = { world: "default", dry_run: true, staged: [], merged: [], routed: {}, gated_out: {}, dropped: {}, started: "2026-09-01T00:00:00Z", finished: null, error: null };
+    expect(RunReport.parse(old).escalations).toEqual([]);
   });
 });
 

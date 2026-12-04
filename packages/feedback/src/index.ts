@@ -20,7 +20,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { appendRecord, ensureImported, legacyWorlds, openState, readRecords, type Stream, STREAMS } from "@sil/statedb";
 import { listReflectionHeads, listReflectionHeadsStrict, loadAliases, loadAliasesStrict, loadLedger } from "@sil/store";
 import { installedArtifacts } from "@sil/critic";
-import { patternRates, type SessionDayRow } from "./rates.ts";
+import { patternRates, type RateWindows, type SessionDayRow } from "./rates.ts";
 
 export { patternRates, type RateWindows, type SessionDayRow } from "./rates.ts";
 
@@ -142,6 +142,7 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
   const installedByName = refsByName(installedRefs);
 
   const usesByRef = new Map<string, number>();
+  const injectedByRef = new Map<string, number>();
   const firesByRef = new Map<string, number>();
   const helpfulByRef = new Map<string, number>();
   const misfiredByRef = new Map<string, number>();
@@ -169,6 +170,12 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
     if (!ref) continue;
     const r = String(ref);
     refs.add(r);
+    // An injection puts the rule in front of the model, which says nothing
+    // about whether it was used. It must not reset the retire clock either.
+    if (isInjection(ev)) {
+      if (within(ev["ts"], windowStart, now)) bump(injectedByRef, r);
+      continue;
+    }
     noteTs(r, ev["ts"]);
     if (within(ev["ts"], windowStart, now)) bump(usesByRef, r);
   }
@@ -269,6 +276,7 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
     const atype = sep === -1 ? ref : ref.slice(0, sep);
     const name = sep === -1 ? "" : ref.slice(sep + 1);
     const uses = usesByRef.get(ref) ?? 0;
+    const injected = injectedByRef.get(ref) ?? 0;
     const fires = firesByRef.get(ref) ?? 0;
     const helpful = helpfulByRef.get(ref) ?? 0;
     const misfired = misfiredByRef.get(ref) ?? 0;
@@ -277,13 +285,14 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
     const lastUsed = lastTsByRef.get(ref) ?? null;
     const entry = ledger.entries[name];
     const recurrence = recurrenceSince(entry, createdByPattern.get(name) ?? []);
-    const [proposal, reason] = propose(entry, uses, fires, helpful, misfired, humanGood, humanBad, recurrence, lastUsed, now, retireCutoff, cfg);
     const rates = patternRates(entry, allSessionRows, hitsByPattern.get(name) ?? [], cfg.promotion.observe_min_sessions, now);
+    const [proposal, reason] = propose(entry, { uses, injected, fires, helpful, misfired, humanGood, humanBad }, recurrence, rates, lastUsed, now, retireCutoff, cfg);
     out.push({
       ref,
       type: atype,
       name,
       uses_30d: uses,
+      injected_30d: injected,
       fires_30d: fires,
       helpful,
       misfired,
@@ -322,20 +331,43 @@ function recurrenceSince(entry: Ledger["entries"][string] | undefined, created: 
   return created.filter((c) => c >= day).length;
 }
 
+/** Reflected sessions since promotion before the `ineffective` proposal may
+ * judge a rule. Well above `observe_min_sessions` (the floor for any rate at
+ * all) because this one names an artifact for retirement: at 50 sessions one
+ * stray hit moves the rate by 2 points, not 10. */
+export const INEFFECTIVE_MIN_SESSIONS = 50;
+
+/** A usage event that records a rule riding in the injected context. Every
+ * `kind: "rule"` event written before `detail.via` existed was an injection
+ * (the hook was the only writer), so a missing `via` reads as one too. */
+function isInjection(ev: Record<string, unknown>): boolean {
+  if (ev["kind"] !== "rule") return false;
+  const detail = ev["detail"];
+  const via = detail && typeof detail === "object" ? (detail as Record<string, unknown>)["via"] : undefined;
+  return via === undefined || via === "injection";
+}
+
+interface Counts {
+  uses: number;
+  injected: number;
+  fires: number;
+  helpful: number;
+  misfired: number;
+  humanGood: number;
+  humanBad: number;
+}
+
 function propose(
   entry: Ledger["entries"][string] | undefined,
-  uses: number,
-  fires: number,
-  helpful: number,
-  misfired: number,
-  humanGood: number,
-  humanBad: number,
+  counts: Counts,
   recurrence: number,
+  rates: RateWindows,
   lastUsed: string | null,
   now: Date,
   retireCutoff: Date,
   cfg: Config,
 ): [Scorecard["proposal"], string] {
+  const { uses, injected, fires, helpful, misfired, humanGood, humanBad } = counts;
   const retireDays = cfg.promotion.retire_after_days;
   // Both clocks below run from the promotion, not from the last write to the
   // row: reject, re-home and retire all bump last_updated, and a refused
@@ -368,21 +400,22 @@ function propose(
           : basisDt !== null
             ? `${used}, promoted ${promotedTs}, older than ${retireDays}d`
             : "no parsable date to judge staleness from";
-      return ["retire-candidate", `no uses or fires in the last window, ${basis}`];
+      const served = injected > 0 ? `, injected in ${injected} session(s) but never used` : "";
+      return ["retire-candidate", `no uses or fires in the last window${served}, ${basis}`];
     }
   }
 
   // Served and still failing: the artifact is not preventing what it was promoted
   // for. Only growth past the last snapshot counts, and half the snapshot again
   // at least, so a steady rate does not refine once a week for ever.
-  if (entry !== undefined && entry.status === "promoted" && uses > 0) {
+  if (entry !== undefined && entry.status === "promoted" && uses + injected > 0) {
     const snapRecurrence = entry.feedback?.recurrence_30d ?? 0;
     const need = Math.max(cfg.promotion.threshold, Math.ceil(0.5 * snapRecurrence));
     const snapDt = parseTs(entry.feedback?.snapshot_at ?? null);
     const cooling = snapDt !== null && snapDt.getTime() > now.getTime() - REFINE_COOLDOWN_DAYS * 86_400_000;
     if (!cooling && recurrence - snapRecurrence >= need) {
       const span = entry.promoted_at ? "since promotion" : "in the last 30 days";
-      return ["refine", `served ${uses} times, failure reflected ${recurrence} times ${span}`];
+      return ["refine", `served ${uses + injected} times, failure reflected ${recurrence} times ${span}`];
     }
   }
 
@@ -391,6 +424,32 @@ function propose(
   const seen = entry?.feedback ? entry.feedback.misfired + entry.feedback.human_bad : 0;
   if (misfired + humanBad - seen >= 2 && misfired + humanBad > helpful + humanGood) {
     return ["refine", `misfired+human_bad=${misfired + humanBad} exceeds helpful+human_good=${helpful + humanGood}`];
+  }
+
+  // Measured, not inferred from use counts: enough sessions since promotion
+  // and the pattern recurs at least as often as it did before. Hits must be
+  // real, so 0 >= 0 never names a rule that stopped the failure. Checked after
+  // refine, so a redraft the loop can run itself still wins; this one only
+  // speaks when nothing else would and the rule would otherwise read `keep`.
+  const base = rates.rate_baseline;
+  const since = rates.rate_since_promotion;
+  if (
+    entry !== undefined &&
+    entry.status === "promoted" &&
+    base !== null &&
+    since !== null &&
+    base.rate !== null &&
+    since.rate !== null &&
+    since.sessions >= INEFFECTIVE_MIN_SESSIONS &&
+    since.hits > 0 &&
+    since.rate >= base.rate
+  ) {
+    const per1000 = (r: number): number => Math.round(r * 1000);
+    return [
+      "ineffective",
+      `recurs in ${per1000(since.rate)} per 1000 reflected sessions since promotion (${since.hits}/${since.sessions}), ` +
+        `against ${per1000(base.rate)} per 1000 before it (${base.hits}/${base.sessions})`,
+    ];
   }
 
   return ["keep", "no signal strong enough to change"];
@@ -580,6 +639,8 @@ function validateScorecard(item: unknown): Scorecard | null {
     type: o["type"],
     name: o["name"],
     uses_30d: Number(o["uses_30d"] ?? 0),
+    // Absent on snapshots taken before injections were split out of uses.
+    injected_30d: Number(o["injected_30d"] ?? 0),
     fires_30d: Number(o["fires_30d"] ?? 0),
     helpful: Number(o["helpful"] ?? 0),
     misfired: Number(o["misfired"] ?? 0),

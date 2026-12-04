@@ -184,7 +184,9 @@ describe("scorecards read the usage log from loop state", () => {
 
   // Literals from origin/main 51fa4c4 (scorecards over the same legacy files,
   // usage-fixture.ts, in its own worktree and bun install). The switch to loop
-  // state must not move uses_30d, fires_30d or last_used.
+  // state must not move uses_30d, fires_30d or last_used. One deliberate
+  // change since: a rule injection is injected_30d, not a use, and does not set
+  // last_used (it would hold the retire clock open for every injected rule).
   test("characterization: the same uses, fires and last_used as files on origin/main", () => {
     const kolezka = world(KOLEZKA);
     const c = cfg([DEFAULT, kolezka]);
@@ -193,20 +195,20 @@ describe("scorecards read the usage log from loop state", () => {
     expect(existsSync(paths.usageEventsFile())).toBe(true);
     expect(existsSync(paths.nudgeFiresFile())).toBe(true);
     const pick = (w: World, strict: boolean) =>
-      scorecards(w, c, { now: CHAR_NOW, strict }).map((card) => ({ ref: card.ref, uses_30d: card.uses_30d, fires_30d: card.fires_30d, last_used: card.last_used }));
+      scorecards(w, c, { now: CHAR_NOW, strict }).map((card) => ({ ref: card.ref, uses_30d: card.uses_30d, injected_30d: card.injected_30d, fires_30d: card.fires_30d, last_used: card.last_used }));
     const expectedDefault = [
-      { ref: "agent:gamma", uses_30d: 1, fires_30d: 0, last_used: "2026-09-11T12:00:00.000Z" },
-      { ref: "hook:alpha", uses_30d: 1, fires_30d: 1, last_used: "2026-09-10T12:00:00.000Z" },
-      { ref: "hook:delta", uses_30d: 1, fires_30d: 1, last_used: "2026-09-13T12:00:00.000Z" },
-      { ref: "rule:beta", uses_30d: 1, fires_30d: 0, last_used: "2026-09-13T12:00:00.000Z" },
-      { ref: "skill:alpha", uses_30d: 2, fires_30d: 0, last_used: "2026-09-12T12:00:00.000Z" },
-      { ref: "skill:notime", uses_30d: 0, fires_30d: 0, last_used: null },
+      { ref: "agent:gamma", uses_30d: 1, injected_30d: 0, fires_30d: 0, last_used: "2026-09-11T12:00:00.000Z" },
+      { ref: "hook:alpha", uses_30d: 1, injected_30d: 0, fires_30d: 1, last_used: "2026-09-10T12:00:00.000Z" },
+      { ref: "hook:delta", uses_30d: 1, injected_30d: 0, fires_30d: 1, last_used: "2026-09-13T12:00:00.000Z" },
+      { ref: "rule:beta", uses_30d: 0, injected_30d: 1, fires_30d: 0, last_used: null },
+      { ref: "skill:alpha", uses_30d: 2, injected_30d: 0, fires_30d: 0, last_used: "2026-09-12T12:00:00.000Z" },
+      { ref: "skill:notime", uses_30d: 0, injected_30d: 0, fires_30d: 0, last_used: null },
     ];
     const expectedKolezka = [
-      { ref: "hook:alpha", uses_30d: 1, fires_30d: 1, last_used: "2026-09-10T12:00:00.000Z" },
-      { ref: "hook:delta", uses_30d: 1, fires_30d: 1, last_used: "2026-09-13T12:00:00.000Z" },
-      { ref: "rule:zeta", uses_30d: 1, fires_30d: 0, last_used: "2026-08-25T12:00:00.000Z" },
-      { ref: "skill:alpha", uses_30d: 1, fires_30d: 0, last_used: "2026-09-13T12:00:00.000Z" },
+      { ref: "hook:alpha", uses_30d: 1, injected_30d: 0, fires_30d: 1, last_used: "2026-09-10T12:00:00.000Z" },
+      { ref: "hook:delta", uses_30d: 1, injected_30d: 0, fires_30d: 1, last_used: "2026-09-13T12:00:00.000Z" },
+      { ref: "rule:zeta", uses_30d: 0, injected_30d: 1, fires_30d: 0, last_used: null },
+      { ref: "skill:alpha", uses_30d: 1, injected_30d: 0, fires_30d: 0, last_used: "2026-09-13T12:00:00.000Z" },
     ];
     expect(pick(DEFAULT, true)).toEqual(expectedDefault);
     expect(pick(DEFAULT, false)).toEqual(expectedDefault);

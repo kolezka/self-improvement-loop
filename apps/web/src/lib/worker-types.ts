@@ -8,6 +8,12 @@ export interface RouteRecord {
   reason: string;
 }
 
+export interface Escalation {
+  pattern: string;
+  reason: string;
+  options: string[];
+}
+
 export interface RunReport {
   world: string;
   dry_run: boolean;
@@ -17,6 +23,9 @@ export interface RunReport {
   routed?: Record<string, RouteRecord>;
   gated_out: Record<string, string>;
   dropped: Record<string, number>;
+  // Patterns escalated for a human, with what a human can do. Absent on
+  // reports written before the field existed.
+  escalations?: Escalation[];
   started: string;
   finished: string | null;
   error: string | null;

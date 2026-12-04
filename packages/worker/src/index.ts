@@ -233,7 +233,8 @@ function withSessionLock<T>(sessionId: string, fn: () => T): T {
 /** Move the entry the worker read into a terminal bucket, as a
  * compare-and-swap on its generation: a Stop that rewrote the pending row
  * while the critic ran is newer work, so that row stays pending, with its
- * session dir, and this returns false.
+ * session dir, and this returns false. A row another writer already moved
+ * out of pending is left where it went, dir included, and this returns false.
  *
  * `done` reaps the session dir. `failed` keeps it: for a DeepSeek Harness
  * session it holds the only transcript copy, and `sil queue requeue` needs it
@@ -241,7 +242,14 @@ function withSessionLock<T>(sessionId: string, fn: () => T): T {
  * ABANDONED_AFTER_DAYS untouched, which is the retry window. */
 export function moveToTerminal(entry: QueueEntry, to: "done" | "failed", result: string): boolean {
   const moved = withSessionLock(entry.session_id, () => {
-    if (pendingGenerationState(entry) === "changed") {
+    const state = pendingGenerationState(entry);
+    if (state === "gone") {
+      // Another writer already retired the row (the OpenClaw scan moves a row
+      // it cannot decode to failed). Writing done too would leave the session
+      // in two buckets, and reaping would drop the dir that failed keeps.
+      return false;
+    }
+    if (state === "changed") {
       // A reflection written for the row as read covers only the work up to
       // that read. The dedup check in reflectPending counts a reflection
       // written at or after first_stop as covering the row, so move first_stop
@@ -257,7 +265,7 @@ export function moveToTerminal(entry: QueueEntry, to: "done" | "failed", result:
     else touchSessionDir(entry.session_id);
     return true;
   });
-  if (!moved) log({ action: "finalize", session_id: entry.session_id, result: `superseded: pending row changed since it was read, left pending (not ${to})` });
+  if (!moved) log({ action: "finalize", session_id: entry.session_id, result: `superseded: pending row changed or left the queue since it was read (not ${to})` });
   return moved;
 }
 

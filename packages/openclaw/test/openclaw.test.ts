@@ -154,12 +154,17 @@ describe("enqueueSession", () => {
   // An OpenClaw session has no Stop hook to re-queue it, and it keeps writing
   // to the same transcript. A session the worker retired below min_tool_uses
   // was never reflected on, so a later scan must queue it again.
-  test("a session retired below min_tool_uses is queued again", () => {
-    writeSession("main", "s1", tmp);
+  test("a session retired below min_tool_uses is queued again once it grows", () => {
+    const file = writeSession("main", "s1", tmp);
+    const earlier = new Date(Date.now() - 60_000);
+    utimesSync(file, earlier, earlier);
     enqueueSession(cfg(), findSession("s1")!);
     const entry = loadEntry("pending", "s1")!;
     writeEntry("done", { ...entry, result: SKIPPED_BELOW_MIN_TOOL_USES });
     rmSync(join(paths.queueDir("pending"), "s1.json"), { force: true });
+    expect(enqueueSession(cfg(), findSession("s1")!).status).toBe("skipped");
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(file, later, later);
 
     const again = enqueueSession(cfg(), findSession("s1")!);
     expect(again.status).toBe("queued");

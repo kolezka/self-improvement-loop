@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Config, SKIPPED_COLD_ARCHIVED, SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX } from "@sil/core";
-import { loadEntry } from "@sil/store";
+import { Config, paths, SKIPPED_BELOW_MIN_TOOL_USES, SKIPPED_COLD_ARCHIVED, SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX } from "@sil/core";
+import { DirLockTimeout } from "@sil/nudges";
+import { loadEntry, writeEntry } from "@sil/store";
 import { evidencePack, isOpenclawRecord } from "@sil/transcript";
 import { materializedFile, materializeSession } from "../src/materialize.ts";
 import { enqueueStoreSession, scanStore } from "../src/queue.ts";
@@ -265,5 +266,118 @@ describe("enqueue store sessions", () => {
     const entry = loadEntry("pending", "s1")!;
     const pack = evidencePack(entry.transcript_path, entry.cwd);
     expect(pack.counts.user_prompts).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("review fixes", () => {
+  // The worker holds this lock across its generation compare and terminal
+  // move (packages/worker/src/index.ts moveToTerminal).
+  function holdSessionLock(sessionId: string): string {
+    const dir = join(paths.sessionDir(sessionId), "lock.lockdir");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "pid"), `${process.pid}\n`);
+    return dir;
+  }
+
+  test("enqueue does not write the pending row while the worker holds the session lock", () => {
+    store(AGENT, [session("s1", { updatedAt: Date.now() - 60_000 })]);
+    const file = agentStoreFile(AGENT, env());
+    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const before = loadEntry("pending", "s1");
+    appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
+    const lock = holdSessionLock("s1");
+    try {
+      expect(() => enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() })).toThrow(DirLockTimeout);
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
+    expect(loadEntry("pending", "s1")).toEqual(before);
+  });
+
+  test("an older snapshot is not published over a newer one", () => {
+    const file = store(AGENT, [session("s1")]);
+    const stale = windowOf(open(file), "s1");
+    appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "newer" } }], 1_760_000_060_000);
+    const db = open(file);
+    materializeSession(db, AGENT, windowOf(db, "s1"));
+    materializeSession(db, AGENT, stale);
+    expect(statSync(materializedFile(AGENT, "s1")).mtimeMs).toBe(1_760_000_060_000);
+  });
+
+  test("an unchanged snapshot does not rewrite the transcript", () => {
+    const file = store(AGENT, [session("s1")]);
+    const db = open(file);
+    materializeSession(db, AGENT, windowOf(db, "s1"));
+    const ino = statSync(materializedFile(AGENT, "s1")).ino;
+    materializeSession(db, AGENT, windowOf(db, "s1"));
+    expect(statSync(materializedFile(AGENT, "s1")).ino).toBe(ino);
+  });
+
+  test("a decode failure moves a queued older snapshot to failed", () => {
+    const file = store(AGENT, [session("s1", { zstd: true })]);
+    enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    expect(loadEntry("pending", "s1")).not.toBeNull();
+    const rw = new Database(file);
+    rw.query("UPDATE transcript_events SET event_zstd = ? WHERE seq = 1").run(new Uint8Array([1, 2, 3, 4]));
+    rw.close();
+    const result = enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    expect([result.status, loadEntry("pending", "s1"), loadEntry("failed", "s1")?.result]).toEqual(["failed", null, expect.stringContaining("s1#1")]);
+  });
+
+  test("a decode failure on a reflected session is reported as an error", () => {
+    const file = store(AGENT, [session("s1", { zstd: true })]);
+    enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    const entry = loadEntry("pending", "s1")!;
+    writeEntry("done", { ...entry, result: "reflected" });
+    rmSync(join(paths.queueDir("pending"), "s1.json"));
+    const rw = new Database(file);
+    rw.query("UPDATE transcript_events SET event_zstd = ? WHERE seq = 1").run(new Uint8Array([1, 2, 3, 4]));
+    rw.close();
+    const result = enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    expect([result.status, result.reason]).toEqual(["error", expect.stringContaining("s1#1")]);
+  });
+
+  test("an unchanged session retired below min_tool_uses is not queued again", () => {
+    store(AGENT, [session("s1", { endedAt: Date.now() - 1000, updatedAt: Date.now() - 2000 })]);
+    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const entry = loadEntry("pending", "s1")!;
+    writeEntry("done", { ...entry, result: SKIPPED_BELOW_MIN_TOOL_USES });
+    rmSync(join(paths.queueDir("pending"), "s1.json"));
+    const again = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    expect([again[0]!.status, loadEntry("pending", "s1")]).toEqual(["skipped", null]);
+  });
+
+  test("a session retired below min_tool_uses that grew is queued again", () => {
+    const file = store(AGENT, [session("s1", { updatedAt: Date.now() - 2000 })]);
+    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const entry = loadEntry("pending", "s1")!;
+    writeEntry("done", { ...entry, result: SKIPPED_BELOW_MIN_TOOL_USES });
+    rmSync(join(paths.queueDir("pending"), "s1.json"));
+    appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
+    expect(scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() })[0]!.status).toBe("queued");
+  });
+
+  test("an automatic enqueue keeps an explicitly forced world", () => {
+    const multi = Config.parse({ worlds: [{ name: "default" }, { name: "gateway" }] });
+    store(AGENT, [session("s1", { updatedAt: Date.now() - 60_000 })]);
+    const file = agentStoreFile(AGENT, env());
+    enqueueStoreSession(multi, AGENT, "s1", { world: "gateway", env: env() });
+    appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
+    const result = enqueueStoreSession(multi, AGENT, "s1", { ended: true, env: env() });
+    const entry = loadEntry("pending", "s1")!;
+    expect([result.world, entry.world, entry.world_forced, entry.ended]).toEqual(["gateway", "gateway", true, true]);
+  });
+
+  test("transcripts are private to the user", () => {
+    const old = process.umask(0o022);
+    try {
+      const file = store(AGENT, [session("s1")]);
+      const db = open(file);
+      materializeSession(db, AGENT, windowOf(db, "s1"));
+    } finally {
+      process.umask(old);
+    }
+    const out = materializedFile(AGENT, "s1");
+    expect([statSync(out).mode & 0o777, statSync(dirname(out)).mode & 0o777, statSync(dirname(dirname(out))).mode & 0o777]).toEqual([0o600, 0o700, 0o700]);
   });
 });

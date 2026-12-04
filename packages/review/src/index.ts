@@ -1059,14 +1059,18 @@ export function relink(world: World, pattern: string, artifactType: ArtifactType
     isLink = false;
   }
   if (isLink) {
-    const current = readlinkSync(link);
-    if (!live) {
-      // The artifact was retired; reap the dead link.
-      unlinkSync(link);
-      return null;
+    const current = resolve(dirname(link), readlinkSync(link));
+    if (current === resolve(source) && live) return link;
+    // Worlds may share a link dir. A link that resolves to something real
+    // outside this world's skill or agent dir belongs to another world: never
+    // reap it on retire, never take it over on accept.
+    if (existsSync(current) && !isWithin(realOr(current), realOr(dirname(source)))) {
+      if (!live) return null;
+      throw new ReviewError(`${link} points to ${current}, outside this world's ${dirname(source)} (another world's link?); refusing to replace it. Remove it by hand and relink.`);
     }
-    if (resolve(dirname(link), current) === resolve(source)) return link;
+    // Ours (or dangling): reap it when the artifact is retired, else replace it.
     unlinkSync(link);
+    if (!live) return null;
   } else if (existsSync(link)) {
     throw new ReviewError(refuseReplace(link));
   }

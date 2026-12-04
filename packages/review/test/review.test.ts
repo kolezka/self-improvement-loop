@@ -2038,6 +2038,25 @@ describe("a world's skills_link_dir", () => {
     expect(out.strays.map((s) => s.link)).toEqual([stray]);
   });
 
+  test("a world sharing the link dir neither replaces nor reaps another world's live link", async () => {
+    const world = gwWorld();
+    const repo = await accepted(world);
+    const link = join(linkDir(), PATTERN);
+    const other = makeWorld({ name: "inkitt", target: join(env.tmp, "inkitt-repo"), skills_link_dir: linkDir() });
+    const otherSkill = join(targetRoot(other), other.layout.skills_dir, PATTERN);
+
+    // Retiring in the other world (no SKILL.md there) must not remove this world's link.
+    expect(review.relink(other, PATTERN, "skill")).toBeNull();
+    expect(existsSync(link)).toBe(true);
+    expect(realpathSync(link)).toBe(realpathSync(join(repo, "skills", PATTERN)));
+
+    // Accepting the same slug in the other world must not take the link over.
+    mkdirSync(otherSkill, { recursive: true });
+    writeFileSync(join(otherSkill, "SKILL.md"), "other world\n", "utf8");
+    expect(() => review.relink(other, PATTERN, "skill")).toThrow(/another world|outside/);
+    expect(realpathSync(link)).toBe(realpathSync(join(repo, "skills", PATTERN)));
+  });
+
   test("a second world using an alias of the same skill link dir does not make the link stray", async () => {
     const world = gwWorld();
     await accepted(world);

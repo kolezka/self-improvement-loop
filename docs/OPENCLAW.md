@@ -142,7 +142,9 @@ worlds:
 
 - `skills_link_dir`: an accepted skill is symlinked here instead of into the
   Claude config dir. Retire removes the link, `sil artifacts relink` repairs it,
-  and a real directory already at that path is refused. The dir should be one
+  and a real directory already at that path is refused. Worlds may share one
+  link dir: a link there that resolves into another world's skills is never
+  replaced on accept or removed on retire, the accept is refused instead. The dir should be one
   of the gateway's `skills.load.extraDirs`. The gateway skips a symlinked skill
   that resolves outside its root unless the real target is in
   `skills.load.allowSymlinkTargets`, which is what `install --enable` adds.

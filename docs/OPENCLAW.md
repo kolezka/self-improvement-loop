@@ -68,6 +68,15 @@ On top of the worker timer and the web service this writes:
   The worker service also runs it after each pass (`ExecStartPost`), so an
   accepted lesson reaches the agent within minutes.
 
+The web service writes its stdout to the web log, so `sil web` prints the
+token in the URL only when stdout is a terminal. Under a supervisor it prints
+the URL without the `#<token>` fragment and names the token file. `logs.tail`
+and the console log stream also blank a token-shaped URL fragment. Releases
+before this change printed the token into the web log, where any console
+reader (read-only gateway operators included) could see it. On an existing
+install, rotate it: delete `web-token` in the sil state dir and restart the web
+service.
+
 Every unit reads `EnvironmentFile=%h/.config/sil/env` (mode 600). Put
 `LITELLM_API_KEY` and `SIL_REDACTION_PATTERNS` there. A missing file fails the
 unit instead of running without a model key or without redaction.

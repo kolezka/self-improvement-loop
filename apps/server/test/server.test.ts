@@ -3,7 +3,7 @@
 // error mapping and static file serving together, the way a browser would.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listOps } from "@sil/ops";
@@ -77,13 +77,34 @@ describe("createServer host guard", () => {
     const lines: string[] = [];
     const orig = console.log;
     console.log = (msg?: unknown) => void lines.push(String(msg));
-    const wide = serve({ port: 0, host: "0.0.0.0" });
+    const wide = serve({ port: 0, host: "0.0.0.0", tty: true });
     console.log = orig;
     try {
       expect(lines.length).toBeGreaterThan(0);
       expect(lines.every((line) => line.includes("#"))).toBe(true);
     } finally {
       wide.stop(true);
+    }
+  });
+
+  test("serve never prints the token when stdout is not a terminal (a log file)", () => {
+    const lines: string[] = [];
+    const orig = console.log;
+    console.log = (msg?: unknown) => void lines.push(String(msg));
+    let wide: ReturnType<typeof serve> | undefined;
+    try {
+      wide = serve({ port: 0, host: "0.0.0.0", tty: false });
+    } finally {
+      console.log = orig;
+    }
+    try {
+      const token = readFileSync(join(process.env["SIL_STATE_DIR"]!, "web-token"), "utf8").trim();
+      expect(token.length).toBeGreaterThan(0);
+      for (const line of lines) expect(line).not.toContain(token);
+      expect(lines.some((line) => /^http:\/\/127\.0\.0\.1:\d+\/$/.test(line))).toBe(true);
+      expect(lines.some((line) => line.includes(join(process.env["SIL_STATE_DIR"]!, "web-token")))).toBe(true);
+    } finally {
+      wide?.stop(true);
     }
   });
 

@@ -7,7 +7,7 @@
 
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { fsx, LOG_NAMES, paths } from "@sil/core";
-import { tailLines } from "@sil/ops";
+import { redactLogLine, tailLines } from "@sil/ops";
 
 export interface LogStreamOptions {
   pollMs?: number;
@@ -66,7 +66,7 @@ function readRange(path: string, from: number, to: number): Buffer {
 }
 
 function sseLine(line: string): string {
-  return `event: line\ndata: ${JSON.stringify({ line })}\n\n`;
+  return `event: line\ndata: ${JSON.stringify({ line: redactLogLine(line) })}\n\n`;
 }
 
 function sseError(detail: string): string {

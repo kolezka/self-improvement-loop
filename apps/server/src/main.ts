@@ -7,6 +7,7 @@ import { handleLogStream, type LogStreamOptions } from "./log-stream.ts";
 import { buildRoutes, handleOp, handleOps } from "./routes.ts";
 import { serveStatic } from "./static.ts";
 import { loadOrCreateToken } from "./token.ts";
+import { paths } from "@sil/core";
 
 export interface CreateServerOptions {
   port: number;
@@ -92,6 +93,9 @@ export interface ServeOptions {
   host?: string;
   token?: boolean;
   allowedHosts?: readonly string[];
+  // Whether stdout is a terminal. Off a terminal (launchd or systemd log file)
+  // the token is not printed: anyone who can read the log could use it.
+  tty?: boolean;
 }
 
 /** The host to put in a URL for a given bind host: a wildcard bind has no
@@ -127,9 +131,11 @@ export function serve(opts: ServeOptions): Bun.Server<undefined> {
   const token = (opts.token ?? !isLoopbackHost(host)) ? loadOrCreateToken() : null;
   const server = createServer({ port: opts.port, host, token, allowedHosts: opts.allowedHosts });
   const port = server.port ?? opts.port;
-  const fragment = token ? `#${token}` : "";
+  const showToken = opts.tty ?? process.stdout.isTTY === true;
+  const fragment = token && showToken ? `#${token}` : "";
   const hosts = WILDCARD_HOSTS.has(host) ? [urlHost(host), ...privateAddresses()] : [urlHost(host)];
   for (const h of hosts) console.log(`http://${h}:${port}/${fragment}`);
+  if (token && !showToken) console.log(`token not printed (stdout is not a terminal): append #<token> from ${paths.webTokenFile()}`);
   return server;
 }
 

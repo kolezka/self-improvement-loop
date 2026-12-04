@@ -112,6 +112,23 @@ describe("GET /api/logs/stream", () => {
     }
   });
 
+  test("blanks a web token in a URL fragment, in the tail and in appended lines", async () => {
+    const sentinel = "NOTATOKENSENTINEL_abcdefghijklmnopqrstuvwxyz0123";
+    seedLog("web", `http://127.0.0.1:8766/#${sentinel}\n`);
+    const res = await fetch(`${base()}/api/logs/stream?name=web`, { headers: goodHeaders() });
+    const reader = res.body!.getReader();
+    try {
+      const initial = await readUntil(reader, "8766");
+      appendFileSync(paths.logFile("web"), `http://10.0.0.5:8766/#${sentinel}\nmarker-end\n`);
+      const all = initial + (await readUntil(reader, "marker-end"));
+      expect(all).not.toContain(sentinel);
+      expect(all).toContain('data: {"line":"http://127.0.0.1:8766/#<redacted>"}');
+      expect(all).toContain('data: {"line":"http://10.0.0.5:8766/#<redacted>"}');
+    } finally {
+      await reader.cancel();
+    }
+  });
+
   test("truncation restarts the tail from byte 0 with a reset event, no exception", async () => {
     const path = seedLog("worker", "old line one\nold line two\n");
     const res = await fetch(`${base()}/api/logs/stream?name=worker`, { headers: goodHeaders() });

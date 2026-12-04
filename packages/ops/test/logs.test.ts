@@ -119,4 +119,14 @@ describe("logs.tail op", () => {
     expect(result.size).toBe(Buffer.byteLength(content));
     expect(result.lines).toEqual(["l2", "l3"]);
   });
+  test("blanks a web token carried in a URL fragment (web log from an older release)", async () => {
+    const dir = join(tmp, "sil_state_dir", "logs");
+    mkdirSync(dir, { recursive: true });
+    const sentinel = "NOTATOKENSENTINEL_abcdefghijklmnopqrstuvwxyz0123";
+    writeFileSync(join(dir, "web.log"), [`http://127.0.0.1:8766/#${sentinel}`, "http://10.0.0.5:8766/#short", "plain line"].join("\n") + "\n");
+    const result = (await invoke("logs.tail", { name: "web", lines: 10 })) as { lines: string[] };
+    expect(result.lines.join("\n")).not.toContain(sentinel);
+    expect(result.lines[0]).toBe("http://127.0.0.1:8766/#<redacted>");
+    expect(result.lines.slice(1)).toEqual(["http://10.0.0.5:8766/#short", "plain line"]);
+  });
 });

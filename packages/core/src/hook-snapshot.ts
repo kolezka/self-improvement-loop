@@ -211,8 +211,11 @@ export function snapshotFromText(text: string | null, defaults: { defaultWorld: 
 }
 
 /** cwd is the repo itself, or under it. Malformed input is not-under, never
- * an exception: a bad path in an inbox lesson must not break delivery. */
+ * an exception: a bad path in an inbox lesson must not break delivery. An
+ * empty repo resolves to cwd itself, so it is never a match (same rule as
+ * ownerWorld). */
 export function cwdUnder(cwd: string, repo: string, realpath: (p: string) => string): boolean {
+  if (repo === "") return false;
   try {
     return isWithin(realpath(cwd), realpath(repo));
   } catch {

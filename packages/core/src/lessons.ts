@@ -114,7 +114,8 @@ export function selectLessons(
     const id = typeof raw["id"] === "string" ? raw["id"] : raw["id"] != null ? String(raw["id"]) : "";
     if (!id || delivered.has(id)) continue;
     const repo = raw["repo"];
-    if (typeof repo === "string" && repo && !cwdUnderRepo(repo)) continue;
+    // "" is a repo restriction too, not "no repo": cwdUnder never matches it.
+    if (typeof repo === "string" && !cwdUnderRepo(repo)) continue;
     chosen.push({ obj: raw as Lesson, path: candidate.path });
   }
 

@@ -210,6 +210,12 @@ describe("cwdUnder", () => {
     expect(cwdUnder("/a/bc", "/a/b", identity)).toBe(false);
   });
 
+  test("an empty repo is never a match, even when realpath maps it to cwd", () => {
+    const toCwd = (p: string): string => (p === "" ? "/a/b" : p);
+    expect(cwdUnder("/a/b", "", toCwd)).toBe(false);
+    expect(cwdUnder("/a/b", "/a/b", toCwd)).toBe(true);
+  });
+
   test("a realpath that throws is not-under, never an exception", () => {
     const boom = (): string => {
       throw new Error("no such path");

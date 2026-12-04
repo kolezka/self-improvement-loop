@@ -7,7 +7,8 @@ import { listLessons, listReflections, writeReflection } from "@sil/store";
 import type { ChatMessage } from "@sil/providers";
 import { closeState, readRecords } from "@sil/statedb";
 import { InvalidCriticOutput, buildMessages, installedArtifacts, parseAnswer, reflectSession } from "../src/index.ts";
-import { setSilDirs, restoreEnv, writeSampleTranscript } from "../../transcript/test/fixture.ts";
+import { sampleRecords, setSilDirs, restoreEnv, writeSampleTranscript, writeTranscript } from "../../transcript/test/fixture.ts";
+import { ALL_FAKE_VALUES, FAKE, SECRET_BLOB } from "../../core/test/secret-fixtures.ts";
 
 let tmpDir: string;
 let savedEnv: Record<string, string | undefined>;
@@ -384,6 +385,55 @@ describe("reflectSession never leaks secrets", () => {
     expect(serialized).not.toContain("LITELLM_API_KEY");
     expect(serialized).not.toContain(e.transcript_path);
     delete process.env["LITELLM_API_KEY"];
+  });
+});
+
+// --- credentials in the transcript never reach the model ---------------------
+
+describe("reflectSession redacts credentials on the real transport", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("no fake secret from the transcript reaches the request body", async () => {
+    const w = world();
+    // entry() writes the stock transcript; the secret one replaces it below.
+    const base = entry("sess-secret");
+    const cwd = base.cwd;
+    const records = sampleRecords("sess-secret");
+    // The user pastes a .env, a tool runs curl with a bearer header, and the
+    // tool result prints more tokens back.
+    (records[0]!["message"] as { content: unknown }).content = `Here is my env:\n${SECRET_BLOB}`;
+    const a0 = records[1]!["message"] as { content: { input?: Record<string, string> }[] };
+    a0.content[1]!.input!["command"] = `curl -H "Authorization: Bearer ${FAKE.bearer}" -H "x-api-key: ${FAKE.anthropic}" https://api.example.com`;
+    const u1 = records[2]!["message"] as { content: { content: { text: string }[] }[] };
+    u1.content[0]!.content[0]!.text = `${FAKE.akia}\n${FAKE.ghp}\n${FAKE.slack}\n${FAKE.jwt}`;
+    // The final assistant text echoes the whole blob; its 800 char cap keeps
+    // every line, where the 400 char prompt cap cuts the .env tail.
+    const a3 = records.at(-1)!["message"] as { content: { text: string }[] };
+    a3.content[0]!.text = `Found these in the env:\n${SECRET_BLOB}`;
+    const e = { ...base, transcript_path: writeTranscript(base.transcript_path, records) };
+
+    const bodies: string[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return new Response(JSON.stringify({ choices: [{ message: { content: goodAnswer() } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    // No `chat` override: the request goes through providers.chat.
+    await reflectSession(e, { cfg: cfg(w), world: w, llm: llm() });
+
+    expect(bodies.length).toBe(1);
+    const sent = bodies[0]!;
+    for (const v of ALL_FAKE_VALUES) expect(sent).not.toContain(v);
+    // The shape survives for the critic.
+    expect(sent).toContain("LITELLM_API_KEY=<redacted>");
+    expect(sent).toContain("Authorization: Bearer <redacted>");
+    expect(sent).toContain("-----BEGIN OPENSSH PRIVATE KEY-----<redacted>-----END OPENSSH PRIVATE KEY-----");
   });
 });
 

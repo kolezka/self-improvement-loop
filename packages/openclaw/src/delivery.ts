@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { dirname, join } from "node:path";
 import { fsx, paths, StateReadError, ValidationError, type World } from "@sil/core";
-import { listLessons, markDelivered } from "@sil/store";
+import { listLessonsStrict, markDelivered } from "@sil/store";
 import { DEFAULT_LESSON_LIMIT, fitRules, MAX_BLOCK_CHARS, renderBlock, rulesText } from "./workspace.ts";
 
 export interface DeliveryCache {
@@ -20,7 +20,9 @@ export function buildDeliveryCache(world: World, limit = DEFAULT_LESSON_LIMIT): 
   const rules = fitRules(world.name, rulesText(world), MAX_BLOCK_CHARS);
   const lessons: DeliveryCache["lessons"] = [];
   const lines: string[] = [];
-  const candidates = world.lessons?.delivery === "off" ? [] : listLessons(world.name).slice(0, limit);
+  // Strict: a tolerant read would turn one unreadable lesson into an empty
+  // list and overwrite a good cache with it.
+  const candidates = world.lessons?.delivery === "off" ? [] : listLessonsStrict(world.name).slice(0, limit);
   for (const { id, text } of candidates) {
     const next = `- ${text}`;
     if (renderBlock(world.name, rules, [...lines, next]).length > MAX_BLOCK_CHARS) break;

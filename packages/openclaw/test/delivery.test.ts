@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fsx, RULE_END, RULE_START, World } from "@sil/core";
+import { fsx, paths, RULE_END, RULE_START, StateReadError, World } from "@sil/core";
 import { listLessons, putLesson } from "@sil/store";
 import * as store from "@sil/store";
 import * as openclaw from "../src/index.ts";
@@ -64,6 +64,15 @@ test("marks a trimmed rules block instead of publishing more than the budget", (
   const rules = openclaw.buildDeliveryCache(world).rules;
   expect(rules).toEndWith("\n(rules trimmed by sil)");
   expect(rules.length).toBeLessThan(4000);
+});
+
+test("an unreadable lesson fails the write and keeps the last good cache", () => {
+  lesson("good");
+  const path = openclaw.writeDeliveryCache(world);
+  const before = readFileSync(path, "utf8");
+  writeFileSync(join(paths.inboxDir(world.name), "broken.json"), "{not json");
+  expect(() => openclaw.writeDeliveryCache(world)).toThrow(StateReadError);
+  expect(readFileSync(path, "utf8")).toBe(before);
 });
 
 test("building a cache neither spends deliveries nor writes a file", () => {

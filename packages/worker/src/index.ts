@@ -1,7 +1,7 @@
 // Background worker: reflect, curriculum, feedback, outline export. Runs
 // under a single-instance lock; a queue entry's failure never stops the run.
 
-import { closeSync, openSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   ConfigError,
@@ -22,7 +22,8 @@ import {
 import type { ChatFn } from "@sil/providers";
 import { InvalidCriticOutput, reflectSession } from "@sil/critic";
 import { compactUsageEvents, rebuild as rebuildScorecards, recordReflectRun, trimStreams } from "@sil/feedback";
-import { entryPath, listQueue, listQueueStrict, loadEntry, moveEntry, reflectedSessions, writeEntry, type Bucket } from "@sil/store";
+import { entryPath, listQueue, listQueueStrict, loadEntry, moveEntry, pendingGenerationState, reflectedSessions, writeEntry, type Bucket } from "@sil/store";
+import { withDirLock } from "@sil/nudges";
 import { readDoc, saveDoc } from "@sil/statedb";
 import { countToolUses } from "@sil/transcript";
 import { run as curriculumRun } from "@sil/curriculum";
@@ -213,22 +214,76 @@ export async function withLock<T>(fn: () => Promise<T> | T): Promise<T> {
 
 // --- queue helpers -------------------------------------------------------------
 
-/** Move an entry into a terminal bucket and reap its session dir. Unlike
- * `@sil/store`'s `moveEntry`, this also drops the session's working dir. */
-export function moveToTerminal(entry: QueueEntry, to: "done" | "failed", result: string): void {
-  moveEntry(entry, "pending", to, result);
-  reapSessionDir(entry.session_id);
+// The lock the Stop/SessionEnd hooks hold while they read-modify-write the
+// pending row (apps/hook/src/queue.ts sessionLock). Same path, so the worker's
+// compare-and-swap below cannot interleave with a hook's write.
+const SESSION_LOCK_DIR = "lock.lockdir";
+
+function withSessionLock<T>(sessionId: string, fn: () => T): T {
+  const dir = paths.sessionDir(sessionId);
+  mkdirSync(dir, { recursive: true });
+  return withDirLock(join(dir, SESSION_LOCK_DIR), fn);
 }
 
+/** Move the entry the worker read into a terminal bucket, as a
+ * compare-and-swap on its generation: a Stop that rewrote the pending row
+ * while the critic ran is newer work, so that row stays pending, with its
+ * session dir, and this returns false.
+ *
+ * `done` reaps the session dir. `failed` keeps it: for a DeepSeek Harness
+ * session it holds the only transcript copy, and `sil queue requeue` needs it
+ * to retry. reapStaleSessionDirs drops a failed session's dir once it has sat
+ * ABANDONED_AFTER_DAYS untouched, which is the retry window. */
+export function moveToTerminal(entry: QueueEntry, to: "done" | "failed", result: string): boolean {
+  const moved = withSessionLock(entry.session_id, () => {
+    if (pendingGenerationState(entry) === "changed") {
+      // A reflection written for the row as read covers only the work up to
+      // that read. The dedup check in reflectPending counts a reflection
+      // written at or after first_stop as covering the row, so move first_stop
+      // past now: the newer Stop's work gets its own reflection.
+      const current = to === "done" ? loadEntry("pending", entry.session_id) : null;
+      if (current !== null) writeEntry("pending", { ...current, first_stop: new Date(Date.now() + 1).toISOString() });
+      return false;
+    }
+    moveEntry(entry, "pending", to, result);
+    if (to === "done") reapSessionDir(entry.session_id);
+    return true;
+  });
+  if (!moved) log({ action: "finalize", session_id: entry.session_id, result: `superseded: pending row changed since it was read, left pending (not ${to})` });
+  return moved;
+}
+
+/** Write `next`, the worker's update of the pending row it read as `seen`.
+ * When a hook rewrote the row in between, only the worker's own fields
+ * (attempts, result) go onto the newer row, so the hook's Stop survives. */
+export function rewritePending(seen: QueueEntry, next: QueueEntry): void {
+  withSessionLock(seen.session_id, () => {
+    const current = pendingGenerationState(seen) === "changed" ? loadEntry("pending", seen.session_id) : null;
+    writeEntry("pending", current === null ? next : { ...current, attempts: next.attempts, result: next.result });
+  });
+}
+
+/** Empties the session dir. The dir and its lock stay, so a hook waiting on
+ * that lock still has a parent to create it in; reapStaleSessionDirs drops
+ * the empty dir later. Call with the session lock held. */
 export function reapSessionDir(sessionId: string): void {
   const dir = paths.sessionDir(sessionId);
-  if (!fsx.exists(dir)) return;
-  rmSync(dir, { recursive: true, force: true });
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (name !== SESSION_LOCK_DIR) rmSync(join(dir, name), { recursive: true, force: true });
+  }
   log({ action: "reap_session_dir", session_id: sessionId, result: "removed" });
 }
 
 /** Catch session dirs whose queue entry never closed (crash, manual
- * deletion). Bounded per run so a huge backlog cannot stall a worker pass. */
+ * deletion), emptied dirs of done sessions, and failed sessions' dirs past
+ * their retry window. Never a pending session's dir. Bounded per run so a
+ * huge backlog cannot stall a worker pass. */
 export function reapStaleSessionDirs(now: Date, maxAgeDays = ABANDONED_AFTER_DAYS, limit = 500): number {
   const root = join(paths.stateDir(), "sessions");
   let names: string[];
@@ -249,6 +304,9 @@ export function reapStaleSessionDirs(now: Date, maxAgeDays = ABANDONED_AFTER_DAY
       continue;
     }
     if (!st.isDirectory()) continue;
+    // A pending session still needs its dir (a kept transcript, the hook
+    // lock) however old it is.
+    if (fsx.exists(join(paths.queueDir("pending"), `${name}.json`))) continue;
     if (st.mtimeMs < cutoff) {
       rmSync(p, { recursive: true, force: true });
       removed += 1;
@@ -526,7 +584,7 @@ async function reflectPending(
         // operator fixes config survives, and the rest of this world's
         // entries are skipped above instead of repeating the same failure.
         const updated = { ...entry, result: `${CONFIG_ERROR_RESULT_PREFIX} ${reason}` };
-        writeEntry("pending", updated);
+        rewritePending(entry, updated);
         configBrokenWorlds.add(entry.world);
         summary.skipped.push(entry.session_id);
         log({ action: "reflect", session_id: entry.session_id, result: `config error, not retried: ${reason}` });
@@ -537,7 +595,7 @@ async function reflectPending(
         // Provider down: keep the session queued so the next run retries
         // once the operator fixes it.
         const updated = { ...entry, attempts: entry.attempts + 1, result: reason };
-        writeEntry("pending", updated);
+        rewritePending(entry, updated);
         summary.skipped.push(entry.session_id);
         log({ action: "reflect", session_id: entry.session_id, result: `retry later (${updated.attempts}/${MAX_ATTEMPTS}): ${reason}` });
         continue;

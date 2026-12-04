@@ -1,5 +1,6 @@
 // Reflection queue: one JSON file per session under queue/<bucket>/.
 
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fsx, paths, QueueEntry, type QueueEntry as QueueEntryT } from "@sil/core";
@@ -130,4 +131,25 @@ export function moveEntry(entry: QueueEntryT, from: Bucket, to: Bucket, result: 
   const dest = writeEntry(to, next);
   rmSync(entryPath(from, entry.session_id), { force: true });
   return dest;
+}
+
+/** The generation of a queue entry: a digest of its parsed, schema-ordered
+ * content. Every hook write changes it (stops, last_stop, tool_uses, ended),
+ * so it needs no stored counter and no change to the on-disk format. */
+export function entryGeneration(entry: QueueEntryT): string {
+  return createHash("sha256").update(JSON.stringify(QueueEntry.parse(entry))).digest("hex");
+}
+
+/** "same" when the pending row still has the generation of `seen`, "gone"
+ * when there is no pending row, "changed" when another writer replaced it
+ * (an unreadable row counts as changed: it is not the one that was read). */
+export function pendingGenerationState(seen: QueueEntryT): "same" | "gone" | "changed" {
+  let current: QueueEntryT | null;
+  try {
+    current = loadEntryStrict("pending", seen.session_id);
+  } catch {
+    return "changed";
+  }
+  if (current === null) return "gone";
+  return entryGeneration(current) === entryGeneration(seen) ? "same" : "changed";
 }

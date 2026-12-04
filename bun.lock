@@ -211,6 +211,7 @@
         "@sil/critic": "workspace:*",
         "@sil/curriculum": "workspace:*",
         "@sil/feedback": "workspace:*",
+        "@sil/nudges": "workspace:*",
         "@sil/providers": "workspace:*",
         "@sil/statedb": "workspace:*",
         "@sil/store": "workspace:*",

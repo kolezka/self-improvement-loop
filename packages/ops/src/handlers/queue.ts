@@ -2,7 +2,7 @@ import { fsx, ValidationError } from "@sil/core";
 import { SECRET_RE } from "@sil/curriculum";
 import { isHidden, listQueueStrict, listReflectionHeadsStrict, loadEntryStrict, loadQueueCleared, setQueueCleared, type Bucket } from "@sil/store";
 import { readEvidenceRecordsStrict } from "@sil/transcript";
-import type { ClearArgs, QueueListArgs, SessionArgs, WorldArgs } from "../args.ts";
+import type { ClearArgs, NoArgs, QueueListArgs, SessionArgs, WorldArgs } from "../args.ts";
 import { cfgWorld } from "../cfg-world.ts";
 import { deps } from "../deps.ts";
 import { spawnCli } from "../spawn.ts";

@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
-import { AliasSemanticConfig, Config, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
+import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
 import { closeState, openState, readRecords } from "@sil/statedb";
 import { entryPath, listQueue, loadEntry, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
@@ -1218,7 +1218,7 @@ describe("pending row retired to failed during the model call", () => {
     buildStore(storeFile, [], { omitEventColumns: ["event_zstd"] });
     let retired: { status: string } | null = null;
     const chat = async (): Promise<string> => {
-      retired = enqueueStoreSession(Config.parse({}), "main", entry.session_id, { env: { OPENCLAW_CONFIG_DIR: ocDir } });
+      retired = enqueueStoreSession(ConfigSchema.parse({}), "main", entry.session_id, { env: { OPENCLAW_CONFIG_DIR: ocDir } });
       return goodAnswer();
     };
 

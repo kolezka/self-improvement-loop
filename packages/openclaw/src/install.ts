@@ -8,6 +8,7 @@
 import { copyFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fsx, paths } from "@sil/core";
+import { deliveryCacheFile } from "./delivery.ts";
 import * as ocPaths from "./paths.ts";
 
 /** Config the plugin reads at load time. */
@@ -15,6 +16,10 @@ export interface PluginConfigFile {
   sil: string;
   world: string;
   state_dir: string;
+  agents: string[];
+  webPort: number;
+  tokenFile: string;
+  cacheFile: string;
 }
 
 export const PLUGIN_CONFIG_FILE = "sil-config.json";
@@ -77,6 +82,10 @@ export function installIntegration(opts: InstallOptions): InstallResult {
     sil: silCommand(),
     world: opts.world,
     state_dir: paths.stateDir(),
+    agents: [],
+    webPort: 8768,
+    tokenFile: paths.webTokenFile(),
+    cacheFile: deliveryCacheFile(opts.world),
   };
   const configPath = join(pluginDir, PLUGIN_CONFIG_FILE);
   fsx.writeJson(configPath, config);

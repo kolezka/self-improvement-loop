@@ -1,0 +1,15 @@
+import childProcess from "node:child_process";
+
+export function runSil(sil, args, warn) {
+  const describe = `sil ${args[0]} ${args[1]}`;
+  try {
+    const child = childProcess.spawn(sil, args, { detached: true, stdio: "ignore" });
+    child.on("error", (err) => warn(`${describe} could not start: ${err.message}`));
+    child.on("exit", (code, signal) => {
+      if (code !== 0) warn(`${describe} failed: ${signal ?? `exit ${code}`}`);
+    });
+    child.unref();
+  } catch (err) {
+    warn(`${describe} could not start: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}

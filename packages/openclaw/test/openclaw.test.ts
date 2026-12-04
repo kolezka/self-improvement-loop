@@ -298,12 +298,19 @@ describe("install", () => {
 
     expect(existsSync(join(result.plugin_dir, "openclaw.plugin.json"))).toBe(true);
     expect(existsSync(join(result.plugin_dir, "index.mjs"))).toBe(true);
+    for (const file of ["prompt.mjs", "proxy.mjs", "spawn.mjs"]) {
+      expect(existsSync(join(result.plugin_dir, file))).toBe(true);
+    }
     expect(existsSync(result.skill_file)).toBe(true);
 
-    const cfg = JSON.parse(readFileSync(join(result.plugin_dir, "sil-config.json"), "utf8")) as Record<string, string>;
+    const cfg = JSON.parse(readFileSync(join(result.plugin_dir, "sil-config.json"), "utf8")) as Record<string, unknown>;
     expect(cfg["world"]).toBe("default");
     expect(cfg["state_dir"]).toBe(paths.stateDir());
     expect(cfg["sil"]).toBe(join(REPO_ROOT, "scripts", "sil"));
+    expect(cfg["agents"]).toEqual([]);
+    expect(cfg["webPort"]).toBe(8768);
+    expect(cfg["tokenFile"]).toBe(paths.webTokenFile());
+    expect(cfg["cacheFile"]).toBe(join(paths.stateDir(), "openclaw", "delivery-default.json"));
     expect(result.enabled).toBe(false);
   });
 

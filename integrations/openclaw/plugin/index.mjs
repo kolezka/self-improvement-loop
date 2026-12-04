@@ -1,112 +1,97 @@
-// self-improvement-loop plugin for OpenClaw.
-//
-// Three jobs, all of them thin. The work happens in the sil CLI:
-//   session_start / gateway_start  ->  sil openclaw sync    (lessons in, workspace file)
-//   session_end                    ->  sil openclaw enqueue (session out, reflection queue)
-//   after_tool_call                ->  one usage event when a skill file is read
-//
-// Every handler is fire and forget. A slow or missing sil must never delay an
-// agent turn, so the CLI is spawned detached and nothing is awaited.
+import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { readDelivery } from "./prompt.mjs";
+import { makeRoute, PREFIX } from "./proxy.mjs";
+import { runSil } from "./spawn.mjs";
 
-import { spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+const id = "self-improvement-loop";
+const name = "Self-improvement loop";
+const description = "Queues finished sessions, delivers rules and lessons, and serves the loop console.";
+const CONFIG_FILE = new URL("./sil-config.json", import.meta.url);
+const SKILL_PATH = /(?:^|\/)skills\/([A-Za-z0-9][A-Za-z0-9._-]*)\/SKILL\.md$/;
+const SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/;
+const MAX_SEEN = 10000;
+let warnedMissingTab = false;
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const CONFIG_FILE = join(HERE, "sil-config.json");
-
-// A read of a skill file is how a skill gets used in OpenClaw: there is no
-// Skill tool, the agent just opens SKILL.md.
-const SKILL_PATH_RE = /(?:^|\/)skills\/([A-Za-z0-9][A-Za-z0-9._-]*)\/SKILL\.md$/;
-
-function readInstallConfig() {
+function loadSettings(api, warn) {
+  let installed = {};
   try {
-    const raw = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
-    return raw && typeof raw === "object" ? raw : {};
-  } catch {
-    return {};
+    installed = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
+    if (!installed || typeof installed !== "object" || Array.isArray(installed)) throw new Error("invalid config shape");
+  } catch (err) {
+    if (err?.code !== "ENOENT") warn(`sil install config could not be read: ${err?.code ?? "invalid config"}`);
+    installed = {};
   }
-}
-
-/** Install time config file, overridden by plugins.entries.<id>.config. */
-function resolveSettings(api) {
-  const file = readInstallConfig();
-  const user = api.pluginConfig ?? {};
+  const configured = { ...installed, ...api.pluginConfig };
+  const absolute = (key) => typeof configured[key] === "string" && isAbsolute(configured[key]) ? configured[key] : undefined;
   return {
-    sil: user.sil ?? file.sil ?? "sil",
-    world: user.world ?? file.world ?? "",
-    stateDir: user.stateDir ?? file.state_dir ?? "",
-    bootstrapFile: user.bootstrapFile ?? file.bootstrap_file ?? "",
-    sync: user.sync !== false,
-    reflect: user.reflect !== false,
+    sil: typeof configured.sil === "string" && configured.sil.trim() ? configured.sil : undefined,
+    world: typeof configured.world === "string" && configured.world.trim() ? configured.world : undefined,
+    agents: new Set(Array.isArray(configured.agents) ? configured.agents.filter((v) => typeof v === "string" && v.trim()) : []),
+    cacheFile: absolute("cacheFile"),
+    webPort: configured.webPort,
+    tokenFile: absolute("tokenFile"),
+    gatewayOrigin: configured.gatewayOrigin,
   };
 }
 
-function runSil(api, settings, args) {
-  const argv = settings.world ? [...args, "--world", settings.world] : args;
-  try {
-    const child = spawn(settings.sil, argv, { detached: true, stdio: "ignore" });
-    child.on("error", (err) => api.logger.warn(`sil ${argv[0]} ${argv[1]} failed: ${err.message}`));
-    child.unref();
-  } catch (err) {
-    api.logger.warn(`sil spawn failed: ${err instanceof Error ? err.message : String(err)}`);
+function register(api) {
+  const warn = (message) => api.logger?.warn(message);
+  const settings = loadSettings(api, warn);
+  const seen = new Set();
+  if (!settings.sil || !settings.world || settings.agents.size === 0) warn("sil hooks disabled: configure sil, world, and the agents allowlist");
+  else if (!settings.cacheFile) warn("sil prompt delivery disabled: configure cacheFile");
+
+  const allowed = (ctx) => settings.sil && settings.world && settings.agents.has(ctx?.agentId);
+  const protect = (hook, handler) => (event, ctx) => {
+    try {
+      if (allowed(ctx)) return handler(event, ctx);
+    } catch (err) {
+      warn(`sil ${hook} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  const enqueue = "session_end";
+  api.on(enqueue, protect(enqueue, (event, ctx) => {
+    const session = event?.sessionId;
+    if (typeof session !== "string" || !SESSION_ID.test(session)) return;
+    const args = ["openclaw", "enqueue", "--session", session, "--agent", ctx.agentId, "--ended"];
+    if (ctx.endedTranscript?.available === false) {
+      args.push("--unavailable", ctx.endedTranscript.reason || "transcript unavailable");
+    }
+    runSil(settings.sil, args, warn);
+  }));
+
+  const usage = "after_tool_call";
+  api.on(usage, protect(usage, (event, ctx) => {
+    if (event?.error || event?.toolName !== "read" || typeof event.params?.path !== "string") return;
+    const skill = SKILL_PATH.exec(event.params.path)?.[1];
+    const session = ctx.sessionId ?? ctx.sessionKey;
+    if (!skill || typeof session !== "string" || !session.trim()) return;
+    runSil(settings.sil, ["openclaw", "usage", "--world", settings.world, "--session", session, "--skill", skill], warn);
+  }));
+
+  const prompt = "before_prompt_build";
+  api.on(prompt, protect(prompt, (event, ctx) => {
+    if (!settings.cacheFile) return;
+    const { lessonIds, ...contribution } = readDelivery(settings.cacheFile, warn, settings.world);
+    const session = ctx.sessionId ?? event?.sessionId;
+    if (typeof session === "string" && SESSION_ID.test(session) && lessonIds.length > 0 && !seen.has(session)) {
+      seen.add(session);
+      if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value);
+      runSil(settings.sil, ["openclaw", "delivered", "--world", settings.world, "--session", session, "--lessons", lessonIds.join(",")], warn);
+    }
+    if (contribution.appendSystemContext || contribution.prependContext) return contribution;
+  }));
+
+  api.registerHttpRoute({ path: PREFIX, match: "prefix", auth: "gateway", handler: makeRoute(settings, warn) });
+  const controls = api.session?.controls;
+  if (typeof controls?.registerControlUiDescriptor === "function") {
+    controls.registerControlUiDescriptor({ surface: "tab", id: "loop", label: "Self-improvement", slug: "self-improvement", group: "control", requiredScopes: ["operator.read"], path: `${PREFIX}/` });
+  } else if (!warnedMissingTab) {
+    warnedMissingTab = true;
+    warn("sil Control UI tab skipped: registerControlUiDescriptor is unavailable");
   }
 }
 
-function appendUsageEvent(api, settings, event) {
-  if (!settings.stateDir) return;
-  const path = join(settings.stateDir, "usage", "events.jsonl");
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    appendFileSync(path, `${JSON.stringify(event)}\n`, "utf8");
-  } catch (err) {
-    api.logger.warn(`usage event write failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
-export default function register(api) {
-  const settings = resolveSettings(api);
-
-  // session_start only fires on a new session (/new, /reset, auto-reset), so
-  // `sil openclaw scan` stays the safety net for everything else.
-  if (settings.sync) {
-    const sync = () => {
-      const args = ["openclaw", "sync"];
-      if (settings.bootstrapFile) args.push("--file", settings.bootstrapFile);
-      runSil(api, settings, args);
-    };
-    api.on("session_start", sync);
-    api.on("gateway_start", sync);
-  }
-
-  if (settings.reflect) {
-    api.on("session_end", (event, ctx) => {
-      const sessionId = event?.sessionId;
-      if (!sessionId) return;
-      const args = ["openclaw", "enqueue", "--session", String(sessionId), "--ended"];
-      if (ctx?.agentId) args.push("--agent", String(ctx.agentId));
-      runSil(api, settings, args);
-    });
-  }
-
-  api.on("after_tool_call", (event, ctx) => {
-    if (event?.error) return;
-    if (event?.toolName !== "read") return;
-    const path = event?.params?.path;
-    if (typeof path !== "string") return;
-    const match = SKILL_PATH_RE.exec(path);
-    if (!match) return;
-
-    // No params beyond the skill name: tool params are free text and can carry
-    // anything the agent was working on.
-    appendUsageEvent(api, settings, {
-      ts: new Date().toISOString(),
-      session_id: ctx?.sessionKey ?? "",
-      world: settings.world || "default",
-      kind: "skill",
-      ref: `skill:${match[1]}`,
-      detail: {},
-    });
-  });
-}
+// Plain definePluginEntry shape; gateway loading still needs a host check.
+export default { id, name, description, register };

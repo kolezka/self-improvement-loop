@@ -6,7 +6,7 @@ import type { Database } from "bun:sqlite";
 import { renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fsx, paths, SKIPPED_COLD_ARCHIVED } from "@sil/core";
-import { readSessionEvents, sessionSource, type StoreWindow } from "./store.ts";
+import { readSessionEvents, sessionSource, TranscriptDecodeError, type StoreWindow } from "./store.ts";
 
 export const SKIPPED_NO_EVENTS = "no transcript events in the store";
 
@@ -22,7 +22,7 @@ export function materializeSession(db: Database, agentId: string, window: StoreW
   if (source.kind === "cold-archived") return { skipped: SKIPPED_COLD_ARCHIVED };
   if (source.kind === "missing") return { skipped: SKIPPED_NO_EVENTS };
   if (window.transcript_updated_at === null) {
-    throw new Error(`OpenClaw session ${sessionId} has no transcript_updated_at`);
+    throw new TranscriptDecodeError(sessionId, 0, "session window has no transcript_updated_at");
   }
 
   // Decode everything before touching the file: a bad row must not leave a
@@ -33,11 +33,13 @@ export function materializeSession(db: Database, agentId: string, window: StoreW
     if (cwd === null && event["type"] === "session" && typeof event["cwd"] === "string" && event["cwd"] !== "") cwd = event["cwd"];
     lines.push(JSON.stringify(event));
   }
-  if (cwd === null) throw new Error(`OpenClaw session ${sessionId} has no session header with a cwd`);
+  if (cwd === null) throw new TranscriptDecodeError(sessionId, 0, "no session header with a cwd");
 
   const file = materializedFile(agentId, sessionId);
   fsx.ensureDir(join(file, ".."));
-  const tmp = `${file}.tmp`;
+  // Per process: scan and session_end can materialize the same session at
+  // once, and a shared temp name lets one rename the other's half written file.
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
     writeFileSync(tmp, `${lines.join("\n")}\n`, "utf8");
     const at = new Date(window.transcript_updated_at);

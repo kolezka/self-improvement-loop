@@ -8,7 +8,7 @@ import { loadEntry } from "@sil/store";
 import { evidencePack, isOpenclawRecord } from "@sil/transcript";
 import { materializedFile, materializeSession } from "../src/materialize.ts";
 import { enqueueStoreSession, scanStore } from "../src/queue.ts";
-import { agentStoreFile, openStore, type StoreWindow } from "../src/store.ts";
+import { agentStoreFile, openStore, TranscriptDecodeError, type StoreWindow } from "../src/store.ts";
 import { appendEvents, buildStore, sampleEvents, type FixtureSession } from "./fixtures/store.ts";
 
 const AGENT = "software-factory";
@@ -121,6 +121,7 @@ describe("materialize", () => {
   test("a session without a cwd header fails loud", () => {
     const file = store(AGENT, [session("s1", { events: [{ type: "message", message: { role: "user", content: "hi" } }] })]);
     const db = open(file);
+    expect(() => materializeSession(db, AGENT, windowOf(db, "s1"))).toThrow(TranscriptDecodeError);
     expect(() => materializeSession(db, AGENT, windowOf(db, "s1"))).toThrow(/s1.*cwd/);
   });
 });
@@ -185,6 +186,42 @@ describe("enqueue store sessions", () => {
     expect(result.status).toBe("failed");
     expect(loadEntry("failed", "s1")?.result).toContain("s1#1");
     expect(loadEntry("pending", "s1")).toBeNull();
+  });
+
+  test("a headerless session lands in failed and the scan goes on to the next one", () => {
+    store(AGENT, [
+      session("good", { updatedAt: Date.now() - 2000 }),
+      session("headless", { events: [{ type: "message", message: { role: "user", content: "hi" } }], updatedAt: Date.now() - 1000 }),
+    ]);
+    const results = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    expect(Object.fromEntries(results.map((r) => [r.session_id, r.status]))).toEqual({ good: "queued", headless: "failed" });
+    expect(loadEntry("failed", "headless")?.result).toContain("cwd");
+    expect(loadEntry("pending", "good")).not.toBeNull();
+  });
+
+  test("a rescan of an unchanged session leaves its pending entry alone", () => {
+    store(AGENT, [session("s1", { updatedAt: Date.now() - 60_000 })]);
+    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const before = loadEntry("pending", "s1");
+    const again = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    expect(again.map((r) => [r.status, r.reason])).toEqual([["skipped", "unchanged since queued"]]);
+    expect(loadEntry("pending", "s1")).toEqual(before);
+  });
+
+  test("a rescan after new events refreshes the entry", () => {
+    const file = store(AGENT, [session("s1", { updatedAt: Date.now() - 60_000 })]);
+    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const before = loadEntry("pending", "s1")!;
+    appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
+    const again = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    expect(again[0]!.status).toBe("updated");
+    expect(loadEntry("pending", "s1")!.stops).toBe(before.stops + 1);
+  });
+
+  test("a window the store closed is queued as ended", () => {
+    store(AGENT, [session("s1", { endedAt: Date.now() - 1000, updatedAt: Date.now() - 2000 })]);
+    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    expect(loadEntry("pending", "s1")?.ended).toBe(true);
   });
 
   test("scan only queues allowlisted agents", () => {

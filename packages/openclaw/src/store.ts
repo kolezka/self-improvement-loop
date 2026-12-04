@@ -46,12 +46,17 @@ export type SessionSource = { kind: "events" } | { kind: "cold-archived" } | { k
 
 const REQUIRED: Record<string, string[]> = {
   transcript_events: ["session_id", "seq", "event_json", "event_zstd"],
-  session_windows: ["session_id", "session_key", "ended_at", "status", "transcript_updated_at"],
+  session_windows: ["session_id", "session_key", "started_at", "ended_at", "status", "transcript_updated_at"],
   session_transcript_active_events: ["session_id", "active_position", "event_seq"],
   session_transcript_cold_archives: ["session_id"],
 };
 
+const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** The agent id becomes a path component, so anything that could leave the
+ * agents dir is refused before a path is built. */
 export function agentStoreFile(agentId: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (!AGENT_ID.test(agentId) || agentId.includes("..")) throw new Error(`invalid OpenClaw agent id ${JSON.stringify(agentId)}`);
   return join(ocPaths.agentsDir(env), agentId, "agent", "openclaw-agent.sqlite");
 }
 

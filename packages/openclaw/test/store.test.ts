@@ -101,6 +101,28 @@ describe("store reader", () => {
     expect(err.message).toContain("event_zstd");
   });
 
+  test("fails loud when session_windows lacks started_at, which both readers select", () => {
+    buildStore(file, [session()]);
+    const rw = new Database(file);
+    rw.run("ALTER TABLE session_windows DROP COLUMN started_at");
+    rw.close();
+    let caught: unknown = null;
+    try {
+      checkSchema(open());
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(TranscriptSchemaError);
+    expect((caught as TranscriptSchemaError).column).toBe("started_at");
+  });
+
+  test("an agent id that could leave the agents dir is refused", () => {
+    for (const bad of ["../other", "a/b", "..", ".hidden", "", "a\\b"]) {
+      expect(() => agentStoreFile(bad, {})).toThrow(/invalid OpenClaw agent id/);
+    }
+    expect(agentStoreFile("software-factory", { OPENCLAW_CONFIG_DIR: "/oc" })).toBe("/oc/agents/software-factory/agent/openclaw-agent.sqlite");
+  });
+
   test("fails loud on an undecodable row", () => {
     buildStore(file, [session({ zstd: true })]);
     const rw = new Database(file);

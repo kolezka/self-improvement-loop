@@ -61,6 +61,13 @@ export function enqueueSession(cfg: Config, session: OpenclawSession, opts: Enqu
 
   const now = fsx.nowIso();
   const existing = loadEntry("pending", session.session_id);
+  // A rewrite tells the worker there is newer work, so a scan of a session
+  // that has not changed must leave the entry alone: rewriting it while the
+  // worker reflects would make the worker reflect the same evidence again.
+  const newlyEnded = opts.ended === true && existing?.ended !== true;
+  if (existing && !newlyEnded && session.mtime_ms <= Date.parse(existing.last_stop)) {
+    return { session_id: session.session_id, status: "skipped", world, reason: "unchanged since queued" };
+  }
   const entry: QueueEntry = {
     session_id: session.session_id,
     transcript_path: session.file,
@@ -160,7 +167,9 @@ function enqueueWindow(cfg: Config, db: Database, agentId: string, window: Store
   return enqueueSession(
     cfg,
     { agent_id: agentId, session_id: sessionId, file: out.file, cwd: out.cwd, mtime_ms: out.mtime_ms },
-    { ended: opts.ended, world: opts.world },
+    // A window the store already closed is over, whether or not the plugin
+    // saw its session_end.
+    { ended: opts.ended === true || window.ended_at !== null, world: opts.world },
   );
 }
 

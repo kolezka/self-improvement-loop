@@ -49,6 +49,9 @@ export interface RunSummary {
   // the client cannot trust every value to be a full report either.
   curriculum: Record<string, unknown>;
   duration_s: number;
+  // Session id to the reason, for entries failed because their worker state
+  // could not be read. Absent when there were none, and on older statuses.
+  errors?: Record<string, string>;
 }
 
 export interface WorkerStatusData {

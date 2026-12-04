@@ -20,3 +20,9 @@
 .sil-primary { border-color: #2e7d32; color: #2e7d32; }
 .sil-danger { border-color: #c0392b; color: #c0392b; }
 .sil-note { font-size: 0.85em; opacity: 0.75; }
+.sil-tools { margin-top: 0; }
+.sil-row[data-proposal="refine"] .sil-meta, .sil-row[data-proposal="retire-candidate"] .sil-meta { color: #b9770e; opacity: 1; }
+.sil-stats { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 8px 0 0; font-size: 0.9em; }
+.sil-stats dt { opacity: 0.7; }
+.sil-stats dd { margin: 0; font-variant-numeric: tabular-nums; }
+.sil-input { flex: 1; min-width: 200px; width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: transparent; color: inherit; font: inherit; }

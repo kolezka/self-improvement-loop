@@ -169,7 +169,38 @@ Run `sil web --token` on the gateway host. The scheduled web service uses
 `tokenFile` is not set or the file cannot be read, the action fails without
 contacting `sil web`. Errors from `sil web` appear in the page.
 
-Use standalone `sil web` for review tasks other than staged skill review.
+### Skills and rules
+
+**Pages > Skills and rules** lists every artifact the loop serves to the
+agent, with the scorecard the worker keeps for each one: uses in the last 30
+days, the critic's helpful and misfired verdicts on the agent's sessions, human
+votes, how often the failure came back, and the failure rate before promotion,
+since promotion and since the last revision. From those numbers the scorecard
+proposes `keep`, `refine` or `retire-candidate` with a reason. Flagged rows
+come first.
+
+For a live artifact the page can:
+
+- record your own good or bad vote, with a note;
+- draft a refine proposal, optionally with an instruction for the drafter;
+- stage its retirement.
+
+Refine and retire only stage a proposal. It then waits on the Self-improvement
+page like any other, and nothing changes until someone accepts it there.
+**Rebuild scores** recomputes the scorecards now instead of after the next
+worker pass.
+
+| Session action | Required scope | sil operation |
+| --- | --- | --- |
+| `artifacts.list` | `operator.read` | `router.inventory` |
+| `artifacts.preview` | `operator.read` | `artifacts.preview` |
+| `artifacts.vote` | `operator.write` | `feedback.add` |
+| `artifacts.refine` | `operator.write` | `artifacts.refine` |
+| `artifacts.retire` | `operator.write` | `router.retire` (the plugin adds `confirm: true` after the page's confirm dialog) |
+| `artifacts.rebuild` | `operator.write` | `artifacts.rebuild` |
+
+Use standalone `sil web` for the remaining console views (reflections, queue,
+logs, models).
 
 ## Redaction
 

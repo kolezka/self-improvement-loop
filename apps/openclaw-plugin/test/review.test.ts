@@ -38,9 +38,16 @@ const cases = [
   { id: "review.diff", path: "/api/review/diff", payload: { pattern }, method: "GET", scope: "operator.read" },
   { id: "review.accept", path: "/api/skill/accept", payload: { pattern, reviewed_state }, method: "POST", scope: "operator.write" },
   { id: "review.reject", path: "/api/skill/reject", payload: { pattern }, method: "POST", scope: "operator.write" },
+  { id: "artifacts.list", path: "/api/router/inventory", payload: {}, method: "GET", scope: "operator.read" },
+  { id: "artifacts.preview", path: "/api/artifacts/preview", payload: { pattern }, method: "GET", scope: "operator.read" },
+  { id: "artifacts.refine", path: "/api/artifacts/refine", payload: { pattern, instruction: "shorter" }, method: "POST", scope: "operator.write" },
+  { id: "artifacts.retire", path: "/api/router/retire", payload: { pattern }, method: "POST", scope: "operator.write", fixed: { confirm: true } },
+  { id: "artifacts.vote", path: "/api/feedback/add", payload: { ref: "skill:verify-output", vote: "bad", note: "fired late" }, method: "POST", scope: "operator.write" },
+  { id: "artifacts.rebuild", path: "/api/artifacts/rebuild", payload: {}, method: "POST", scope: "operator.write" },
 ] as const;
 
-test.each([...cases])("$id forwards the $method request and requires $scope", async ({ id, path, payload, method, scope }) => {
+test.each([...cases])("$id forwards the $method request and requires $scope", async (entry) => {
+  const { id, path, payload, method, scope } = entry;
   writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
   const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
     const url = new URL(request.url);
@@ -59,7 +66,7 @@ test.each([...cases])("$id forwards the $method request and requires $scope", as
     const action = actions.get(id)!;
     expect([...actions.keys()]).toEqual(cases.map((entry) => entry.id));
     expect(action.requiredScopes).toEqual([scope]);
-    const args = { ...payload, world: "demo" };
+    const args = { ...payload, ...("fixed" in entry ? entry.fixed : {}), world: "demo" };
     expect(await action.handler({ payload })).toEqual({ ok: true, result: {
       method, path,
       query: method === "GET" ? args : {},
@@ -107,6 +114,17 @@ test.each([
     const result = await actions.get("review.queue")!.handler({});
     expect(requests).toBe(0);
     expect(result).toEqual({ ok: false, error });
+  } finally {
+    await upstream.stop(true);
+  }
+});
+
+test("retire always sends confirm: true and the payload cannot turn it off", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => Response.json(await request.json()) });
+  try {
+    const action = register(upstream.port!).get("artifacts.retire")!;
+    expect(await action.handler({ payload: { pattern, confirm: false } })).toEqual({ ok: true, result: { pattern, confirm: true, world: "demo" } });
   } finally {
     await upstream.stop(true);
   }

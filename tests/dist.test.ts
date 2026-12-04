@@ -52,22 +52,31 @@ describe.skipIf(!built)("dist/", () => {
       session: { controls: { registerSessionAction: ({ id }) => { actions.push(id); } } },
     });
     expect(hooks.sort()).toEqual(["after_tool_call", "before_prompt_build", "session_end"]);
-    expect(actions.sort()).toEqual(["review.accept", "review.detail", "review.diff", "review.queue", "review.reject"]);
-    let page: { id: string; label: string } | undefined;
-    let nav: { page: { id: string }; label: string } | undefined;
+    expect(actions.sort()).toEqual([
+      "artifacts.list", "artifacts.preview", "artifacts.rebuild", "artifacts.refine", "artifacts.retire", "artifacts.vote",
+      "review.accept", "review.detail", "review.diff", "review.queue", "review.reject",
+    ]);
+    const pages: { id: string; label: string }[] = [];
+    const navs: { page: { id: string }; label: string }[] = [];
     const dispose = ui.activate({
       pluginId: manifest.id,
       request: async () => { throw new Error("unexpected request during registration"); },
       connection: { connected: false, canWrite: false },
       subscribe: () => () => {},
       ui: {
-        registerPage: (value) => { page = value; return () => {}; },
-        registerNavigation: (value) => { nav = value; return () => {}; },
+        registerPage: (value) => { pages.push(value); return () => {}; },
+        registerNavigation: (value) => { navs.push(value); return () => {}; },
       },
     });
     try {
-      expect(page).toMatchObject({ label: "Self-improvement", mount: expect.any(Function) });
-      expect(nav).toMatchObject({ label: "Self-improvement", page: { id: page!.id } });
+      expect(pages).toMatchObject([
+        { id: "review", label: "Self-improvement", mount: expect.any(Function) },
+        { id: "artifacts", label: "Self-improvement artifacts", mount: expect.any(Function) },
+      ]);
+      expect(navs).toMatchObject([
+        { label: "Self-improvement", page: { id: "review" } },
+        { label: "Skills and rules", page: { id: "artifacts" } },
+      ]);
     } finally {
       dispose();
     }

@@ -252,16 +252,24 @@ test("worker.status is readable with operator.read and counts only this gateway'
     ? Response.json({
         pending: [{ session_id: "a", world: "demo" }, { session_id: "b", world: "other" }, { session_id: "c", world: "other" }],
         done: [{ session_id: "d", world: "demo" }, { session_id: "e", world: "other" }],
-        failed: [{ session_id: "f", world: "other" }], hidden: { done: 0, failed: 0 }, cleared: { done: null, failed: null },
+        failed: [{ session_id: "f", world: "other" }, { session_id: "g", world: "demo" }], hidden: { done: 4, failed: 0 }, cleared: { done: null, failed: null },
       })
-    : Response.json({ lock_held: true, lock_pid: 42, pending: 3, done: 9, failed: 1, last_run: "t", last_summary: { reflected: 5, curriculum: { other: {} } }, last_curriculum: { other: "t1", demo: "t2" } }));
+    : Response.json({
+        lock_held: true, lock_pid: 42, pending: 3, done: 9, failed: 1, last_run: "t",
+        last_summary: {
+          reflected: ["d", "e"], failed: ["f", "g"], skipped: ["a", "b"], counts: { reflected: 2, failed: 2, skipped: 2 },
+          curriculum: { other: { x: 1 }, demo: { y: 2 } }, duration_s: 7, errors: { f: "other world reason", g: "own reason" },
+        },
+        last_curriculum: { other: "t1", demo: "t2" },
+      }));
   try {
     const actions = register(up.port);
     const result = await call(actions, "sil.get", { path: "api/worker/status", query: {} });
     expect(result.ok).toBe(true);
     expect(JSON.parse(result.result!.body)).toEqual({
-      lock_held: true, lock_pid: 42, pending: 1, done: 1, failed: 0,
-      last_run: "t", last_summary: null, last_curriculum: { demo: "t2" },
+      lock_held: true, lock_pid: 42, pending: 1, done: 5, failed: 1, last_run: "t",
+      last_summary: { reflected: ["d"], failed: ["g"], skipped: ["a"], curriculum: { demo: { y: 2 } }, duration_s: 7, errors: { g: "own reason" } },
+      last_curriculum: { demo: "t2" },
     });
   } finally {
     await up.server.stop(true);

@@ -324,7 +324,7 @@
     </li>
   </ol>
   <div class="loopband__return">
-    <span>{@render statValue(lessons)} lessons queued for your next session</span>
+    <span>{@render statValue(lessons)} {lessons.status === "ok" && lessons.value === 1 ? "lesson" : "lessons"} queued for your next session</span>
   </div>
 </section>
 

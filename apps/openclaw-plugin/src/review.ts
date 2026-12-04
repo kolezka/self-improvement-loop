@@ -246,8 +246,10 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
   }
 
   /** worker.status in the shape the console reads, held to this world: queue
-   * counts are this world's, last_curriculum keeps only this world, and
-   * last_summary (a run over every world) is withheld. */
+   * counts are this world's (rows shown plus rows past the cap), and the last
+   * run summary keeps only this world's session ids, curriculum entry and
+   * errors. The summary's totals cover every world, so they are dropped and
+   * the console falls back to the filtered samples. */
   async function workerStatusOf(body: string, world: string): Promise<string> {
     const status = parseReply("worker.status", body);
     const lockHeld = field(status, "lock_held");
@@ -262,19 +264,53 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
     const queue = await get("api/queue/list", { world });
     if (!queue.ok) throw new Error(`sil web queue.list failed (${queue.status})`);
     const lists = parseReply("queue.list", queue.body);
-    const count = (bucket: string) => ofWorld("queue.list", field(lists, bucket), world, "world").length;
+    const rows = (bucket: string) => ofWorld("queue.list", field(lists, bucket), world, "world");
+    const hidden = (bucket: string) => {
+      const n = field(lists, "hidden", bucket);
+      if (typeof n !== "number") throw new Error("sil web queue.list did not return hidden counts");
+      return n;
+    };
+    const ids = new Set<unknown>(["pending", "done", "failed"].flatMap((b) => rows(b).map((r) => field(r, "session_id"))));
     const own = (curriculum as Record<string, unknown>)[world];
     return JSON.stringify({
       lock_held: lockHeld,
       lock_pid: lockPid,
-      pending: count("pending"),
-      done: count("done"),
-      failed: count("failed"),
+      pending: rows("pending").length,
+      done: rows("done").length + hidden("done"),
+      failed: rows("failed").length + hidden("failed"),
       last_run: lastRun,
-      last_summary: null,
+      last_summary: summaryOf(field(status, "last_summary"), world, ids),
       last_curriculum: typeof own === "string" ? { [world]: own } : {},
     });
   }
 
   return { call };
+}
+
+/** The worker's last run summary cut down to one world's sessions. */
+function summaryOf(summary: unknown, world: string, ids: Set<unknown>): unknown {
+  if (summary === null || summary === undefined) return null;
+  const pick = (key: string): string[] => {
+    const list = field(summary, key);
+    if (!Array.isArray(list)) throw new Error(`sil web worker.status last_summary.${key} is not a list`);
+    return list.filter((id) => ids.has(id));
+  };
+  const duration = field(summary, "duration_s");
+  const curriculum = field(summary, "curriculum");
+  if (typeof duration !== "number" || curriculum === null || typeof curriculum !== "object" || Array.isArray(curriculum)) {
+    throw new Error("sil web worker.status last_summary did not return the expected fields");
+  }
+  const out: Record<string, unknown> = {
+    reflected: pick("reflected"),
+    failed: pick("failed"),
+    skipped: pick("skipped"),
+    curriculum: Object.hasOwn(curriculum, world) ? { [world]: (curriculum as Record<string, unknown>)[world] } : {},
+    duration_s: duration,
+  };
+  const errors = field(summary, "errors");
+  if (errors !== undefined) {
+    if (errors === null || typeof errors !== "object" || Array.isArray(errors)) throw new Error("sil web worker.status last_summary.errors is not an object");
+    out.errors = Object.fromEntries(Object.entries(errors).filter(([id]) => ids.has(id)));
+  }
+  return out;
 }

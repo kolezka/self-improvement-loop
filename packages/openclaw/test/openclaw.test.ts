@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Config, fsx, paths, RULE_END, RULE_START, SKIPPED_BELOW_MIN_TOOL_USES, World } from "@sil/core";
@@ -345,14 +345,20 @@ describe("install", () => {
     expect(existsSync(`${ocPaths.configFile()}.sil-bak`)).toBe(true);
   });
 
-  test("--enable stores the plugin settings in openclaw.json so a plugin reinstall keeps them", () => {
-    writeOpenclawConfig({ plugins: { entries: { "self-improvement-loop": { enabled: true, config: { extra: "kept" } } } } });
+  test("--enable stores only schema keys in openclaw.json so a plugin reinstall keeps them and the gateway accepts them", () => {
+    // Legacy keys from the AGENTS.md era: the manifest schema has
+    // additionalProperties false, so the gateway rejects any of them.
+    const legacy = { extra: "dropped", reflect: true, sync: true, bootstrapFile: "AGENTS.md", stateDir: "/old" };
+    writeOpenclawConfig({ plugins: { entries: { "self-improvement-loop": { enabled: true, config: { ...legacy, agents: ["old"] } } } } });
     installIntegration({ world: "default", workspace: join(tmp, "ws"), enable: true, agents: ["main"], webPort: 8766 });
 
     const cfg = JSON.parse(readFileSync(ocPaths.configFile(), "utf8")) as Record<string, Record<string, Record<string, Record<string, unknown>>>>;
     const entry = cfg["plugins"]!["entries"]!["self-improvement-loop"]!;
+    const manifest = JSON.parse(readFileSync(join(REPO_ROOT, "apps", "openclaw-plugin", "openclaw.plugin.json"), "utf8")) as {
+      configSchema: { properties: Record<string, unknown> };
+    };
+    for (const key of Object.keys(entry["config"] as Record<string, unknown>)) expect(Object.keys(manifest.configSchema.properties)).toContain(key);
     expect(entry["config"]).toEqual({
-      extra: "kept",
       sil: join(REPO_ROOT, "scripts", "sil"),
       world: "default",
       agents: ["main"],
@@ -362,6 +368,46 @@ describe("install", () => {
     });
     expect(entry["hooks"]).toEqual({ allowConversationAccess: true });
     expect(existsSync(`${ocPaths.configFile()}.sil-bak`)).toBe(true);
+  });
+
+  test("--enable keeps a 0600 openclaw.json and its backup at 0600", () => {
+    writeOpenclawConfig({ secret: "NOTASECRET" });
+    chmodSync(ocPaths.configFile(), 0o600);
+    installIntegration({ world: "default", workspace: join(tmp, "ws"), enable: true });
+    expect(pluginEnabled()).toBe(true);
+    expect(statSync(ocPaths.configFile()).mode & 0o777).toBe(0o600);
+    expect(statSync(`${ocPaths.configFile()}.sil-bak`).mode & 0o777).toBe(0o600);
+  });
+
+  test("a second install keeps the first backup, the config from before sil", () => {
+    writeOpenclawConfig({ plugins: { entries: { other: { enabled: true } } } });
+    const original = readFileSync(ocPaths.configFile(), "utf8");
+    installIntegration({ world: "default", workspace: join(tmp, "ws"), enable: true, agents: ["a"] });
+    installIntegration({ world: "default", workspace: join(tmp, "ws"), enable: true, agents: ["b"] });
+    expect(readFileSync(`${ocPaths.configFile()}.sil-bak`, "utf8")).toBe(original);
+  });
+
+  test("a failed openclaw.json write leaves no plugin copy behind", () => {
+    writeOpenclawConfig({});
+    const extensions = join(ocDir, "extensions");
+    mkdirSync(extensions, { recursive: true });
+    chmodSync(ocDir, 0o555);
+    try {
+      expect(() => installIntegration({ world: "default", workspace: join(tmp, "ws"), enable: true })).toThrow();
+    } finally {
+      chmodSync(ocDir, 0o755);
+    }
+    expect(readdirSync(extensions)).toEqual([]);
+    expect(pluginEnabled()).toBe(false);
+  });
+
+  test("the installed skill describes the cache deployment, not the legacy sync path", () => {
+    const result = installIntegration({ world: "default", workspace: join(tmp, "ws") });
+    const skill = readFileSync(result.skill_file, "utf8");
+    expect(skill).not.toContain("openclaw sync");
+    expect(skill).not.toContain("AGENTS.md");
+    for (const line of skill.split("\n").filter((l) => l.includes("openclaw scan"))) expect(line).toContain("--agents");
+    expect(skill).toContain("openclaw scan --agents");
   });
 
   test("enabling twice is a no-op", () => {

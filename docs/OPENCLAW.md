@@ -34,8 +34,10 @@ first. The config sets `sil`, `world`, `agents`, `cacheFile`, `webPort` (from
 `web.port` in the sil config), and `tokenFile`. With `--enable` the same values
 also go into `plugins.entries.self-improvement-loop.config` in `openclaw.json`,
 because `openclaw plugins install` replaces the plugin dir and drops
-`sil-config.json`. Entry config wins over the file. Keys you added to the entry
-config yourself are kept.
+`sil-config.json`. Entry config wins over the file. Only keys the plugin
+manifest's `configSchema` defines are kept: the schema rejects any other key,
+so legacy keys such as `reflect`, `sync`, `bootstrapFile` and `stateDir` are
+dropped on upgrade.
 
 - `--agents` is the hook allowlist. When empty, the plugin injects nothing and
   spawns nothing. The review page does not depend on this list.
@@ -43,7 +45,11 @@ config yourself are kept.
   `config`, `hooks.allowConversationAccess: true` and, for a
   world with `skills_link_dir`, adds that dir's real path to
   `skills.load.allowSymlinkTargets`. Both edits go in one write with one backup,
-  `openclaw.json.sil-bak`. Nothing else in `openclaw.json` is touched, in
+  `openclaw.json.sil-bak`. The backup is written only when none exists, so it
+  stays the config from before the first sil install; delete it to take a new
+  one. Both files keep the permission bits of the original `openclaw.json`.
+  `openclaw.json` is written before the plugin is copied, so a refused write
+  leaves no plugin copy. Nothing else in `openclaw.json` is touched, in
   particular not `skills.load.extraDirs`.
 
 The plugin needs conversation access (`hooks.allowConversationAccess: true` on

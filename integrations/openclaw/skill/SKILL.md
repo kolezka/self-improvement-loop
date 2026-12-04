@@ -1,6 +1,6 @@
 ---
 name: self-improvement-loop
-description: Use when working with the self-improvement loop from OpenClaw - reading the lesson block in the workspace file, queueing this session for reflection, listing reflections or lessons, or rating a staged artifact with good/bad feedback.
+description: Use when working with the self-improvement loop from OpenClaw - checking what sil delivers into your context, queueing sessions for reflection, listing reflections or lessons, or rating a staged artifact with good/bad feedback.
 ---
 
 # self-improvement-loop (OpenClaw)
@@ -12,27 +12,29 @@ used, and feeds the result into the next promotion decision. The engine is the
 
 ## What runs by itself
 
-- At session start and at gateway start, the plugin runs `sil openclaw sync`.
-  That writes the world's rules and up to 5 pending lessons into the block
-  between `<!--sil:start-->` and `<!--sil:end-->` in the workspace bootstrap
-  file (`AGENTS.md` by default). Everything inside the block is machine owned
-  and is replaced on the next sync. Edit around it, never inside it.
+- Before each prompt, the plugin reads the world's delivery cache (a JSON file
+  under the sil state dir that `sil openclaw deliver` writes on a timer). Rules
+  go into the system context, pending lessons in front of the prompt. No file
+  in your workspace is written, and nothing here calls a model.
+- A lesson counts as delivered once per session, on the first turn. The plugin
+  records that itself.
 - At session end, the plugin runs `sil openclaw enqueue --ended` for the
-  session that just finished. A worker pass picks it up later.
+  session that just finished. A worker pass picks it up later. A scheduled
+  scan also catches sessions that never ended.
 - When you read a `skills/<name>/SKILL.md` file, the plugin records one usage
   event for that skill. That is how skill usage is counted here: there is no
   Skill tool in OpenClaw.
 
-Nothing in that path calls a model and nothing blocks a turn.
+Nothing in that path blocks a turn.
 
 ## Commands to run with `exec`
 
-- `sil openclaw status` shows the install state, the workspace in use, how
-  many sessions exist and how many wait in the queue.
-- `sil openclaw sync --dry-run` prints the block that would be written,
-  without writing it and without counting a lesson as delivered.
-- `sil openclaw scan --max-age-hours 24` queues recent sessions. Use it when
-  the plugin is not enabled, or after the gateway was restarted mid session.
+- `sil openclaw status` shows the install state, session and queue counts per
+  agent store.
+- `sil openclaw scan --agents <ids> --max-age-hours 24 --world <world>` queues
+  recent sessions from the agents' SQLite stores. `--agents` is required: the
+  comma-separated agent ids whose sessions to read. Use it when the plugin is
+  not enabled, or after the gateway was restarted mid session.
 - `sil lessons` lists pending lessons, `sil reflections list` lists
   reflections, `sil review list` lists staged artifacts.
 - `sil feedback add skill:<name> good|bad --note "..."` rates an artifact.
@@ -42,8 +44,7 @@ Nothing in that path calls a model and nothing blocks a turn.
 
 ## Rules for the agent
 
-- Never edit the `<!--sil:start-->` block by hand. Run `sil openclaw sync`.
-- A lesson counts as delivered the moment it is written into the workspace
-  file, so a sync you trigger for fun spends the delivery.
+- Do not run `sil openclaw delivered` or `sil openclaw deliver` yourself. The
+  plugin and the timer own delivery, and a manual `delivered` spends a lesson.
 - Report what a command printed. Do not claim a reflection was written: the
   worker decides that, not the queueing step.

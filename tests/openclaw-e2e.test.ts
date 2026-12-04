@@ -134,7 +134,7 @@ describe("OpenClaw gateway: session to lesson to the next turn", () => {
     const cfg = loadConfig();
     const queued = scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 });
     expect(queued.map((r) => [r.session_id, r.status])).toEqual([["oc-1", "queued"]]);
-    // A scanned session has no ended flag; mark it the way session_end would.
+    // An open window has no ended flag; mark it the way session_end would.
     const entry = store.loadEntry("pending", "oc-1")!;
     store.writeEntry("pending", { ...entry, ended: true });
 
@@ -150,6 +150,31 @@ describe("OpenClaw gateway: session to lesson to the next turn", () => {
     expect(logs).toEqual([]);
     expect(turn.prependContext).toContain("Enumerate every callsite");
     expect(turn.lessonIds).toHaveLength(1);
+  });
+});
+
+describe("OpenClaw gateway: a periodic scan during reflection", () => {
+  test("an unchanged session scanned while the critic runs is reflected once", async () => {
+    const workspace = join(tmp, "openclaw", "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const file = agentStoreFile(AGENT, process.env);
+    mkdirSync(dirname(file), { recursive: true });
+    buildStore(file, [{ id: "oc-2", key: `agent:${AGENT}:oc-2`, events: workedSession("oc-2", workspace), updatedAt: Date.now() - 60_000, endedAt: Date.now() - 30_000 }]);
+
+    const cfg = loadConfig();
+    expect(scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 }).map((r) => r.status)).toEqual(["queued"]);
+    let criticCalls = 0;
+    const scanningChat: ChatFn = async (role, ...rest) => {
+      if (role === "critic") {
+        criticCalls++;
+        scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 });
+      }
+      return fakeChat(role, ...rest);
+    };
+    expect((await worker.runOnce(cfg, { curriculum: false, chat: scanningChat })).reflected).toEqual(["oc-2"]);
+    expect((await worker.runOnce(cfg, { curriculum: false, chat: scanningChat })).reflected).toEqual([]);
+    expect(criticCalls).toBe(1);
+    expect(store.loadEntry("pending", "oc-2")).toBeNull();
   });
 });
 

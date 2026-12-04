@@ -5,6 +5,7 @@
   import { appState, toast } from "../lib/state.svelte.ts";
   import { formatTime, plural } from "../lib/format.ts";
   import {
+    acceptOutcome,
     actionTarget,
     escalationInstructionFor,
     escalationRows,
@@ -201,7 +202,12 @@
     reviewedState = null;
     try {
       const said = await fn(digest);
-      toast(`${selectedPattern} ${typeof said === "string" ? said : verb}`, "ok");
+      if (said && typeof said === "object" && "verb" in said) {
+        const o = said as { verb: string; kind: "ok" | "error" };
+        toast(`${selectedPattern} ${o.verb}`, o.kind);
+      } else {
+        toast(`${selectedPattern} ${typeof said === "string" ? said : verb}`, "ok");
+      }
     } catch (e) {
       toast(`could not act on ${selectedPattern}: ${(e as Error).message}`);
     }
@@ -223,8 +229,9 @@
     void act(async (digest) => {
       const res = (await call("skill.accept", { world: appState.world, pattern, reviewed_state: digest })) as {
         status?: string;
+        remote_error?: string;
       };
-      return res?.status === "retired" ? "retired" : "accepted";
+      return acceptOutcome(res);
     }, "accepted");
   }
 

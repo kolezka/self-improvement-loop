@@ -2,7 +2,7 @@
 // day and turning a revise instruction into a short title.
 
 import { describe, expect, test } from "bun:test";
-import { actionTarget, escalationInstructionFor, escalationRows, instructionTitle, summariseSources } from "../src/lib/review.ts";
+import { acceptOutcome, actionTarget, escalationInstructionFor, escalationRows, instructionTitle, summariseSources } from "../src/lib/review.ts";
 
 describe("summariseSources", () => {
   test("groups ids by the day encoded in their prefix and counts each day", () => {
@@ -130,5 +130,19 @@ describe("escalationInstructionFor", () => {
     const store = new Map<string, string>();
     store.set("constructor", "a real instruction");
     expect(escalationInstructionFor(store, "constructor")).toBe("a real instruction");
+  });
+});
+
+describe("acceptOutcome", () => {
+  test("a clean accept or retirement is an ok toast", () => {
+    expect(acceptOutcome({ status: "accepted" })).toEqual({ verb: "accepted", kind: "ok" });
+    expect(acceptOutcome({ status: "retired" })).toEqual({ verb: "retired", kind: "ok" });
+  });
+
+  test("a remote refusal stays visible with its commit list", () => {
+    const out = acceptOutcome({ status: "accepted", remote_error: "merged locally, not published:\nabc1234 feat: x" });
+    expect(out.kind).toBe("error");
+    expect(out.verb).toContain("accepted");
+    expect(out.verb).toContain("abc1234 feat: x");
   });
 });

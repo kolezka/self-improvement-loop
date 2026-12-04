@@ -16,6 +16,7 @@ export interface RemoteOps {
   gh(repo: string, args: string[]): string;
   push(repo: string, args: string[]): void;
   lsRemote(repo: string, ref: string): string;
+  fetch(repo: string, ref: string): void;
 }
 
 const realOps: RemoteOps = {
@@ -45,6 +46,9 @@ const realOps: RemoteOps = {
   lsRemote(repo, ref) {
     const line = git.git(repo, ["ls-remote", "origin", `refs/heads/${ref}`], { timeout: NET_TIMEOUT_MS });
     return line ? line.split("\t")[0]!.trim() : "";
+  },
+  fetch(repo, ref) {
+    git.git(repo, ["fetch", "-q", "origin", `refs/heads/${ref}`], { timeout: NET_TIMEOUT_MS });
   },
 };
 
@@ -85,7 +89,7 @@ export function publish(
       out.remote_error = "gh not found on PATH; the artifact is merged locally but no pull request was opened";
       return out;
     }
-    remoteBase = checkedRemoteBase(io, snap, prepared);
+    remoteBase = checkedRemoteBase(io, snap, prepared, world.remote === "pr");
   } catch (e) {
     out.remote_error = `merged locally, not published: ${(e as Error).message}\n` +
       `Check origin/${defaultRef} and reconcile or review the commits before publishing manually.`;
@@ -137,10 +141,38 @@ export function publish(
   return out;
 }
 
-function checkedRemoteBase(io: RemoteOps, snap: Snapshot, prepared: string): string {
+function hasCommit(repo: string, sha: string): boolean {
+  try {
+    git.git(repo, ["cat-file", "-e", `${sha}^{commit}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** True when every commit origin has and `prepared` lacks is a merge whose tree
+ * equals the tree of a parent that already contains every other parent:
+ * GitHub's `--merge` of an up-to-date branch, which adds and drops nothing. */
+function onlyEmptyMerges(repo: string, remoteBase: string, prepared: string): boolean {
+  const extra = git.git(repo, ["rev-list", "--parents", `${prepared}..${remoteBase}`]);
+  if (!extra) return true;
+  for (const line of extra.split("\n")) {
+    const [sha, ...parents] = line.trim().split(" ");
+    if (parents.length < 2) return false;
+    const tree = git.git(repo, ["rev-parse", `${sha}^{tree}`]);
+    const tip = parents.find((p) => parents.every((o) => o === p || git.isAncestor(repo, o, p)));
+    if (!tip || git.git(repo, ["rev-parse", `${tip}^{tree}`]) !== tree) return false;
+  }
+  return true;
+}
+
+function checkedRemoteBase(io: RemoteOps, snap: Snapshot, prepared: string, prMode: boolean): string {
   const { repo, base_ref: defaultRef, base_sha: reviewedBase } = snap;
   const remoteBase = io.lsRemote(repo, defaultRef);
   if (!remoteBase) throw new ReviewError(`cannot read origin/${defaultRef}`);
+  // A merge GitHub made is on origin only; the range checks below need it here.
+  if (!hasCommit(repo, remoteBase)) io.fetch(repo, defaultRef);
+  if (!hasCommit(repo, remoteBase)) throw new ReviewError(`cannot fetch origin/${defaultRef} at ${remoteBase}`);
 
   // Accept builds prepared from the staged head and the reviewed base. The
   // staged-only range was reviewed; any newly published base commits were not.
@@ -149,7 +181,9 @@ function checkedRemoteBase(io: RemoteOps, snap: Snapshot, prepared: string): str
     throw new ReviewError(`these commits are not in the reviewed range and are absent from origin/${defaultRef}:\n${outsideReview}`);
   }
   // An exact lease checks ref identity, not fast-forward ancestry.
-  if (!git.isAncestor(repo, remoteBase, prepared)) {
+  // A pull request merges into origin, so origin may sit on content-free merge
+  // commits of earlier accepts. A direct push replaces the ref and stays strict.
+  if (!git.isAncestor(repo, remoteBase, prepared) && !(prMode && onlyEmptyMerges(repo, remoteBase, prepared))) {
     throw new ReviewError(`origin/${defaultRef} at ${remoteBase} is not an ancestor of accepted commit ${prepared}`);
   }
   return remoteBase;

@@ -1739,6 +1739,51 @@ describe("the remote half", () => {
     expect(pushes).toEqual([["-q", "origin", `${acceptedHead}:refs/heads/${branch}`]]);
   });
 
+  for (const sameTree of [true, false]) {
+    test(`after GitHub's merge commit, the next PR accept ${sameTree ? "publishes" : "is refused when the merge added content"}`, async () => {
+      // `gh pr merge --merge` leaves origin at a merge commit M the local default
+      // branch never had. M adds nothing when its tree equals the accepted
+      // commit's, so the next reviewed accept must still publish.
+      const world = makeWorld({ remote: "pr" });
+      const repo = seed(world);
+      const branch = branchName(world.name, PATTERN);
+      const base0 = git.head(repo);
+      let remoteBase = base0;
+      const seen: string[][] = [];
+      review.setRemoteOps({
+        hasGh: () => true,
+        push: () => {},
+        lsRemote: () => remoteBase,
+        gh: (_repo, args) => {
+          seen.push(args);
+          if (args[0] === "pr" && args[1] === "list") return JSON.stringify([{ number: 9, url: "https://example.invalid/pr/9" }]);
+          if (args[0] === "pr" && args[1] === "view") return JSON.stringify({ headRefOid: git.git(repo, ["rev-parse", branch]) });
+          return "";
+        },
+      });
+
+      await stage(world);
+      expect(review.accept(world, cfg(), PATTERN, review.detail(world, cfg(), PATTERN).reviewed_state).remote_error).toBeUndefined();
+      const accepted = git.head(repo);
+      const tree = sameTree
+        ? git.git(repo, ["rev-parse", `${accepted}^{tree}`])
+        : git.git(repo, ["rev-parse", `${base0}^{tree}`]);
+      remoteBase = git.git(repo, ["commit-tree", tree, "-p", base0, "-p", accepted, "-m", "Merge pull request #9"]);
+      seen.length = 0;
+
+      review.retire(world, cfg(), PATTERN);
+      const out = review.accept(world, cfg(), PATTERN, review.detail(world, cfg(), PATTERN).reviewed_state);
+      const merged = seen.find((a) => a[0] === "pr" && a[1] === "merge");
+      if (sameTree) {
+        expect(out.remote_error).toBeUndefined();
+        expect(merged).toBeDefined();
+      } else {
+        expect(out.remote_error).toContain("not an ancestor");
+        expect(merged).toBeUndefined();
+      }
+    });
+  }
+
   test("a retirement opens a pull request that says retire, not promote", async () => {
     // The pull request is what the rest of a team reads. Announcing a promotion
     // for a branch that deletes the artifact is the same wrong record the

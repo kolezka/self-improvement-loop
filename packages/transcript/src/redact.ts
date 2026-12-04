@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { SECRET_RE } from "@sil/core/sensitive-text";
+import { PEM_BLOCK_RE, SECRET_RE } from "@sil/core/sensitive-text";
 import type { EvidencePack } from "./index.ts";
 
 export class RedactionConfigError extends Error {
@@ -31,7 +31,9 @@ export function loadRedactionPatterns(file: string): RedactionPattern[] {
 }
 
 export function redactText(text: string, patterns: RedactionPattern[]): string {
-  let result = text;
+  // Key blocks go first and whole: a custom pattern or SECRET_RE that eats only
+  // the BEGIN marker would leave the body unrecognizable to the provider scrubber.
+  let result = text.replace(PEM_BLOCK_RE, "<REDACTED:private-key>");
   for (const { name, re } of patterns) result = result.replace(re, () => `<REDACTED:${name}>`);
   return result.replace(new RegExp(SECRET_RE.source, `${SECRET_RE.flags}g`), "<REDACTED:secret>");
 }

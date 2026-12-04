@@ -2,7 +2,7 @@
 // use. The worker reads one queue and does not care which host wrote it: the
 // transcript parser detects the format from the file.
 
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import {
   fsx,
   SKIPPED_BELOW_MIN_TOOL_USES,
@@ -171,6 +171,42 @@ function enqueueWindow(cfg: Config, db: Database, agentId: string, window: Store
     // saw its session_end.
     { ended: opts.ended === true || window.ended_at !== null, world: opts.world },
   );
+}
+
+export interface StoreStatus {
+  agent: string;
+  sessions: number;
+  queued: number;
+  error?: string;
+}
+
+/** Session and queue counts for every agent that has a SQLite store. A store
+ * that cannot be read is reported with its error, not counted as empty. */
+export function storeStatus(env: NodeJS.ProcessEnv = process.env): StoreStatus[] {
+  const dir = ocPaths.agentsDir(env);
+  if (!existsSync(dir)) return [];
+  const out: StoreStatus[] = [];
+  for (const agent of readdirSync(dir).sort()) {
+    let file: string;
+    try {
+      file = agentStoreFile(agent, env);
+    } catch {
+      continue;
+    }
+    if (!existsSync(file)) continue;
+    try {
+      const db = openChecked(agent, env);
+      try {
+        const windows = listWindows(db, 0);
+        out.push({ agent, sessions: windows.length, queued: windows.filter((w) => loadEntry("pending", w.session_id) !== null).length });
+      } finally {
+        db.close();
+      }
+    } catch (err) {
+      out.push({ agent, sessions: 0, queued: 0, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return out;
 }
 
 function openChecked(agentId: string, env: NodeJS.ProcessEnv): Database {

@@ -142,6 +142,8 @@ The gateway's skill watcher picks a new link up on the next turn.
 The plugin serves the console under `/plugins/self-improvement-loop/` with
 gateway auth and proxies it to `sil web` on `127.0.0.1:<webPort>`, adding the
 web token from `tokenFile`. A missing token file is a 503 with the reason.
+`sil schedule install --openclaw-agents ...` starts `sil web --token` so the
+file exists; a hand-started loopback `sil web` without `--token` mints none.
 
 Inside the Control UI tab the console is read only: every write in the console
 refuses before it sends, and the accept, reject, retire and curation controls
@@ -208,7 +210,7 @@ removed from the config after enqueue still fails the entry at reflect time
 | Command | What it does |
 | --- | --- |
 | `sil openclaw install [--world] [--agents] [--gateway-origin] [--enable]` | copy the plugin, write its config, optionally enable it |
-| `sil openclaw status [--json]` | install state, skill grant, queue counts |
+| `sil openclaw status [--json]` | install state, skill grant, session and queue counts per agent store; exit 1 if a store cannot be read |
 | `sil openclaw scan --agents <ids> [--max-age-hours n]` | queue sessions from the SQLite stores |
 | `sil openclaw enqueue --session <id> --agent <id> [--ended] [--unavailable <reason>]` | queue one session |
 | `sil openclaw deliver --world <w>` | write the plugin's delivery cache |

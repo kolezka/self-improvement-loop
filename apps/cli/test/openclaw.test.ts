@@ -239,6 +239,38 @@ describe("sil openclaw scan and enqueue from the SQLite store", () => {
     expect(loadEntry("pending", "s1")?.ended).toBe(true);
   });
 
+  test("status counts store sessions and their queue entries", async () => {
+    installOpenclaw();
+    storeFor("software-factory", ["s1", "s2"]);
+    expect(await run(["init"])).toBe(0);
+    expect(await run(["openclaw", "enqueue", "--session", "s1", "--agent", "software-factory"])).toBe(0);
+    out = [];
+    expect(await run(["openclaw", "status", "--json"])).toBe(0);
+    const status = JSON.parse(out.join("\n")) as { stores: unknown[] };
+    expect(status.stores).toEqual([{ agent: "software-factory", sessions: 2, queued: 1 }]);
+  });
+
+  test("status exits 1 and names the store that cannot be read", async () => {
+    installOpenclaw();
+    const file = agentStoreFile("broken", { OPENCLAW_CONFIG_DIR: ocDir });
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, "not a database");
+    expect(await run(["init"])).toBe(0);
+    out = [];
+    expect(await run(["openclaw", "status"])).toBe(1);
+    expect(out.some((l) => l.startsWith("store broken") && l.includes("error"))).toBe(true);
+  });
+
+  test("enqueue exits 1 when the session cannot be decoded, so the plugin logs it", async () => {
+    installOpenclaw();
+    const file = agentStoreFile("software-factory", { OPENCLAW_CONFIG_DIR: ocDir });
+    mkdirSync(join(file, ".."), { recursive: true });
+    buildStore(file, [{ id: "s1", key: "agent:software-factory:s1", events: [{ type: "message", message: { role: "user", content: "hi" } }], updatedAt: Date.now() }]);
+    expect(await run(["init"])).toBe(0);
+    expect(await run(["openclaw", "enqueue", "--session", "s1", "--agent", "software-factory", "--ended"])).toBe(1);
+    expect(loadEntry("failed", "s1")).not.toBeNull();
+  });
+
   test("enqueue --unavailable records the reason when the store has no events", async () => {
     installOpenclaw();
     storeFor("software-factory", ["s1"], false);

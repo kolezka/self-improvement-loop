@@ -168,7 +168,9 @@ export function renderSystemd(intervalMin: number, web: boolean, envPath: string
       "[Service]",
       "Type=simple",
       pathLine,
-      `ExecStart=${shim} web`,
+      // The gateway proxy reads the token file even for GETs, and a loopback
+      // `sil web` mints none unless asked.
+      `ExecStart=${shim} web${openclaw ? " --token" : ""}`,
       // always, not on-failure: `sil web` exits 0 on a plugin update so the
       // restart picks up the new version.
       "Restart=always",
@@ -424,6 +426,7 @@ export function renderLaunchd(intervalMin: number, web: boolean, envPath: string
       "  <key>ProgramArguments</key><array>",
       `    <string>${shim}</string>`,
       "    <string>web</string>",
+      ...(openclaw ? ["    <string>--token</string>"] : []),
       "  </array>",
       "  <key>KeepAlive</key><true/>",
       "  <key>RunAtLoad</key><true/>",

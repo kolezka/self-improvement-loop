@@ -23,6 +23,7 @@ import {
   recordSessionDelivery,
   scanSessions,
   scanStore,
+  storeStatus,
   syncWorkspace,
   writeDeliveryCache,
   type EnqueueResult,
@@ -162,7 +163,8 @@ export function cmdOpenclawEnqueue(opts: EnqueueOptions): number {
       unavailable: opts.unavailable,
     });
     printResults([result], opts.json);
-    return 0;
+    // Nonzero so the plugin, which only sees the exit code, logs it.
+    return result.status === "failed" || result.status === "error" ? 1 : 0;
   }
   if (opts.unavailable !== undefined) {
     throw new ValidationError(`--unavailable needs --agent with an OpenClaw store (none at ${opts.agent === undefined ? "<no --agent>" : agentStoreFile(opts.agent)})`);
@@ -210,6 +212,7 @@ export function cmdOpenclawStatus(opts: StatusOptions): number {
   const installed = ocPaths.installed();
   const workspace = installed ? ocPaths.workspaceDir() : null;
   const sessions = installed ? listSessions() : [];
+  const stores = installed ? storeStatus() : [];
   const skillTargets = installed ? loadConfig().worlds.filter((world) => world.skills_link_dir).map((world) => {
     const { target, listed } = installSkillTargets({ world });
     return { world: world.name, target, listed };
@@ -226,11 +229,12 @@ export function cmdOpenclawStatus(opts: StatusOptions): number {
     skill_targets: skillTargets,
     sessions: sessions.length,
     queued: sessions.filter((s) => loadEntry("pending", s.session_id) !== null).length,
+    stores,
   };
 
   if (opts.json === true) {
     console.log(JSON.stringify(status, null, 2));
-    return 0;
+    return status.stores.some((s) => s.error) ? 1 : 0;
   }
   console.log(`openclaw dir     ${status.openclaw_dir}${status.installed ? "" : " (missing)"}`);
   console.log(`workspace        ${status.workspace ?? "-"}`);
@@ -238,5 +242,8 @@ export function cmdOpenclawStatus(opts: StatusOptions): number {
   console.log(`skill            ${status.skill_installed ? "installed" : "not installed"}`);
   for (const target of status.skill_targets) console.log(`${target.world}: ${formatSkillTarget(target)}`);
   console.log(`sessions         ${status.sessions} (${status.queued} pending in queue)`);
-  return 0;
+  for (const s of status.stores) {
+    console.log(`store ${s.agent.padEnd(10)} ${s.error ? `error: ${s.error}` : `${s.sessions} sessions (${s.queued} pending in queue)`}`);
+  }
+  return status.stores.some((s) => s.error) ? 1 : 0;
 }

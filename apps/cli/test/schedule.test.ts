@@ -7,6 +7,7 @@ import {
   HOOK_BINS,
   install,
   LAUNCHD_OPENCLAW_PLISTS,
+  LAUNCHD_WEB_PLIST,
   LAUNCHD_WORKER_PLIST,
   launchdDir,
   LEGACY_LAUNCHD_PLISTS,
@@ -501,6 +502,12 @@ describe("OpenClaw gateway jobs", () => {
       expect(units[name]).toContain("EnvironmentFile=%h/.config/sil/env");
     }
     for (const content of Object.values(units)) expect(LONG_DASH_RE.test(content)).toBe(false);
+  });
+
+  test("the web service mints the token the gateway proxy reads", () => {
+    expect(renderSystemd(60, true, OS_MINIMAL_PATH, OC)[SYSTEMD_WEB_UNIT]).toContain(`ExecStart=${shimPath()} web --token`);
+    expect(renderLaunchd(60, true, OS_MINIMAL_PATH, OC)[LAUNCHD_WEB_PLIST]).toContain("<string>--token</string>");
+    expect(renderSystemd(60, true, OS_MINIMAL_PATH)[SYSTEMD_WEB_UNIT]).not.toContain("--token");
   });
 
   test("without OpenClaw nothing gateway shaped is rendered", () => {

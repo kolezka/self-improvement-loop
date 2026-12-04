@@ -1,6 +1,9 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 
 const MAX_BYTES = 64 * 1024;
+/** A cache older than this means the deliver timer stopped: its rules may be
+ * retired ones, so the hook injects nothing. The timer runs well inside it. */
+export const DELIVERY_MAX_AGE_MS = 24 * 3_600_000;
 const LESSON_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
 export interface Delivery {
@@ -42,8 +45,9 @@ function readSmallFile(file: string): string {
 
 /** Reads the delivery cache `sil openclaw deliver` writes. Never throws: a
  * bad cache disables delivery for this turn and says why. */
-export function createDeliveryReader(log: (message: string) => void) {
+export function createDeliveryReader(log: (message: string) => void, now: () => number = Date.now) {
   let warnedMissing = false;
+  let warnedStale = false;
   return (file: string, world: string): Delivery => {
     try {
       const cache = JSON.parse(readSmallFile(file));
@@ -53,6 +57,12 @@ export function createDeliveryReader(log: (message: string) => void) {
           typeof cache.rules !== "string" || !Array.isArray(cache.lessons) || !cache.lessons.every(validLesson)) {
         throw new Error("invalid cache fields");
       }
+      if (now() - Date.parse(cache.generated_at) > DELIVERY_MAX_AGE_MS) {
+        if (!warnedStale) log(`sil delivery cache is stale (generated ${cache.generated_at}): is the sil deliver timer running?`);
+        warnedStale = true;
+        return { lessonIds: [] };
+      }
+      warnedStale = false;
       const lessons: Lesson[] = cache.lessons;
       return {
         ...(cache.rules && { appendSystemContext: cache.rules as string }),

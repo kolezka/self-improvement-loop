@@ -56,7 +56,9 @@ function registerHooks(api: PluginApi, settings: Settings, warn: Warn): void {
   api.on("session_end", protect("session_end", (event, ctx) => {
     const session = event?.sessionId;
     if (!validSession(session)) return;
-    const args = ["openclaw", "enqueue", "--session", session, "--agent", ctx.agentId!, "--ended"];
+    // The plugin's world, not the cwd's: a gateway session's cwd is the agent
+    // workspace, which only the catch-all world owns.
+    const args = ["openclaw", "enqueue", "--session", session, "--agent", ctx.agentId!, "--world", world, "--ended"];
     if (ctx.endedTranscript?.available === false) args.push("--unavailable", ctx.endedTranscript.reason || "transcript unavailable");
     runSil(sil, args, warn);
   }));

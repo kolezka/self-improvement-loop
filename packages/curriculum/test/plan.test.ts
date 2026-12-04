@@ -805,6 +805,39 @@ describe("a re-homed pattern", () => {
     expect(action.reason).toContain("placeholder");
   });
 
+  test("that escalated still drafts into the stub, not escalate again", () => {
+    // Escalate asks a human to change the type, and rehome is that answer. If
+    // escalate wins over the stub, the stub can never be drafted or accepted.
+    const repo = initTarget(world);
+    const REVISED = "2026-08-01T00:00:00Z";
+    commitFile(
+      repo,
+      LEDGER_REL(),
+      ledgerText({
+        status: "promoted",
+        artifact_type: "skill",
+        served_by: { type: "skill", path: OLD_REL },
+        promoted_at: REVISED,
+        revised_at: REVISED,
+        revisions: 2,
+      }),
+      "chore: promote the skill",
+    );
+    writeSessionReflection(world, PATTERN, "2026-08-02", "hit-1");
+    writeSessionReflection(world, PATTERN, "2026-08-03", "hit-2");
+    writeSessionReflection(world, PATTERN, "2026-08-04", "hit-3");
+    writeFillerSessions(world, "2026-08-05", 17, 0);
+    const cfg = makeCfg({ threshold: 3 });
+    const cards = feedback.scorecards(world, cfg);
+    // Control: without the stub this pattern escalates.
+    expect(actions(plan(world, cfg, { cards }))[PATTERN]!.action).toBe("escalate");
+
+    stageBranch(repo, String(placeholderBody(PATTERN, "agent", "skill")));
+    const action = actions(plan(world, cfg, { cards }))[PATTERN]!;
+    expect(action.action).toBe("promote");
+    expect(action.reason).toContain("placeholder");
+  });
+
   test("whose branch holds a real draft stays done", () => {
     // Every staged proposal waiting for review is also `status: "staged"`.
     // Redrafting one would move the diff under the reviewer.

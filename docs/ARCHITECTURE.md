@@ -369,14 +369,15 @@ delivery.
 The engine is host neutral below the hook. Everything above reads a queue entry
 and a transcript path, so a second host only has to write those two things.
 
-OpenClaw is the first one. `@sil/transcript` detects the record shape of the
-transcript file and translates OpenClaw records into the Claude Code shape, so
-the worker, the critic and the evidence pack see one format. `@sil/openclaw`
-finds OpenClaw sessions, writes queue entries for them, and delivers rules and
-inbox lessons through a marker-fenced block in a workspace bootstrap file,
-because OpenClaw has no per-session context injection hook. An OpenClaw plugin
-calls the `sil` CLI on `session_start`, `gateway_start` and `session_end`;
-`sil openclaw scan` covers the same ground without the plugin.
+OpenClaw is the first one. `@sil/openclaw` reads a session from the agent's
+SQLite store and materializes it as a JSONL transcript, and `@sil/transcript`
+translates OpenClaw records into the Claude Code shape, so the worker, the
+critic and the evidence pack see one format. The OpenClaw plugin queues a
+session on `session_end`, injects rules and lessons on `before_prompt_build`
+from a cache file `sil openclaw deliver` writes, and proxies the review console
+under its own path. A world with `skills_link_dir` links accepted skills into a
+dir the gateway loads. Gateways older than 2026.9.4 use the legacy path: JSONL
+transcripts and a marker-fenced block in a workspace bootstrap file.
 
 Full contract, limits and commands: `docs/OPENCLAW.md`.
 

@@ -1,111 +1,177 @@
 # OpenClaw integration
 
-The loop is not tied to Claude Code. OpenClaw sessions can feed the same queue,
-the same reflections, the same curriculum and the same review UI. This page is
-the whole contract: what gets installed, what runs when, and what is different
-from the Claude Code host.
+The loop runs for a whole OpenClaw agent, not only for Claude Code. Sessions
+that run on the gateway go into the same queue, the same reflections and the
+same review UI. Accepted rules and lessons reach the agent on every turn, and
+accepted skills land in a skill dir the gateway loads.
 
-Verified against OpenClaw 2026.2.26.
+This page covers OpenClaw 2026.9.4 and later (the SQLite session store and the
+plugin SDK hooks). The older file based path, with JSONL transcripts and a
+managed block in `AGENTS.md`, is described under "Legacy path" at the end.
 
-## What OpenClaw gives us, and what it does not
+Not yet verified on a live gateway: plugin loading, the Control UI tab
+(`registerControlUiDescriptor` is not in the public docs, so the plugin skips
+the tab with one log line when the gateway lacks it), the request scope
+accessor, and the store's `meta` table. Check these before a pilot.
 
-| Need | Claude Code | OpenClaw |
+## The pieces
+
+| Job | Where it runs | What it does |
 | --- | --- | --- |
-| Session transcript | `~/.claude/projects/**/<id>.jsonl` | `~/.openclaw/agents/<agentId>/sessions/<id>.jsonl` |
-| Queue a session | `Stop` / `SessionEnd` hook | plugin `session_end`, or `sil openclaw scan` |
-| Deliver a lesson | `SessionStart` `additionalContext` | managed block in a workspace bootstrap file |
-| Count skill usage | `Skill` tool in `PostToolUse` | a `read` of `skills/<name>/SKILL.md` |
-
-OpenClaw has no hook that can inject context per session the way Claude Code's
-`SessionStart` does. What it does have is the workspace bootstrap files
-(`AGENTS.md` and friends), injected into every session. So lessons go there,
-inside markers, and OpenClaw delivers them for free.
+| Reflections | `session_end` hook, `sil openclaw scan` timer | queues the session from the agent's SQLite store |
+| Rules and lessons | `before_prompt_build` hook | reads one cache file written by `sil openclaw deliver` |
+| Skills | `sil review` accept | links the skill into `skills_link_dir` |
+| Review | Control UI tab, standalone `sil web` | the tab is read only; accept and reject on the standalone page |
+| Privacy | critic | redacts the evidence pack before it reaches the model |
 
 ## Install
 
 ```
-sil openclaw install --enable
+sil openclaw install --world <world> --agents software-factory \
+  --gateway-origin https://gateway.example --enable
 sil openclaw status
 ```
 
-`install` copies three things and touches nothing else:
+`install` copies the plugin to `~/.openclaw/extensions/self-improvement-loop/`
+with a `sil-config.json` that records `sil`, `world`, `agents`, `cacheFile`,
+`webPort` (from `web.port` in the sil config), `tokenFile` and
+`gatewayOrigin`. Plugin config in `plugins.entries.self-improvement-loop.config`
+overrides any of them.
 
-- `~/.openclaw/extensions/self-improvement-loop/` gets the plugin
-  (`openclaw.plugin.json`, `index.mjs`) plus `sil-config.json`, which records the
-  `sil` command path, the world name and the sil state dir.
-- `<workspace>/skills/self-improvement-loop/SKILL.md` gets the skill that tells
-  the agent how to use the loop.
-- With `--enable`, `plugins.entries."self-improvement-loop".enabled` is set to
-  true in `~/.openclaw/openclaw.json`. The previous file is kept as
-  `openclaw.json.sil-bak`. Without `--enable` nothing in the OpenClaw config is
-  touched; run `openclaw plugins enable self-improvement-loop` yourself.
+- `--agents` is the allowlist. It defaults to none, and with none the plugin
+  injects nothing and spawns nothing. Install says so.
+- `--gateway-origin` is the gateway's own origin. Without it every write
+  through the gateway is refused with 403.
+- `--enable` sets `plugins.entries."self-improvement-loop".enabled` and, for a
+  world with `skills_link_dir`, adds that dir's real path to
+  `skills.load.allowSymlinkTargets`. Both edits go in one write with one backup,
+  `openclaw.json.sil-bak`. Nothing else in `openclaw.json` is touched, in
+  particular not `skills.load.extraDirs`.
 
-Restart the gateway afterwards. OpenClaw loads plugins at startup.
+The plugin needs conversation access for `session_end` to carry the ended
+transcript (`allowConversationAccess: true` on its entry) and prompt injection
+left on for `before_prompt_build`. Restart the gateway after install.
 
-The plugin is copied, never symlinked, so pulling a new sil version does not
-silently change what the gateway runs. Re-run `sil openclaw install` to update.
-
-## What runs when
-
-- `session_start` and `gateway_start` run `sil openclaw sync`, detached.
-- `session_end` runs `sil openclaw enqueue --session <id> --ended`, detached.
-- `after_tool_call` appends one `kind: "skill"` usage event when a successful
-  `read` hits `skills/<name>/SKILL.md`.
-
-Every handler is fire and forget. The plugin never awaits the CLI, never calls a
-model, and never blocks a turn. A missing or broken `sil` writes one line
-through `api.logger` and is otherwise invisible to the agent.
-
-`session_start` and `session_end` only fire on the new-session path (`/new`,
-`/reset`, auto-reset). A long running session that is never reset never fires
-either one, which is why `sil openclaw scan` exists.
-
-## Without the plugin
-
-The plugin is optional. This alone keeps the loop fed:
+## Schedule
 
 ```
-sil openclaw scan --max-age-hours 24
-sil openclaw sync
+sil schedule install --systemd --web \
+  --openclaw-agents software-factory --openclaw-world <world>
 ```
 
-Run it from the same schedule that runs `sil worker`. `scan` queues every
-OpenClaw transcript that is not already reflected; the worker's idle window
-(`worker.idle_minutes`) then decides when a session is quiet enough to reflect,
-exactly as it does for Claude Code. The cost of the polling path is one lost
-signal: a session queued by `scan` has no `ended` flag, so it waits out the idle
-window instead of being picked up at once.
+On top of the worker timer and the web service this writes:
 
-## The managed block
+- `sil-openclaw-scan.timer`: every 10 minutes,
+  `sil openclaw scan --agents <ids> --max-age-hours 24`. A session that never
+  ends still gets reflected.
+- `sil-deliver.timer`: every 2 minutes, `sil openclaw deliver --world <world>`.
+  The worker service also runs it after each pass (`ExecStartPost`), so an
+  accepted lesson reaches the agent within minutes.
 
-`sil openclaw sync` writes into `<workspace>/AGENTS.md` (change it with
-`--file`):
+Every unit reads `EnvironmentFile=%h/.config/sil/env` (mode 600). Put
+`LITELLM_API_KEY` and `SIL_REDACTION_PATTERNS` there. A missing file fails the
+unit instead of running without a model key or without redaction.
+
+## Sessions in, reflections out
+
+`session_end` runs `sil openclaw enqueue --session <id> --agent <id> --ended`,
+detached, with `--unavailable <reason>` when the gateway reports that the ended
+transcript is not available. `enqueue` reads the session from
+`<state-dir>/agents/<agent>/agent/openclaw-agent.sqlite`, checks the table
+layout first, decodes every event and writes a JSONL transcript the worker
+reads like any other. A row that does not decode sends the session to the
+failed bucket with the reason, and nothing half written is left behind.
+
+A cold-archived session, or one the gateway reports as unavailable, is
+retired as `done` with the reason. It carries the agent workspace as its `cwd`
+and the world that owns it. A session that is unavailable now but later shows
+events is queued again by the next scan.
+
+## Rules and lessons in
+
+`sil openclaw deliver --world <w>` writes
+`<sil state dir>/openclaw/delivery-<w>.json`:
 
 ```
-<!--sil:start-->
-## self-improvement-loop (world: default)
-...rules and lessons...
-<!--sil:end-->
+{ "version": 1, "world": "<w>", "generated_at": "...", "rules": "...",
+  "lessons": [{ "id": "...", "text": "..." }] }
 ```
 
-Everything between the markers is machine owned and is replaced on every sync.
-Text outside the markers is never touched, and a file with no markers gets the
-block appended. Edit around it, never inside it.
+`before_prompt_build` reads that one file and nothing else: no network, no
+model. Rules go into `appendSystemContext` and lessons into `prependContext`.
+The gateway caps each system contribution at a quarter of the model window, so
+the cache uses the same budget as the legacy block (4000 characters, rules
+first, `(rules trimmed by sil)` when rules alone do not fit). A missing cache
+logs once; a malformed one logs every time. Either way the turn goes on without
+sil context.
 
-The block is capped at 4000 characters. OpenClaw caps each bootstrap file at
-20000 chars (`agents.bootstrapMaxChars`) and the whole bootstrap set at 150000
-(`agents.bootstrapTotalMaxChars`), so the block stays small enough to leave room
-for the file's real content. Rules go in first, then lessons while they fit; a
-rules block that alone blows the budget is trimmed and marked
-`(rules trimmed by sil)` rather than pushing the lessons out.
+A lesson counts as delivered once per session, not once per turn. The first
+turn of a session spawns `sil openclaw delivered`, which keeps a receipt per
+session under `<sil state dir>/openclaw/delivered/`. The receipt is written
+before the counter, so a crash between the two can only miss a count, never
+count twice. Five deliveries archive a lesson, as on Claude Code.
 
-A lesson is counted as delivered when it is written into the block, using the
-same counter the Claude Code hook uses. Five deliveries archive it. So
-`sil openclaw sync --dry-run` exists: it prints the block and spends nothing.
+## Skills
 
-Because the sync runs at session start, a lesson created during a session lands
-in the next one. Claude Code's `UserPromptSubmit` delivery has no equivalent
-here.
+A world gets two config keys in `config.yaml`:
+
+```
+worlds:
+  - name: synergy
+    skills_link_dir: ~/.openclaw/skills-live
+    skill_inventory_dirs:
+      - ~/.openclaw/skills-live
+      - ~/.openclaw/agents/software-factory/agent/workshop-skills
+```
+
+- `skills_link_dir`: an accepted skill is symlinked here instead of into the
+  Claude config dir. Retire removes the link, `sil artifacts relink` repairs it,
+  and a real directory already at that path is refused. The dir should be one
+  of the gateway's `skills.load.extraDirs`. The gateway skips a symlinked skill
+  that resolves outside its root unless the real target is in
+  `skills.load.allowSymlinkTargets`, which is what `install --enable` adds.
+- `skill_inventory_dirs`: read only. Every `<dir>/<name>/SKILL.md` counts as an
+  installed skill, so the critic suggests changing an existing skill instead of
+  drafting a duplicate. sil never writes there. Workshop learned skills stay
+  owned by Workshop.
+
+The gateway's skill watcher picks a new link up on the next turn.
+
+## Review
+
+The plugin serves the console under `/plugins/self-improvement-loop/` with
+gateway auth and proxies it to `sil web` on `127.0.0.1:<webPort>`, adding the
+web token from `tokenFile`. A missing token file is a 503 with the reason.
+
+Inside the Control UI tab the console is read only: every write in the console
+refuses before it sends, and the accept, reject, retire and curation controls
+are hidden. The header links to the standalone review page.
+
+The proxy itself allows GET and HEAD. Any other method passes only when all of
+these hold, else it is a 403 with the reason:
+
+- `gatewayOrigin` is configured and the request's `Origin` matches it exactly.
+- The request is not from a frame (`Sec-Fetch-Dest: iframe` is refused) and the
+  body is `application/json`.
+- The gateway confirms `operator.write` for the caller through its request
+  scope accessor. The raw `x-openclaw-scopes` header is never trusted. A
+  gateway without the accessor refuses every write and logs that once.
+
+Until the accessor is confirmed on the pilot gateway, accept and reject from a
+local `sil web`.
+
+## Redaction
+
+`SIL_REDACTION_PATTERNS=<file>` points at a JSON list of
+`[name, source, flags]` entries. Flags must include `g`, and a source is at
+most 512 characters. When set, every string in the evidence pack is redacted
+to `<REDACTED:name>` before the critic model sees it, followed by sil's
+built in secret detector. An unloadable file fails the reflection instead of
+sending the pack unredacted.
+
+The patterns are trusted operator config, but the text they run over is not. A
+pattern with catastrophic backtracking can stall a reflection on crafted input:
+keep them anchored and free of nested quantifiers.
 
 ## Transcripts
 
@@ -141,25 +207,31 @@ removed from the config after enqueue still fails the entry at reflect time
 
 | Command | What it does |
 | --- | --- |
-| `sil openclaw install [--enable] [--workspace <path>]` | copy the plugin and the skill, write the install config |
-| `sil openclaw sync [--dry-run] [--file AGENTS.md] [--limit 5]` | write rules and lessons into the workspace file |
-| `sil openclaw scan [--max-age-hours 24]` | queue sessions for reflection |
-| `sil openclaw enqueue --session <id> [--agent <id>] [--ended]` | queue one session |
-| `sil openclaw status [--json]` | install state, workspace, session and queue counts |
+| `sil openclaw install [--world] [--agents] [--gateway-origin] [--enable]` | copy the plugin, write its config, optionally enable it |
+| `sil openclaw status [--json]` | install state, skill grant, queue counts |
+| `sil openclaw scan --agents <ids> [--max-age-hours n]` | queue sessions from the SQLite stores |
+| `sil openclaw enqueue --session <id> --agent <id> [--ended] [--unavailable <reason>]` | queue one session |
+| `sil openclaw deliver --world <w>` | write the plugin's delivery cache |
+| `sil openclaw delivered --world <w> --session <id> --lessons <a,b>` | count a delivery once per session |
+| `sil openclaw usage --world <w> --session <id> --skill <name>` | record one skill read |
 
 `OPENCLAW_CONFIG_DIR` (or `OPENCLAW_HOME`) moves the OpenClaw dir;
-`OPENCLAW_WORKSPACE_DIR` overrides the workspace. Otherwise the workspace comes
-from `agents.defaults.workspace` in `openclaw.json`, then
-`<openclaw dir>/workspace`.
+`OPENCLAW_WORKSPACE_DIR` overrides the workspace.
 
 ## Limits
 
-- Lesson delivery lags one session when it rides on `session_start`.
-- A session that is never reset never fires `session_start` or `session_end`.
-  Keep `sil openclaw scan` on the schedule even with the plugin enabled.
-- Usage events written by the plugin carry OpenClaw's session key, not the
-  transcript session id, so they group per session but do not join a queue entry
-  by id.
-- Nothing reads OpenClaw's own `hooks.internal` entries. A plugin-registered
-  internal hook only wires up when `hooks.internal.enabled` is true, which is not
-  the default, so the integration does not depend on it.
+- The review tab cannot accept or reject until the scope accessor is verified.
+- The review does not record which gateway user accepted.
+- Lessons do not cross hosts: a Mac world and the gateway world keep separate
+  lessons.
+- No chat widget in v1.
+
+## Legacy path (OpenClaw before 2026.9.4)
+
+Older gateways keep JSONL transcripts and have no `before_prompt_build`.
+`sil openclaw scan` without `--agents` reads the JSONL files, and
+`sil openclaw sync` writes rules and lessons into a managed block in
+`<workspace>/AGENTS.md` between `<!--sil:start-->` and `<!--sil:end-->`. On
+2026.9.4 or later `sync` still works but prints a deprecation line: the per
+turn hook replaces it, and writing into `AGENTS.md` bypasses review of the
+agent's own files.

@@ -62,7 +62,8 @@ sil schedule install --systemd --web \
 On top of the worker timer and the web service this writes:
 
 - `sil-openclaw-scan.timer`: every 10 minutes,
-  `sil openclaw scan --agents <ids> --max-age-hours 24`. A session that never
+  `sil openclaw scan --agents <ids> --max-age-hours 24 --world <world>`, so
+  gateway sessions land in the gateway world, not the catch-all. A session that never
   ends still gets reflected.
 - `sil-deliver.timer`: every 2 minutes, `sil openclaw deliver --world <world>`.
   The worker service also runs it after each pass (`ExecStartPost`), so an

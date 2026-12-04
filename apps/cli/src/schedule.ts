@@ -202,7 +202,7 @@ export function renderSystemd(intervalMin: number, web: boolean, envPath: string
       "[Service]",
       "Type=oneshot",
       pathLine,
-      `ExecStart=${shim} openclaw scan --agents ${openclaw.agents.join(",")} --max-age-hours ${OPENCLAW_SCAN_MAX_AGE_HOURS}`,
+      `ExecStart=${shim} openclaw scan --agents ${openclaw.agents.join(",")} --max-age-hours ${OPENCLAW_SCAN_MAX_AGE_HOURS} --world ${openclaw.world}`,
       "",
     ].join("\n");
     units["sil-openclaw-scan.timer"] = systemdTimer("self-improvement-loop OpenClaw scan schedule", OPENCLAW_SCAN_MIN);
@@ -452,7 +452,7 @@ export function renderLaunchd(intervalMin: number, web: boolean, envPath: string
   if (openclaw) {
     units[LAUNCHD_OPENCLAW_PLISTS[0]] = launchdInterval(
       "openclaw-scan",
-      ["openclaw", "scan", "--agents", openclaw.agents.join(","), "--max-age-hours", String(OPENCLAW_SCAN_MAX_AGE_HOURS)],
+      ["openclaw", "scan", "--agents", openclaw.agents.join(","), "--max-age-hours", String(OPENCLAW_SCAN_MAX_AGE_HOURS), "--world", openclaw.world],
       OPENCLAW_SCAN_MIN,
       envPath,
     );

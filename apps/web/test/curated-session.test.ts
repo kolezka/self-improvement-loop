@@ -1486,3 +1486,29 @@ describe("save confirmation survives a superseding refresh", () => {
 });
 
 void LOCATION;
+
+describe("embedded in the gateway frame", () => {
+  test("a save is refused with a toast and leaves no pending edit", async () => {
+    const host = hostWithA();
+    const h = await openA(host);
+    h.s.editText(`A words ${DRAFT}`);
+    const g = globalThis as unknown as Record<string, unknown>;
+    const saved = g["window"];
+    const win = {} as Record<string, unknown>;
+    win["self"] = win;
+    win["top"] = {};
+    g["window"] = win;
+    try {
+      const posts = host.writes();
+      await h.s.submit({ kind: "save" });
+      await settle();
+      expect(host.writes()).toBe(posts);
+      expect(h.s.view.editor.pending).toBeNull();
+      expect(h.toasts.at(-1)?.kind).toBe("error");
+      expect(h.s.view.editor.draft?.text).toBe(`A words ${DRAFT}`);
+    } finally {
+      if (saved === undefined) delete g["window"];
+      else g["window"] = saved;
+    }
+  });
+});

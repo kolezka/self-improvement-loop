@@ -259,3 +259,25 @@ Older gateways keep JSONL transcripts and have no `before_prompt_build`.
 2026.9.4 or later `sync` still works but prints a deprecation line: the per
 turn hook replaces it, and writing into `AGENTS.md` bypasses review of the
 agent's own files.
+
+## Screenshots
+
+The console on a real OpenClaw 2026.11.5 gateway (lab container, world `pilot`,
+commit 552d949). The Control UI around it is in Polish.
+
+| View | Screenshot |
+| --- | --- |
+| Control UI nav with **Self-improvement** | ![nav](images/openclaw/gateway/01-control-ui-nav-self-improvement.png) |
+| Overview | ![overview](images/openclaw/gateway/02-overview.png) |
+| Queue | ![queue](images/openclaw/gateway/03-queue.png) |
+| Reflections | ![reflections](images/openclaw/gateway/04-reflections.png) |
+| Reflection detail | ![reflection detail](images/openclaw/gateway/04b-reflection-detail.png) |
+| Logs, live tail | ![logs](images/openclaw/gateway/05-logs.png) |
+| Review, nothing staged | ![review](images/openclaw/gateway/06-review.png) |
+| Artifacts | ![artifacts](images/openclaw/gateway/08-artifacts.png) |
+| Artifact scorecard columns | ![scorecard](images/openclaw/gateway/09a-artifact-scorecard-columns.png) |
+| Artifact preview | ![preview](images/openclaw/gateway/09b-artifact-preview.png) |
+| Loop | ![loop](images/openclaw/gateway/10-loop.png) |
+| Models (endpoint unreachable from the lab container) | ![models](images/openclaw/gateway/11-models.png) |
+| Worlds | ![worlds](images/openclaw/gateway/12-worlds.png) |
+| Overview, light theme | ![light theme](images/openclaw/gateway/13-overview-light-theme.png) |

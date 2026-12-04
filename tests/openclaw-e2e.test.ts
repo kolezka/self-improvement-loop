@@ -15,10 +15,13 @@ import * as review from "@sil/review";
 import { closeState, openState } from "@sil/statedb";
 import * as store from "@sil/store";
 import * as worker from "@sil/worker";
-import { readDelivery } from "../integrations/openclaw/plugin/prompt.mjs";
 import { buildStore } from "../packages/openclaw/test/fixtures/store.ts";
 
 const REPO = join(import.meta.dir, "..");
+// The plugin ships as untyped .mjs for the gateway; load it as the gateway does.
+const PROMPT_MODULE = join(REPO, "integrations/openclaw/plugin/prompt.mjs");
+type Delivery = { prependContext?: string; appendSystemContext?: string; lessonIds: string[] };
+const { readDelivery } = (await import(PROMPT_MODULE)) as { readDelivery: (file: string, log: (m: string) => void, world?: string) => Delivery };
 const CLI = join(REPO, "apps/cli/src/main.ts");
 const AGENT = "software-factory";
 const PATTERN = "verify-callsites";

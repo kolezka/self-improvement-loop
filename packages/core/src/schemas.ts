@@ -49,6 +49,10 @@ export const World = z.object({
   // and UserPromptSubmit. off: lessons stay in the inbox only. Absent means
   // inject; optional so World literals built without it stay valid.
   lessons: z.object({ delivery: z.enum(["inject", "off"]).default("inject") }).optional(),
+  // Pattern slugs the critic may not return in this world, on top of the
+  // built-in CLOSED_PATTERNS in @sil/critic. Absent means none; optional so
+  // World literals built without it stay valid.
+  closed_patterns: z.array(slug).optional(),
   outline: OutlineExport.nullable().default(null),
   llm_config: z.string().nullable().default(null),
   // Claude config dir this world's skills and agents link into. Null keeps the

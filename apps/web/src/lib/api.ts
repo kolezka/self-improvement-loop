@@ -1,3 +1,5 @@
+import { assertWritable } from "./embed.ts";
+
 // Talks to the ops registry over /api/<area>/<verb>. The token lives in the
 // URL fragment (never sent to a server, never logged), mirrored into
 // sessionStorage so a reload does not lose it.
@@ -122,6 +124,7 @@ export async function call(name: string, payload: Record<string, unknown> = {}):
     }
     res = await fetch(url, { headers });
   } else {
+    assertWritable("POST");
     res = await fetch(apiUrl(pathFor(name)), {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },

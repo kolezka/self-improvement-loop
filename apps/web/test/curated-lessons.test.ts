@@ -178,6 +178,22 @@ describe("typed reads", () => {
 describe("mutation outcome mapping", () => {
   const deps = (f: typeof fetch, timeoutMs = 10_000) => ({ fetch: f, headers: HEADERS, timeoutMs });
 
+  test("embedded mutation rejects before fetch", async () => {
+    const f = fakeFetch(() => json(200, {}));
+    const savedWindow = globalThis.window;
+    const win: Record<string, unknown> = {};
+    win.self = win;
+    win.top = {};
+    (globalThis as unknown as Record<string, unknown>)["window"] = win;
+    try {
+      await expect(sendCurationMutation(prepared(), null, deps(f.fn))).rejects.toMatchObject({ name: "ReadOnlyError" });
+      expect(f.calls).toEqual([]);
+    } finally {
+      if (savedWindow === undefined) delete (globalThis as unknown as Record<string, unknown>)["window"];
+      else (globalThis as unknown as Record<string, unknown>)["window"] = savedWindow;
+    }
+  });
+
   test("posts the canonical envelope to the op route and returns the executing store", async () => {
     const receipt = { requestId: REQ, payloadHash: "c".repeat(64), state: "completed", result: { key: KEY, revision: 3, changed: true }, error: null, startedAt: STAMP, finishedAt: STAMP };
     const f = fakeFetch(() => json(200, { version: 1, requestId: REQ, receipt, store: { locationId: LOCATION, installationId: I } }));

@@ -2,6 +2,7 @@
   import type { Component } from "svelte";
   import { onMount, tick } from "svelte";
   import { captureToken, call, dropReloadParam, reloadForBuild } from "./lib/api.ts";
+  import { readOnly, reviewHref } from "./lib/embed.ts";
   import { appState, leaveGuards, toast } from "./lib/state.svelte.ts";
   import { applyTheme, loadThemeMode, saveThemeMode, THEME_MODES, watchSystemTheme, type ThemeMode } from "./lib/theme.ts";
   import { resolvedPendingCount } from "./lib/overview.ts";
@@ -361,6 +362,7 @@
         <strong>{pane.title}</strong>
       </p>
       <div class="topbar__tools">
+        {#if readOnly}<a href={reviewHref(window.location)} target="_blank" rel="noopener">Open review</a>{/if}
         {#if serverStale}
           <span class="chip warn" title="A reload cannot fix this: the process runs the bundle it started with. Restart `sil web`.">Server older than build</span>
         {/if}

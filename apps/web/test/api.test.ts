@@ -118,3 +118,36 @@ describe("apiUrl", () => {
     expect(apiUrl("api/review/list").toString()).toBe("http://127.0.0.1:8766/api/review/list");
   });
 });
+
+describe("embedded operation transport", () => {
+  test("rejects writes without sending them and still fetches reads", async () => {
+    const { call, opsList } = await import("../src/lib/api.ts");
+    const savedFetch = globalThis.fetch;
+    const calls: string[] = [];
+    stubBrowser("http://localhost/plugins/self-improvement-loop/#/review");
+    const win = globalThis.window as unknown as Record<string, unknown>;
+    win.self = win;
+    win.top = {};
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calls.push(String(input));
+      return Response.json(calls.length === 1 ? [
+        { name: "review.accept", tier: "local", gate: "none", doc: "" },
+        { name: "review.detail", tier: "read", gate: "none", doc: "" },
+      ] : { ok: true });
+    }) as typeof fetch;
+    try {
+      await opsList();
+      calls.length = 0;
+      await expect(call("review.accept")).rejects.toMatchObject({ name: "ReadOnlyError" });
+      expect(calls).toEqual([]);
+      await call("review.detail");
+      expect(calls).toEqual(["http://localhost/plugins/self-improvement-loop/api/review/detail"]);
+      calls.length = 0;
+      win.top = win;
+      await call("review.accept");
+      expect(calls).toEqual(["http://localhost/plugins/self-improvement-loop/api/review/accept"]);
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  });
+});

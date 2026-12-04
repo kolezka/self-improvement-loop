@@ -43,8 +43,8 @@ worlds:
 `inject` keeps the behavior described above. `off` leaves lessons in the inbox
 (`sil lessons` still lists them, and they are not counted as delivered) and the
 hooks inject none. Any other value is a config error. The hooks read the setting
-from the hook snapshot, which every `sil` command rewrites; run `sil init` (or
-any `sil` command) after editing the file by hand. A snapshot written before
+from the hook snapshot. After editing the file by hand, run `sil hook-snapshot`
+(or `sil init`) to rewrite it; the next worker pass also rewrites it. A snapshot written before
 this option existed reads as `inject`. The default stays `inject` so an upgrade
 does not silently change what sessions receive; worlds that need every injected
 instruction to pass a human should set `off`.

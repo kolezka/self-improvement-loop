@@ -39,7 +39,7 @@ export const LESSON_LABEL_MAX_CHARS = 80;
 
 /** One line, whitespace collapsed, cut to `max` chars ending in "...". */
 function oneLine(v: unknown, max: number): string {
-  const text = (typeof v === "string" ? v : v == null ? "" : String(v)).replace(/\s+/g, " ").trim();
+  const text = (typeof v === "string" ? v : v == null ? "" : String(v)).replace(/[\s\u0085]+/g, " ").trim();
   return text.length > max ? `${text.slice(0, max - 3)}...` : text;
 }
 

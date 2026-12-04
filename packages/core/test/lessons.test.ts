@@ -102,6 +102,10 @@ describe("selectLessons", () => {
 });
 
 describe("formatLesson", () => {
+  test("NEL and Unicode line and paragraph separators collapse to one line", () => {
+    const line = formatLesson({ id: "a", pattern: "p", text: "one\u0085two\u2028three\u2029four", reflection_id: "r" });
+    expect(line).toBe("Lesson (unreviewed, p, reflection r): one two three four");
+  });
   test("labels the lesson unreviewed and names the reflection it came from", () => {
     expect(formatLesson({ id: "a", pattern: "p", text: "t", reflection_id: "2026-12-01-r1" })).toBe(
       "Lesson (unreviewed, p, reflection 2026-12-01-r1): t",

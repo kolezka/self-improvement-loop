@@ -94,6 +94,17 @@ describe("coerceSnapshot", () => {
     expect(snap.worlds.map((w) => w.lessons_delivery)).toEqual(["inject", "off", "off", "inject"]);
   });
 
+  test("the built-in fallback world keeps an opted-out default world's lessons_delivery", () => {
+    const identity = (p: string) => p;
+    const snap = coerceSnapshot(
+      { worlds: [{ name: "default", repos: ["/owned"], lessons_delivery: "off" }] },
+      DEFAULTS,
+    );
+    const w = resolveWorld(snap, "/elsewhere", identity, defaultWorldFor("/t"));
+    expect(w.name).toBe("default");
+    expect(w.lessons_delivery).toBe("off");
+  });
+
   test("a non-finite version falls back", () => {
     expect(coerceSnapshot({ version: Number.NaN }, DEFAULTS).version).toBe(1);
   });

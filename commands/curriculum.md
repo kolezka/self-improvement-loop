@@ -15,7 +15,7 @@ sil_root="${CLAUDE_PLUGIN_ROOT}"
 ```
 
 Report each pattern's count, watermark and action (promote, refine, over-cap,
-below-threshold, observing, escalate, retire-candidate, ineffective, done). Do not claim anything was staged.
+below-threshold, observing, escalate, retire-candidate, done). Do not claim anything was staged.
 
 ## `$1` is `apply`: run it
 

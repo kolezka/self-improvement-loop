@@ -238,7 +238,7 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
     // Never executed, but reported: an escalation has spent its redraft budget
     // and only a human can move it, so a report without it hides the work.
     else if (action.action === "escalate") report.escalations.push({ pattern: action.pattern, reason: action.reason, options: [...ESCALATION_OPTIONS] });
-    // `done` is silent; `retire-candidate`, `ineffective` and `observing` are
+    // `done` is silent; `retire-candidate` and `observing` are
     // proposals for a human that this function deliberately never executes.
   }
 

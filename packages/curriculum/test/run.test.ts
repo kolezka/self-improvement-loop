@@ -184,7 +184,6 @@ describe("escalations in the run report", () => {
       planned("stuck-pattern", "escalate", reason),
       planned("quiet-pattern", "observing", "current version seen in 3/20 reflected sessions"),
       planned("idle-pattern", "retire-candidate", "never used"),
-      planned("flat-pattern", "ineffective", "measured"),
     ];
 
     for (const apply of [false, true]) {

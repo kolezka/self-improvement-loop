@@ -340,21 +340,15 @@ describe("scorecards", () => {
     expect(action.reason).toContain("45 days");
   });
 
-  test("an ineffective promoted artifact is reported, with the scorecard's reason, and spends no cap", () => {
+  test("a measured long-bad retire-candidate is reported with its rates and spends no cap", () => {
     addReflections(world, "aaa-pattern", 4);
     addReflections(world, "bbb-pattern", 3);
     writeLedger(world, [entry({ pattern: "aaa-pattern", promoted_at_count: 4, status: "promoted", artifact_type: "rule" })]);
-    const reason = "recurs in 379 per 1000 reflected sessions since promotion (38/100), against 11 per 1000 before it (2/180)";
-    const cards = cardRows([{ ref: "rule:aaa-pattern", type: "rule", name: "aaa-pattern", proposal: "ineffective", reason }]);
+    const reason = "recurs in 379 per 1000 reflected sessions since promotion (38/100), against 11 per 1000 before it (2/180), promoted over 45d ago";
+    const cards = cardRows([{ ref: "rule:aaa-pattern", type: "rule", name: "aaa-pattern", proposal: "retire-candidate", reason }]);
     const a = actions(plan(world, makeCfg({ threshold: 3, per_run_cap: 1 }), { cards }));
-    expect(a["aaa-pattern"]).toMatchObject({ action: "ineffective", reason });
+    expect(a["aaa-pattern"]).toMatchObject({ action: "retire-candidate", reason });
     expect(a["bbb-pattern"]!.action).toBe("promote");
-  });
-
-  test("an ineffective promoted artifact with no reflections still reaches the plan", () => {
-    writeLedger(world, [entry({ pattern: PATTERN, promoted_at_count: 4, status: "promoted", artifact_type: "rule" })]);
-    const cards = cardRows([{ ref: `rule:${PATTERN}`, type: "rule", name: PATTERN, proposal: "ineffective", reason: "measured" }]);
-    expect(actions(plan(world, makeCfg({ threshold: 3 }), { cards }))[PATTERN]).toMatchObject({ action: "ineffective", reason: "measured" });
   });
 
   test("a retire-candidate never spends cap", () => {

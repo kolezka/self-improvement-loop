@@ -722,7 +722,7 @@ describe("alias lookup is by own key", () => {
   }
 });
 
-describe("measured retire: injection is not use, and the ineffective proposal", () => {
+describe("measured retire: injection is not use, and the measured proposal", () => {
   const PATTERN = "measured";
   function promotedRule(promotedDaysAgo: number): void {
     const ledger: Ledger = {
@@ -753,15 +753,48 @@ describe("measured retire: injection is not use, and the ineffective proposal", 
   const helpful = () =>
     fsx.appendJsonl(paths.criticFeedbackFile(), { ref: `rule:${PATTERN}`, verdict: "helpful", reflection_id: "rh", ts: iso(daysAgo(3)), world: "default" });
 
-  test("a rule injected in every session but never used, fired or rated is a retire candidate", () => {
+  // Policy (user, 2026-12-04): old and working is kept; very bad for long is
+  // retired; bad for a while, or new and bad, is refined.
+  test("an old injected rule with no complaints is kept, not a retire candidate", () => {
     promotedRule(60);
     inject(2, "s1");
     inject(3, "s2", true);
     const card = cardOf();
     expect(card.injected_30d).toBe(2);
     expect(card.uses_30d).toBe(0);
-    expect(card.proposal).toBe("retire-candidate");
-    expect(card.reason).toContain("injected in 2 session(s) but never used");
+    expect(card.proposal).toBe("keep");
+  });
+
+  const misfire = (n: number) => {
+    for (let i = 0; i < n; i++) {
+      fsx.appendJsonl(paths.criticFeedbackFile(), { ref: `rule:${PATTERN}`, verdict: "misfired", reflection_id: `rm${i}`, ts: iso(daysAgo(1)), world: "default" });
+    }
+  };
+
+  test("an old injected rule with misfire complaints is refined", () => {
+    promotedRule(60);
+    inject(2, "s1", true);
+    inject(3, "s2", true);
+    inject(4, "s3");
+    misfire(3);
+    expect(cardOf().proposal).toBe("refine");
+  });
+
+  test("a new rule with misfire complaints is refined, not left as new", () => {
+    promotedRule(3);
+    inject(1, "s1", true);
+    misfire(3);
+    expect(cardOf().proposal).toBe("refine");
+  });
+
+  test("a rule measured as not working, promoted under the retire window, is refined", () => {
+    promotedRule(30);
+    helpful();
+    sessions(span(100, 120, 31), 2);
+    sessions(span(INEFFECTIVE_MIN_SESSIONS + 10, 29, 1), 6);
+    const card = cardOf();
+    expect(card.proposal).toBe("refine");
+    expect(card.reason).toContain("per 1000 reflected sessions since promotion");
   });
 
   test("an injected rule with a helpful critic verdict is not a retire candidate", () => {
@@ -778,28 +811,28 @@ describe("measured retire: injection is not use, and the ineffective proposal", 
     expect(cardOf().proposal).not.toBe("retire-candidate");
   });
 
-  test("ineffective when the rate since promotion is no lower than the baseline, both rates in the reason", () => {
+  test("retire candidate when, past the retire window, the rate since promotion is no lower than the baseline", () => {
     promotedRule(90);
     helpful();
     sessions(span(100, 120, 91), 2); // 20 per 1000 before
     sessions(span(INEFFECTIVE_MIN_SESSIONS + 10, 80, 10), 6); // 100 per 1000 after
     const card = cardOf();
     expect(card.rate_since_promotion).toEqual({ sessions: 60, hits: 6, rate: 0.1 });
-    expect(card.proposal).toBe("ineffective");
-    expect(card.reason).toBe("recurs in 100 per 1000 reflected sessions since promotion (6/60), against 20 per 1000 before it (2/100)");
+    expect(card.proposal).toBe("retire-candidate");
+    expect(card.reason).toBe("recurs in 100 per 1000 reflected sessions since promotion (6/60), against 20 per 1000 before it (2/100), promoted over 45d ago");
   });
 
-  test("no ineffective below the minimum sample since promotion", () => {
+  test("no measured verdict below the minimum sample since promotion", () => {
     promotedRule(90);
     helpful();
     sessions(span(100, 120, 91), 2);
     sessions(span(INEFFECTIVE_MIN_SESSIONS - 1, 80, 10), 10);
     const card = cardOf();
     expect(card.rate_since_promotion!.sessions).toBe(INEFFECTIVE_MIN_SESSIONS - 1);
-    expect(card.proposal).not.toBe("ineffective");
+    expect(card.proposal).toBe("keep");
   });
 
-  test("no ineffective when the rule cut the rate", () => {
+  test("no measured verdict when the rule cut the rate", () => {
     promotedRule(90);
     helpful();
     sessions(span(100, 120, 91), 20); // 200 per 1000 before
@@ -807,7 +840,7 @@ describe("measured retire: injection is not use, and the ineffective proposal", 
     expect(cardOf().proposal).toBe("keep");
   });
 
-  test("no ineffective when nothing recurred since promotion, even on a zero baseline", () => {
+  test("no measured verdict when nothing recurred since promotion, even on a zero baseline", () => {
     promotedRule(90);
     helpful();
     sessions(span(100, 120, 91), 0);

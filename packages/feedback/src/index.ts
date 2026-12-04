@@ -331,7 +331,7 @@ function recurrenceSince(entry: Ledger["entries"][string] | undefined, created: 
   return created.filter((c) => c >= day).length;
 }
 
-/** Reflected sessions since promotion before the `ineffective` proposal may
+/** Reflected sessions since promotion before a measured refine or retire may
  * judge a rule. Well above `observe_min_sessions` (the floor for any rate at
  * all) because this one names an artifact for retirement: at 50 sessions one
  * stray hit moves the rate by 2 points, not 10. */
@@ -380,15 +380,28 @@ function propose(
   // hid a migrated row behind `new` for a week.
   const newDt = parseTs(entry?.promoted_at ?? null);
 
+  // Counted past the snapshot stamped at the last stage or reject, so complaints
+  // a human already answered do not propose the same refine again.
+  const seen = entry?.feedback ? entry.feedback.misfired + entry.feedback.human_bad : 0;
+  const complained = misfired + humanBad - seen >= 2 && misfired + humanBad > helpful + humanGood;
+  const complaint: [Scorecard["proposal"], string] = [
+    "refine",
+    `misfired+human_bad=${misfired + humanBad} exceeds helpful+human_good=${helpful + humanGood}`,
+  ];
+
+  // Policy: a rule that works is kept however old it is; one that is new, or
+  // bad for a while, is refined; only one measured bad for a long time retires.
   if (newDt !== null && newDt.getTime() >= now.getTime() - 7 * 86_400_000) {
+    if (complained) return complaint;
     const days = Math.floor((now.getTime() - newDt.getTime()) / 86_400_000);
     return ["new", `promoted ${days}d ago, within the 7 day new window`];
   }
 
   // An inline rule lives in a CLAUDE.md the loop does not inject, so its uses
-  // are never counted. Zero uses says nothing about it.
+  // are never counted. Zero uses says nothing about it. An injected rule with
+  // no complaint is working as far as anything measures, so it is kept.
   const uncounted = entry !== undefined && entry.origin === "inline" && servedType(entry) === "rule";
-  if (entry !== undefined && entry.status === "promoted" && !uncounted && uses + fires === 0 && humanGood === 0 && helpful === 0) {
+  if (entry !== undefined && entry.status === "promoted" && !uncounted && uses + fires + injected === 0 && humanGood === 0 && helpful === 0) {
     const lastDt = parseTs(lastUsed);
     const basisDt = lastDt ?? promotedDt;
     const stale = basisDt === null || basisDt.getTime() < retireCutoff.getTime();
@@ -400,8 +413,7 @@ function propose(
           : basisDt !== null
             ? `${used}, promoted ${promotedTs}, older than ${retireDays}d`
             : "no parsable date to judge staleness from";
-      const served = injected > 0 ? `, injected in ${injected} session(s) but never used` : "";
-      return ["retire-candidate", `no uses or fires in the last window${served}, ${basis}`];
+      return ["retire-candidate", `no uses, fires or injections in the last window, ${basis}`];
     }
   }
 
@@ -419,18 +431,12 @@ function propose(
     }
   }
 
-  // Counted past the snapshot stamped at the last stage or reject, so complaints
-  // a human already answered do not propose the same refine again.
-  const seen = entry?.feedback ? entry.feedback.misfired + entry.feedback.human_bad : 0;
-  if (misfired + humanBad - seen >= 2 && misfired + humanBad > helpful + humanGood) {
-    return ["refine", `misfired+human_bad=${misfired + humanBad} exceeds helpful+human_good=${helpful + humanGood}`];
-  }
+  if (complained) return complaint;
 
   // Measured, not inferred from use counts: enough sessions since promotion
   // and the pattern recurs at least as often as it did before. Hits must be
-  // real, so 0 >= 0 never names a rule that stopped the failure. Checked after
-  // refine, so a redraft the loop can run itself still wins; this one only
-  // speaks when nothing else would and the rule would otherwise read `keep`.
+  // real, so 0 >= 0 never names a rule that stopped the failure. Past the
+  // retire window that is bad for a long time and retires; inside it, refine.
   const base = rates.rate_baseline;
   const since = rates.rate_since_promotion;
   if (
@@ -445,11 +451,11 @@ function propose(
     since.rate >= base.rate
   ) {
     const per1000 = (r: number): number => Math.round(r * 1000);
-    return [
-      "ineffective",
+    const measured =
       `recurs in ${per1000(since.rate)} per 1000 reflected sessions since promotion (${since.hits}/${since.sessions}), ` +
-        `against ${per1000(base.rate)} per 1000 before it (${base.hits}/${base.sessions})`,
-    ];
+      `against ${per1000(base.rate)} per 1000 before it (${base.hits}/${base.sessions})`;
+    const longBad = promotedDt !== null && promotedDt.getTime() < retireCutoff.getTime();
+    return longBad ? ["retire-candidate", `${measured}, promoted over ${retireDays}d ago`] : ["refine", measured];
   }
 
   return ["keep", "no signal strong enough to change"];

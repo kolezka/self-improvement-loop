@@ -6,6 +6,7 @@ import { paths } from "@sil/core";
 import {
   HOOK_BINS,
   install,
+  LAUNCHD_OPENCLAW_PLISTS,
   LAUNCHD_WORKER_PLIST,
   launchdDir,
   LEGACY_LAUNCHD_PLISTS,
@@ -16,6 +17,8 @@ import {
   renderSystemd,
   shimPath,
   show,
+  SYSTEMD_OPENCLAW_TIMERS,
+  SYSTEMD_OPENCLAW_UNITS,
   SYSTEMD_WEB_UNIT,
   systemdDir,
   uninstall,
@@ -480,5 +483,60 @@ describe("install", () => {
     expect(workerPath(`${dir}:/usr/bin`)).toBe(`${dir}:/usr/bin:/bin:/usr/sbin:/sbin`);
     const { resolvedBins } = install("systemd", 60, false, () => {}, `${dir}:/usr/bin`);
     for (const bin of HOOK_BINS) expect(bin in resolvedBins).toBe(false);
+  });
+});
+
+describe("OpenClaw gateway jobs", () => {
+  const OC = { agents: ["software-factory", "sre"], world: "synergy" };
+
+  test("systemd adds the scan and deliver timers, reads the env file and delivers after a worker pass", () => {
+    const units = renderSystemd(60, true, OS_MINIMAL_PATH, OC);
+    for (const name of SYSTEMD_OPENCLAW_UNITS) expect(Object.keys(units)).toContain(name);
+    expect(units["sil-openclaw-scan.service"]).toContain(`${shimPath()} openclaw scan --agents software-factory,sre --max-age-hours 24`);
+    expect(units["sil-openclaw-scan.timer"]).toContain("OnUnitActiveSec=10min");
+    expect(units["sil-deliver.service"]).toContain(`ExecStart=${shimPath()} openclaw deliver --world synergy`);
+    expect(units["sil-deliver.timer"]).toContain("OnUnitActiveSec=2min");
+    expect(units["sil-worker.service"]).toContain(`ExecStartPost=${shimPath()} openclaw deliver --world synergy`);
+    for (const name of ["sil-worker.service", SYSTEMD_WEB_UNIT, "sil-openclaw-scan.service", "sil-deliver.service"]) {
+      expect(units[name]).toContain("EnvironmentFile=%h/.config/sil/env");
+    }
+    for (const content of Object.values(units)) expect(LONG_DASH_RE.test(content)).toBe(false);
+  });
+
+  test("without OpenClaw nothing gateway shaped is rendered", () => {
+    const units = renderSystemd(60, true, OS_MINIMAL_PATH);
+    expect(Object.keys(units).sort()).toEqual([SYSTEMD_WEB_UNIT, "sil-worker.service", "sil-worker.timer"].sort());
+    for (const content of Object.values(units)) {
+      expect(content).not.toContain("EnvironmentFile");
+      expect(content).not.toContain("openclaw");
+    }
+  });
+
+  test("launchd adds a scan and a deliver agent", () => {
+    const units = renderLaunchd(60, false, OS_MINIMAL_PATH, OC);
+    for (const name of LAUNCHD_OPENCLAW_PLISTS) expect(Object.keys(units)).toContain(name);
+    expect(units[LAUNCHD_OPENCLAW_PLISTS[1]]).toContain("<string>deliver</string>");
+    expect(units[LAUNCHD_OPENCLAW_PLISTS[1]]).toContain("<integer>120</integer>");
+    expect(unitPath("launchd", units[LAUNCHD_OPENCLAW_PLISTS[0]]!)).not.toBeNull();
+  });
+
+  test("install enables both timers and uninstall removes every gateway unit", () => {
+    const calls: string[] = [];
+    install("systemd", 60, false, (cmd) => void calls.push(cmd.join(" ")), OS_MINIMAL_PATH, OC);
+    for (const t of SYSTEMD_OPENCLAW_TIMERS) expect(calls).toContain(`systemctl --user enable --now ${t}`);
+    const removed = uninstall("systemd", () => {});
+    for (const name of SYSTEMD_OPENCLAW_UNITS) expect(removed).toContain(join(systemdDir(), name));
+    expect(show().systemd).toEqual([]);
+  });
+
+  test("an agent id that could inject into ExecStart is refused before anything is written", () => {
+    expect(() => install("systemd", 60, false, () => {}, OS_MINIMAL_PATH, { agents: ["a b;rm"], world: "synergy" })).toThrow(/invalid OpenClaw agent id/);
+    expect(existsSync(join(systemdDir(), "sil-worker.service"))).toBe(false);
+  });
+
+  test("the CLI wants the agents and the world together", () => {
+    expect(cmdScheduleInstall({ systemd: true, openclawAgents: "software-factory" }, () => {})).toBe(2);
+    expect(cmdScheduleInstall({ systemd: true, openclawAgents: "", openclawWorld: "synergy" }, () => {})).toBe(2);
+    expect(existsSync(join(systemdDir(), "sil-worker.service"))).toBe(false);
   });
 });

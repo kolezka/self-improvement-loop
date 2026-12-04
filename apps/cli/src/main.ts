@@ -362,6 +362,8 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .option("--launchd")
     .option("--web")
     .option("--interval-min <n>", "", intOption)
+    .option("--openclaw-agents <ids>", "comma separated OpenClaw agent ids: adds the store scan and plugin delivery jobs")
+    .option("--openclaw-world <name>", "world the OpenClaw plugin's delivery cache is written for")
     .action(wire((opts) => cmdScheduleInstall(opts)));
   sched.command("uninstall").action(wire(() => cmdScheduleUninstall()));
   sched.command("show").action(wire(() => cmdScheduleShow()));

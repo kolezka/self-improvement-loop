@@ -13,6 +13,28 @@ import { paths } from "@sil/core";
 
 export const SYSTEMD_WORKER_UNITS = ["sil-worker.service", "sil-worker.timer"] as const;
 export const SYSTEMD_WEB_UNIT = "sil-web.service";
+export const SYSTEMD_OPENCLAW_UNITS = ["sil-openclaw-scan.service", "sil-openclaw-scan.timer", "sil-deliver.service", "sil-deliver.timer"] as const;
+export const SYSTEMD_OPENCLAW_TIMERS = ["sil-openclaw-scan.timer", "sil-deliver.timer"] as const;
+export const LAUNCHD_OPENCLAW_PLISTS = ["com.raqz.sil-openclaw-scan.plist", "com.raqz.sil-deliver.plist"] as const;
+/** Holds LITELLM_API_KEY and SIL_REDACTION_PATTERNS on a gateway host. */
+export const OPENCLAW_ENV_FILE = "%h/.config/sil/env";
+export const OPENCLAW_SCAN_MIN = 10;
+export const OPENCLAW_DELIVER_MIN = 2;
+export const OPENCLAW_SCAN_MAX_AGE_HOURS = 24;
+
+/** The gateway jobs: scan the agents' stores, refresh the plugin's cache. */
+export interface OpenclawSchedule {
+  agents: string[];
+  world: string;
+}
+
+export function validateOpenclawSchedule(oc: OpenclawSchedule): void {
+  if (oc.agents.length === 0) throw new Error("--openclaw-agents needs at least one agent id");
+  for (const id of oc.agents) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) throw new Error(`invalid OpenClaw agent id ${JSON.stringify(id)}`);
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(oc.world)) throw new Error(`invalid world name ${JSON.stringify(oc.world)}`);
+}
 export const LAUNCHD_WORKER_PLIST = "com.raqz.sil-worker.plist";
 export const LAUNCHD_WEB_PLIST = "com.raqz.sil-web.plist";
 /** Labels written by earlier releases; uninstall still removes them. */
@@ -101,9 +123,16 @@ function systemdPathLine(path: string): string {
   return `Environment="PATH=${path.replace(/%/g, "%%")}"`;
 }
 
-export function renderSystemd(intervalMin: number, web: boolean, envPath: string): Record<string, string> {
+function systemdTimer(description: string, everyMin: number): string {
+  return ["[Unit]", `Description=${description}`, "", "[Timer]", "OnBootSec=2min", `OnUnitActiveSec=${everyMin}min`, "", "[Install]", "WantedBy=timers.target", ""].join("\n");
+}
+
+export function renderSystemd(intervalMin: number, web: boolean, envPath: string, openclaw?: OpenclawSchedule): Record<string, string> {
   const shim = shimPath();
-  const pathLine = systemdPathLine(workerPath(envPath));
+  // A missing env file fails the unit on purpose: without it the gateway
+  // worker would reflect with no model key and no redaction patterns.
+  const pathLine = systemdPathLine(workerPath(envPath)) + (openclaw ? `\nEnvironmentFile=${OPENCLAW_ENV_FILE}` : "");
+  const deliver = openclaw ? `${shim} openclaw deliver --world ${openclaw.world}` : "";
   const units: Record<string, string> = {
     "sil-worker.service": [
       "[Unit]",
@@ -113,6 +142,9 @@ export function renderSystemd(intervalMin: number, web: boolean, envPath: string
       "Type=oneshot",
       pathLine,
       `ExecStart=${shim} worker --once`,
+      // A lesson accepted or retired since the last pass reaches the gateway
+      // without waiting for the deliver timer.
+      ...(openclaw ? [`ExecStartPost=${deliver}`] : []),
       "",
     ].join("\n"),
     "sil-worker.timer": [
@@ -146,6 +178,30 @@ export function renderSystemd(intervalMin: number, web: boolean, envPath: string
       "WantedBy=default.target",
       "",
     ].join("\n");
+  }
+  if (openclaw) {
+    units["sil-openclaw-scan.service"] = [
+      "[Unit]",
+      "Description=self-improvement-loop: queue finished OpenClaw sessions",
+      "",
+      "[Service]",
+      "Type=oneshot",
+      pathLine,
+      `ExecStart=${shim} openclaw scan --agents ${openclaw.agents.join(",")} --max-age-hours ${OPENCLAW_SCAN_MAX_AGE_HOURS}`,
+      "",
+    ].join("\n");
+    units["sil-openclaw-scan.timer"] = systemdTimer("self-improvement-loop OpenClaw scan schedule", OPENCLAW_SCAN_MIN);
+    units["sil-deliver.service"] = [
+      "[Unit]",
+      "Description=self-improvement-loop: refresh the OpenClaw plugin's lesson cache",
+      "",
+      "[Service]",
+      "Type=oneshot",
+      pathLine,
+      `ExecStart=${deliver}`,
+      "",
+    ].join("\n");
+    units["sil-deliver.timer"] = systemdTimer("self-improvement-loop OpenClaw delivery schedule", OPENCLAW_DELIVER_MIN);
   }
   return units;
 }
@@ -319,7 +375,25 @@ function launchdPathKeys(envPath: string): string[] {
   return ["  <key>EnvironmentVariables</key><dict>", `    <key>PATH</key><string>${path}</string>`, "  </dict>"];
 }
 
-export function renderLaunchd(intervalMin: number, web: boolean, envPath: string): Record<string, string> {
+function launchdInterval(label: string, args: string[], everyMin: number, envPath: string): string {
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0"><dict>',
+    `  <key>Label</key><string>com.raqz.sil-${label}</string>`,
+    "  <key>ProgramArguments</key><array>",
+    ...[shimPath(), ...args].map((a) => `    <string>${xmlEscape(a)}</string>`),
+    "  </array>",
+    `  <key>StartInterval</key><integer>${everyMin * 60}</integer>`,
+    "  <key>RunAtLoad</key><true/>",
+    ...launchdPathKeys(envPath),
+    ...launchdLogKeys("worker"),
+    "</dict></plist>",
+    "",
+  ].join("\n");
+}
+
+export function renderLaunchd(intervalMin: number, web: boolean, envPath: string, openclaw?: OpenclawSchedule): Record<string, string> {
   const shim = xmlEscape(shimPath());
   const intervalS = intervalMin * 60;
   const units: Record<string, string> = {
@@ -358,6 +432,15 @@ export function renderLaunchd(intervalMin: number, web: boolean, envPath: string
       "</dict></plist>",
       "",
     ].join("\n");
+  }
+  if (openclaw) {
+    units[LAUNCHD_OPENCLAW_PLISTS[0]] = launchdInterval(
+      "openclaw-scan",
+      ["openclaw", "scan", "--agents", openclaw.agents.join(","), "--max-age-hours", String(OPENCLAW_SCAN_MAX_AGE_HOURS)],
+      OPENCLAW_SCAN_MIN,
+      envPath,
+    );
+    units[LAUNCHD_OPENCLAW_PLISTS[1]] = launchdInterval("deliver", ["openclaw", "deliver", "--world", openclaw.world], OPENCLAW_DELIVER_MIN, envPath);
   }
   return units;
 }
@@ -404,14 +487,22 @@ export interface InstallResult {
  * re-running overwrites the same files. `envPath` resolves WORKER_BINS; it
  * defaults to this process's own PATH, the interactive shell `sil schedule
  * install` normally runs under. */
-export function install(kind: "systemd" | "launchd", intervalMin = 60, web = false, run: Runner = realRunner, envPath: string = process.env["PATH"] ?? ""): InstallResult {
+export function install(
+  kind: "systemd" | "launchd",
+  intervalMin = 60,
+  web = false,
+  run: Runner = realRunner,
+  envPath: string = process.env["PATH"] ?? "",
+  openclaw?: OpenclawSchedule,
+): InstallResult {
+  if (openclaw) validateOpenclawSchedule(openclaw);
   installShim();
   const resolvedBins = resolveWorkerBins(envPath);
   if (kind === "systemd") {
     const d = systemdDir();
     mkdirSync(d, { recursive: true });
     const written: string[] = [];
-    for (const [name, content] of Object.entries(renderSystemd(intervalMin, web, envPath))) {
+    for (const [name, content] of Object.entries(renderSystemd(intervalMin, web, envPath, openclaw))) {
       const p = join(d, name);
       writeFileSync(p, content, "utf8");
       written.push(p);
@@ -419,6 +510,7 @@ export function install(kind: "systemd" | "launchd", intervalMin = 60, web = fal
     run(["systemctl", "--user", "daemon-reload"]);
     run(["systemctl", "--user", "enable", "--now", "sil-worker.timer"]);
     if (web) run(["systemctl", "--user", "enable", "--now", SYSTEMD_WEB_UNIT]);
+    if (openclaw) for (const t of SYSTEMD_OPENCLAW_TIMERS) run(["systemctl", "--user", "enable", "--now", t]);
     return { written, resolvedBins };
   }
   if (kind === "launchd") {
@@ -427,7 +519,7 @@ export function install(kind: "systemd" | "launchd", intervalMin = 60, web = fal
     // launchd does not create the parent dir of StandardOutPath.
     mkdirSync(dirname(paths.logFile("worker")), { recursive: true });
     const written: string[] = [];
-    for (const [name, content] of Object.entries(renderLaunchd(intervalMin, web, envPath))) {
+    for (const [name, content] of Object.entries(renderLaunchd(intervalMin, web, envPath, openclaw))) {
       const p = join(d, name);
       writeFileSync(p, content, "utf8");
       written.push(p);
@@ -448,8 +540,9 @@ export function uninstall(kind: "systemd" | "launchd", run: Runner = realRunner)
     const d = systemdDir();
     run(["systemctl", "--user", "disable", "--now", "sil-worker.timer"]);
     run(["systemctl", "--user", "disable", "--now", SYSTEMD_WEB_UNIT]);
+    for (const t of SYSTEMD_OPENCLAW_TIMERS) run(["systemctl", "--user", "disable", "--now", t]);
     const removed: string[] = [];
-    for (const name of [...SYSTEMD_WORKER_UNITS, SYSTEMD_WEB_UNIT]) {
+    for (const name of [...SYSTEMD_WORKER_UNITS, SYSTEMD_WEB_UNIT, ...SYSTEMD_OPENCLAW_UNITS]) {
       const p = join(d, name);
       if (existsSync(p)) {
         rmSync(p);
@@ -462,7 +555,7 @@ export function uninstall(kind: "systemd" | "launchd", run: Runner = realRunner)
   if (kind === "launchd") {
     const d = launchdDir();
     const removed: string[] = [];
-    for (const name of [LAUNCHD_WORKER_PLIST, LAUNCHD_WEB_PLIST, ...LEGACY_LAUNCHD_PLISTS]) {
+    for (const name of [LAUNCHD_WORKER_PLIST, LAUNCHD_WEB_PLIST, ...LAUNCHD_OPENCLAW_PLISTS, ...LEGACY_LAUNCHD_PLISTS]) {
       const p = join(d, name);
       if (existsSync(p)) {
         run(["launchctl", "unload", p]);

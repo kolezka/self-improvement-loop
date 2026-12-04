@@ -92,3 +92,16 @@ export function normalizeCurriculum(raw: Record<string, unknown>): CurriculumEnt
     return { world, report: null, error: "unrecognized curriculum result" };
   });
 }
+
+/** The Last run card's text when the status carries no run summary. In the
+ * gateway the summary is this world's, and a run recorded before the worker
+ * kept one per world has none, so "never ran" would be wrong there. */
+export function noRunText(gateway: boolean): { title: string; detail: string } {
+  if (gateway) {
+    return {
+      title: "No run recorded for this world yet.",
+      detail: "The next worker run records one; runs from before this version are not split by world.",
+    };
+  }
+  return { title: "No run recorded yet.", detail: "Run the worker to reflect on queued sessions." };
+}

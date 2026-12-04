@@ -45,13 +45,20 @@ export interface InstallOptions {
   world?: string;
   workspace?: string;
   enable?: boolean;
+  agents?: string[];
+  gatewayOrigin?: string;
 }
 
 export function cmdOpenclawInstall(opts: InstallOptions): number {
   requireOpenclaw();
   const cfg = loadConfig();
   const world = resolveWorld(cfg, opts.world);
-  const result = installIntegration({ world: world.name, workspace: opts.workspace, enable: opts.enable === true });
+  const agents = opts.agents ?? [];
+  const result = installIntegration({
+    world: world.name, workspace: opts.workspace, enable: opts.enable === true,
+    agents, gatewayOrigin: opts.gatewayOrigin, webPort: cfg.web.port,
+  });
+  if (agents.length === 0) console.error("warning: no agents configured; OpenClaw hooks are disabled. Re-run install with --agents <id...>");
 
   console.log(`plugin  ${result.plugin_dir}`);
   console.log(`skill   ${result.skill_file}`);

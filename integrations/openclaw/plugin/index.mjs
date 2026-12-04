@@ -24,6 +24,9 @@ function loadSettings(api, warn) {
   }
   const configured = { ...installed, ...api.pluginConfig };
   const absolute = (key) => typeof configured[key] === "string" && isAbsolute(configured[key]) ? configured[key] : undefined;
+  const origin = configured.gatewayOrigin;
+  const gatewayOrigin = typeof origin === "string" && /^https?:\/\/[\w.:[\]-]+$/i.test(origin) ? URL.parse(origin)?.origin : undefined;
+  if (origin !== undefined && !gatewayOrigin) warn("sil gatewayOrigin must be scheme://host[:port]; gateway writes disabled");
   return {
     sil: typeof configured.sil === "string" && configured.sil.trim() ? configured.sil : undefined,
     world: typeof configured.world === "string" && configured.world.trim() ? configured.world : undefined,
@@ -31,11 +34,11 @@ function loadSettings(api, warn) {
     cacheFile: absolute("cacheFile"),
     webPort: configured.webPort,
     tokenFile: absolute("tokenFile"),
-    gatewayOrigin: configured.gatewayOrigin,
+    gatewayOrigin,
   };
 }
 
-function register(api) {
+function register(api, loadRuntime) {
   const warn = (message) => api.logger?.warn(message);
   const settings = loadSettings(api, warn);
   const seen = new Set();
@@ -83,7 +86,7 @@ function register(api) {
     if (contribution.appendSystemContext || contribution.prependContext) return contribution;
   }));
 
-  api.registerHttpRoute({ path: PREFIX, match: "prefix", auth: "gateway", handler: makeRoute(settings, warn) });
+  api.registerHttpRoute({ path: PREFIX, match: "prefix", auth: "gateway", handler: makeRoute(settings, warn, loadRuntime) });
   const controls = api.session?.controls;
   if (typeof controls?.registerControlUiDescriptor === "function") {
     controls.registerControlUiDescriptor({ surface: "tab", id: "loop", label: "Self-improvement", slug: "self-improvement", group: "control", requiredScopes: ["operator.read"], path: `${PREFIX}/` });
@@ -94,4 +97,8 @@ function register(api) {
 }
 
 // Plain definePluginEntry shape; gateway loading still needs a host check.
-export default { id, name, description, register };
+export function createPlugin(loadRuntime = () => import("openclaw/plugin-sdk/plugin-runtime")) {
+  return { id, name, description, register: (api) => register(api, loadRuntime) };
+}
+
+export default createPlugin();

@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { loadConfig, saveConfig } from "@sil/core";
 import { closeState, readRecords } from "@sil/statedb";
 import { listLessons, putLesson } from "@sil/store";
 import { run } from "../src/main.ts";
@@ -93,6 +94,45 @@ describe("sil openclaw install", () => {
     expect(status["plugin_installed"]).toBe(true);
     expect(status["skill_installed"]).toBe(true);
     expect(status["plugin_enabled"]).toBe(false);
+  });
+
+  test("writes the configured port, agents, and canonical gateway origin", async () => {
+    installOpenclaw();
+    expect(await run(["init"])).toBe(0);
+    const cfg = loadConfig();
+    cfg.web.port = 9182;
+    saveConfig(cfg);
+    expect(await run(["openclaw", "install", "--agents", "first", "second", "--gateway-origin", "https://Gateway.example.test:443"])).toBe(0);
+    expect(JSON.parse(readFileSync(join(ocDir, "extensions", "self-improvement-loop", "sil-config.json"), "utf8"))).toMatchObject({
+      webPort: 9182, agents: ["first", "second"], gatewayOrigin: "https://gateway.example.test",
+    });
+  });
+
+  test("rejects an origin with a path before touching the plugin directory", async () => {
+    installOpenclaw();
+    expect(await run(["init"])).toBe(0);
+    const err = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const code = await run(["openclaw", "install", "--gateway-origin", "https://gateway.example.test/console"]);
+      expect(err).toHaveBeenCalledWith(expect.stringContaining("scheme://host[:port]"));
+      expect(code).toBe(1);
+      expect(existsSync(join(ocDir, "extensions", "self-improvement-loop"))).toBe(false);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  test("warns that hooks are disabled when no agents were selected", async () => {
+    installOpenclaw();
+    expect(await run(["init"])).toBe(0);
+    const err = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await run(["openclaw", "install"])).toBe(0);
+      expect(err).toHaveBeenCalledWith(expect.stringContaining("no agents configured"));
+      expect(JSON.parse(readFileSync(join(ocDir, "extensions", "self-improvement-loop", "sil-config.json"), "utf8"))).toMatchObject({ agents: [] });
+    } finally {
+      err.mockRestore();
+    }
   });
 
   test("--enable flips the flag in openclaw.json", async () => {

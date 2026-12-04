@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fsx, RULE_END, RULE_START, World } from "@sil/core";
 import { listLessons, putLesson } from "@sil/store";
+import * as store from "@sil/store";
 import * as openclaw from "../src/index.ts";
 
 let tmp: string;
@@ -79,6 +80,56 @@ test("counting twice for one session counts once; a second session counts again"
   expect(listLessons(world.name)[0]?.deliveries).toBe(1);
   expect(openclaw.recordSessionDelivery(world.name, "s2", ["first"])).toEqual(["first"]);
   expect(listLessons(world.name)[0]?.deliveries).toBe(2);
+});
+
+test("a failure after incrementing the count cannot increment it again on retry", () => {
+  lesson("first");
+  const increment = store.markDelivered;
+  const count = spyOn(store, "markDelivered").mockImplementation((worldName, id) => {
+    increment(worldName, id);
+    throw new Error("fixture interrupted delivery");
+  });
+  try {
+    expect(() => openclaw.recordSessionDelivery(world.name, "s1", ["first"])).toThrow("fixture interrupted delivery");
+  } finally {
+    count.mockRestore();
+  }
+  expect(openclaw.recordSessionDelivery(world.name, "s1", ["first"])).toEqual([]);
+  expect(listLessons(world.name)[0]?.deliveries).toBe(1);
+});
+
+test("an absent lesson does not reserve its ID for later attempts", () => {
+  expect(openclaw.recordSessionDelivery(world.name, "s1", ["first"])).toEqual([]);
+  lesson("first");
+  expect(openclaw.recordSessionDelivery(world.name, "s1", ["first"])).toEqual(["first"]);
+});
+
+test("two concurrent processes count the same session only once", async () => {
+  lesson("first");
+  const module = new URL("../src/delivery.ts", import.meta.url).href;
+  const children = [0, 1].map((i) => Bun.spawn([process.execPath, "-e", `
+    import { recordSessionDelivery } from ${JSON.stringify(module)};
+    await Bun.write("ready-${i}", "ready");
+    while (!(await Bun.file("release").exists())) await Bun.sleep(5);
+    console.log(JSON.stringify(recordSessionDelivery("demo", "same", ["first"])));
+  `], { cwd: tmp, env: { HOME: tmp, SIL_STATE_DIR: tmp, SIL_DATA_DIR: tmp, SIL_CONFIG_DIR: tmp }, stdout: "pipe", stderr: "pipe" }));
+  try {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && ![0, 1].every((i) => existsSync(join(tmp, `ready-${i}`)))) await Bun.sleep(5);
+    expect([0, 1].every((i) => existsSync(join(tmp, `ready-${i}`)))).toBe(true);
+    writeFileSync(join(tmp, "release"), "");
+    const results = await Promise.all(children.map(async (child) => ({
+      code: await child.exited,
+      output: await new Response(child.stdout).text(),
+      error: await new Response(child.stderr).text(),
+    })));
+    for (const result of results) expect({ code: result.code, error: result.error }).toEqual({ code: 0, error: "" });
+    expect(results.map(({ output }) => JSON.parse(output)).flat()).toEqual(["first"]);
+    expect(listLessons(world.name)[0]?.deliveries).toBe(1);
+  } finally {
+    for (const child of children) if (child.exitCode === null) child.kill();
+    await Promise.all(children.map((child) => child.exited));
+  }
 });
 
 test("five sessions archive a lesson instead of offering it again", () => {

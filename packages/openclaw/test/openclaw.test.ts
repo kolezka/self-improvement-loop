@@ -308,7 +308,7 @@ describe("install", () => {
     expect(cfg["state_dir"]).toBe(paths.stateDir());
     expect(cfg["sil"]).toBe(join(REPO_ROOT, "scripts", "sil"));
     expect(cfg["agents"]).toEqual([]);
-    expect(cfg["webPort"]).toBe(8768);
+    expect(cfg["webPort"]).toBe(Config.parse({}).web.port);
     expect(cfg["tokenFile"]).toBe(paths.webTokenFile());
     expect(cfg["cacheFile"]).toBe(join(paths.stateDir(), "openclaw", "delivery-default.json"));
     expect(result.enabled).toBe(false);

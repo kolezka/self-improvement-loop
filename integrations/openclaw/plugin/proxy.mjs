@@ -4,8 +4,9 @@ import { pipeline } from "node:stream/promises";
 
 export const PREFIX = "/plugins/self-improvement-loop";
 const HOST = "127.0.0.1";
+const isRead = (method) => method === "GET" || method === "HEAD";
 
-export function checkRequest(req, gatewayOrigin) {
+export function checkRequest(req, gatewayOrigin, getWriteScope) {
   const raw = req.url ?? "";
   const queryAt = raw.indexOf("?");
   const pathname = queryAt < 0 ? raw : raw.slice(0, queryAt);
@@ -24,16 +25,23 @@ export function checkRequest(req, gatewayOrigin) {
     return { ok: false, status: 400, reason: "invalid plugin route path" };
   }
 
-  if (req.method !== "GET" && req.method !== "HEAD") {
+  if (!isRead(req.method)) {
+    if (!gatewayOrigin) return { ok: false, status: 403, reason: "gatewayOrigin not configured" };
     const { headers } = req;
     if (headers["sec-fetch-dest"]?.toString().trim().toLowerCase() === "iframe") {
       return { ok: false, status: 403, reason: "embedded console is read only" };
     }
-    if (!gatewayOrigin || headers.origin !== gatewayOrigin) {
+    if (headers.origin !== gatewayOrigin) {
       return { ok: false, status: 403, reason: "expected configured gateway Origin" };
     }
     if (typeof headers["content-type"] !== "string" || headers["content-type"].split(";", 1)[0].trim().toLowerCase() !== "application/json") {
       return { ok: false, status: 415, reason: "expected application/json" };
+    }
+    const canWrite = getWriteScope?.();
+    if (canWrite !== true) {
+      return { ok: false, status: 403, reason: canWrite === false
+        ? "operator.write scope required"
+        : "write scope cannot be verified on this gateway" };
     }
   }
   return { ok: true, path: path + query };
@@ -91,14 +99,43 @@ function sendError(res, status, detail) {
   res.end(JSON.stringify({ detail }));
 }
 
-export function makeRoute({ webPort, tokenFile, gatewayOrigin }, warn) {
+export function makeRoute({ webPort, tokenFile, gatewayOrigin }, warn, loadRuntime) {
+  let warnedUnavailable = false;
+  let warnedInsufficient = false;
+  const unavailable = (reason) => {
+    if (warnedUnavailable) return;
+    warnedUnavailable = true;
+    warn(`sil web write scope cannot be verified on this gateway: ${reason}`);
+  };
+  const insufficient = () => {
+    if (warnedInsufficient) return;
+    warnedInsufficient = true;
+    warn("sil web write denied: operator.write scope required");
+  };
+  const loadScope = gatewayOrigin && Promise.resolve().then(loadRuntime).then((runtime) => {
+    const readScope = runtime?.getPluginRuntimeGatewayRequestScope;
+    if (typeof readScope !== "function") throw new Error("getPluginRuntimeGatewayRequestScope is unavailable");
+    return () => {
+      try {
+        const scopes = readScope()?.client?.connect?.scopes;
+        if (!Array.isArray(scopes)) return unavailable("request scope is unavailable");
+        if (scopes.includes("operator.write")) return true;
+        insufficient();
+        return false;
+      } catch (err) {
+        unavailable(err instanceof Error ? err.message : String(err));
+      }
+    };
+  }).catch((err) => () => unavailable(err instanceof Error ? err.message : String(err)));
+
   return async (req, res) => {
-    const result = checkRequest(req, gatewayOrigin);
+    const getWriteScope = !isRead(req.method) && loadScope ? await loadScope : undefined;
+    const result = checkRequest(req, gatewayOrigin, getWriteScope);
     if (!result.ok) {
       sendError(res, result.status, result.reason);
       return true;
     }
-    if ((req.method === "GET" || req.method === "HEAD") && /^\/plugins\/self-improvement-loop(?:\?|$)/.test(req.url)) {
+    if (isRead(req.method) && /^\/plugins\/self-improvement-loop(?:\?|$)/.test(req.url)) {
       // Relative bundle and API URLs need a directory URL at the route root.
       res.writeHead(308, { location: `${PREFIX}${result.path}` });
       res.end();

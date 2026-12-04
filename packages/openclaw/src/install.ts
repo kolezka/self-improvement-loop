@@ -7,7 +7,7 @@
 
 import { copyFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { fsx, paths } from "@sil/core";
+import { fsx, loadConfig, paths, ValidationError } from "@sil/core";
 import { deliveryCacheFile } from "./delivery.ts";
 import * as ocPaths from "./paths.ts";
 
@@ -20,6 +20,7 @@ export interface PluginConfigFile {
   webPort: number;
   tokenFile: string;
   cacheFile: string;
+  gatewayOrigin?: string;
 }
 
 export const PLUGIN_CONFIG_FILE = "sil-config.json";
@@ -58,6 +59,9 @@ export interface InstallOptions {
   /** Also flip plugins.entries.<id>.enabled in openclaw.json. */
   enable?: boolean;
   env?: NodeJS.ProcessEnv;
+  agents?: string[];
+  gatewayOrigin?: string;
+  webPort?: number;
 }
 
 export interface InstallResult {
@@ -68,8 +72,18 @@ export interface InstallResult {
   config_file: string;
 }
 
+function configuredOrigin(value: string): string {
+  if (/^https?:\/\/[\w.:[\]-]+$/i.test(value)) {
+    const url = URL.parse(value);
+    if (url) return url.origin;
+  }
+  throw new ValidationError("--gateway-origin requires scheme://host[:port] with no path, credentials, query, or fragment");
+}
+
 export function installIntegration(opts: InstallOptions): InstallResult {
   const env = opts.env ?? process.env;
+  const gatewayOrigin = opts.gatewayOrigin === undefined ? undefined : configuredOrigin(opts.gatewayOrigin);
+  const webPort = opts.webPort ?? loadConfig().web.port;
   const src = sourceDir();
   if (!fsx.exists(src)) {
     throw new Error(`openclaw integration sources missing: ${src}`);
@@ -82,10 +96,11 @@ export function installIntegration(opts: InstallOptions): InstallResult {
     sil: silCommand(),
     world: opts.world,
     state_dir: paths.stateDir(),
-    agents: [],
-    webPort: 8768,
+    agents: opts.agents ?? [],
+    webPort,
     tokenFile: paths.webTokenFile(),
     cacheFile: deliveryCacheFile(opts.world),
+    gatewayOrigin,
   };
   const configPath = join(pluginDir, PLUGIN_CONFIG_FILE);
   fsx.writeJson(configPath, config);

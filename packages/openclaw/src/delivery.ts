@@ -58,8 +58,8 @@ export function recordSessionDelivery(worldName: string, sessionId: string, less
   const path = join(dir, `${sessionId}.json`);
   fsx.ensureDir(dir);
 
-  // Independent detached CLI processes can overlap, including different
-  // sessions updating the same lesson. SQLite releases the lock on exit.
+  // The inbox increment is a file read-modify-write, so different sessions
+  // also need serialization. SQLite releases this lock on process exit.
   const lock = new Database(join(dirname(dir), "delivery-lock.sqlite"));
   try {
     lock.exec("PRAGMA busy_timeout = 5000");
@@ -69,10 +69,14 @@ export function recordSessionDelivery(worldName: string, sessionId: string, less
       const counted: string[] = [];
       for (const id of new Set(lessonIds)) {
         if (seen.has(id)) continue;
-        if (markDelivered(worldName, id) !== null) {
-          seen.add(id);
-          counted.push(id);
+        // Persist the receipt first so a process crash can undercount, but a retry cannot double count.
+        seen.add(id);
+        fsx.writeJson(path, { ...receipt, [worldName]: [...seen] });
+        if (markDelivered(worldName, id) === null) {
+          seen.delete(id);
           fsx.writeJson(path, { ...receipt, [worldName]: [...seen] });
+        } else {
+          counted.push(id);
         }
       }
       return counted;

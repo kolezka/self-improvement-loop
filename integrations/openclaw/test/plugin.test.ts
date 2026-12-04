@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import plugin from "../plugin/index.mjs";
+import plugin, * as entry from "../plugin/index.mjs";
 import manifest from "../plugin/openclaw.plugin.json";
 
 const PREFIX = "/plugins/self-improvement-loop";
@@ -36,7 +36,11 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture(opts: Record<string, unknown> = {}, tab = true) {
+const moduleWithScopes = (...scopes: string[]) => async () => ({
+  getPluginRuntimeGatewayRequestScope: () => ({ client: { connect: { scopes } } }),
+});
+
+function fixture(opts: Record<string, unknown> = {}, tab = true, loadRuntime?: () => Promise<unknown>) {
   const hooks = new Map<string, Hook>();
   const routes: Route[] = [];
   const tabs: unknown[] = [];
@@ -49,7 +53,8 @@ function fixture(opts: Record<string, unknown> = {}, tab = true) {
     ...(tab && { session: { controls: { registerControlUiDescriptor: (descriptor: unknown) => tabs.push(descriptor) } } }),
   };
   const register = typeof plugin === "function" ? plugin : plugin.register;
-  register(api);
+  if (loadRuntime && typeof entry.createPlugin === "function") entry.createPlugin(loadRuntime).register(api);
+  else register(api);
   return { hooks, routes, tabs, warnings };
 }
 
@@ -150,6 +155,15 @@ test("an agent outside the allowlist gets no context and spawns no CLI calls", (
   expect(calls).toEqual([]);
 });
 
+test("an empty allowlist disables delivery, enqueue and skill usage", () => {
+  const { hooks } = fixture({ agents: [] });
+  writeCache();
+  expect(hooks.get("before_prompt_build")?.({}, side)).toBeUndefined();
+  hooks.get("session_end")?.({ sessionId: "s1" }, side);
+  hooks.get("after_tool_call")?.({ toolName: "read", params: { path: "skills/check-output/SKILL.md" } }, side);
+  expect(calls).toEqual([]);
+});
+
 test("session_end queues the session and passes the host's unavailable reason", () => {
   const { hooks } = fixture();
   hooks.get("session_end")?.({ sessionId: "s1" }, side);
@@ -188,7 +202,67 @@ test.each([
   ["GET", {}, "/../outside", { ok: false, status: 400 }],
   ["GET", {}, "/%2e%2e/outside", { ok: false, status: 400 }],
 ])("validates %s %j %s before forwarding", (method, headers, path, expected) => {
-  expect(proxy.checkRequest?.({ method, headers, url: `${PREFIX}${path}` }, ORIGIN)).toMatchObject(expected);
+  expect(proxy.checkRequest?.({ method, headers, url: `${PREFIX}${path}` }, ORIGIN, () => true)).toMatchObject(expected);
+});
+
+test("POST does not infer gatewayOrigin from forwarded headers", () => {
+  const headers = { ...json, host: "gateway.example.test", "x-forwarded-host": "gateway.example.test", "x-forwarded-proto": "https" };
+  expect(proxy.checkRequest?.({ method: "POST", headers, url: `${PREFIX}/api/check` }, undefined, () => true)).toEqual({
+    ok: false, status: 403, reason: "gatewayOrigin not configured",
+  });
+});
+
+test.each(["GET", "HEAD"])("%s does not require a configured origin or an SDK scope reader", (method) => {
+  expect(proxy.checkRequest?.({ method, headers: {}, url: `${PREFIX}/api/check` })).toEqual({ ok: true, path: "/api/check" });
+});
+
+test("HEAD is forwarded without an SDK scope accessor", async () => {
+  writeFileSync(tokenFile, "test-token\n", { mode: 0o600 });
+  let method: string | undefined;
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
+    method = request.method;
+    return new Response(null, { status: 204 });
+  } });
+  try {
+    const { routes } = fixture({ webPort: upstream.port }, true, async () => ({}));
+    await throughGateway(routes[0]!, async (base) => {
+      expect((await fetch(`${base}${PREFIX}/api/check`, { method: "HEAD" })).status).toBe(204);
+      expect(method).toBe("HEAD");
+    });
+  } finally {
+    await upstream.stop(true);
+  }
+});
+
+test.each([
+  ["module not found", async () => { throw new Error("fixture resolution failed"); }, "fixture resolution failed"],
+  ["accessor missing", async () => ({}), "getPluginRuntimeGatewayRequestScope is unavailable"],
+  ["request scope missing", async () => ({ getPluginRuntimeGatewayRequestScope: () => undefined }), "request scope is unavailable"],
+  ["accessor throws", async () => ({ getPluginRuntimeGatewayRequestScope: () => { throw new Error("fixture scope failed"); } }), "fixture scope failed"],
+])("fails closed and logs once when %s", async (_scenario, loadRuntime, detail) => {
+  let loads = 0;
+  const { routes, warnings } = fixture({}, true, () => { loads++; return loadRuntime(); });
+  await throughGateway(routes[0]!, async (base) => {
+    for (let i = 0; i < 2; i++) {
+      const res = await fetch(`${base}${PREFIX}/api/check`, { method: "POST", headers: { ...json, "x-openclaw-scopes": "operator.write" }, body: "{}" });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ detail: "write scope cannot be verified on this gateway" });
+    }
+    expect(loads).toBe(1);
+    expect(warnings).toEqual([expect.stringContaining(detail)]);
+  });
+});
+
+test("a trusted read-only scope rejects mutations and logs once", async () => {
+  const { routes, warnings } = fixture({}, true, moduleWithScopes("operator.read"));
+  await throughGateway(routes[0]!, async (base) => {
+    for (let i = 0; i < 2; i++) {
+      const res = await fetch(`${base}${PREFIX}/api/check`, { method: "POST", headers: { ...json, "x-openclaw-scopes": "operator.write" }, body: "{}" });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ detail: "operator.write scope required" });
+    }
+    expect(warnings).toEqual([expect.stringContaining("operator.write scope required")]);
+  });
 });
 
 test("missing token returns 503 without opening a loopback connection", async () => {
@@ -220,7 +294,7 @@ test("forwards body and query to loopback with trusted headers and no gateway cr
     body: await request.json(),
   }) });
   try {
-    const { routes } = fixture({ webPort: upstream.port });
+    const { routes } = fixture({ webPort: upstream.port }, true, moduleWithScopes("operator.write"));
     expect(routes).toHaveLength(1);
     await throughGateway(routes[0]!, async (base) => {
       const res = await fetch(`${base}${PREFIX}/api/check?test=1`, {

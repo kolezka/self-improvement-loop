@@ -285,6 +285,8 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .command("install")
     .option("--world <name>")
     .option("--workspace <path>", "OpenClaw agent workspace; defaults to the one in openclaw.json")
+    .option("--agents <id...>", "allowlist for OpenClaw hooks; defaults to no agents")
+    .option("--gateway-origin <url>", "exact HTTP(S) origin required for gateway writes")
     .option("--enable", "also set plugins.entries enabled in openclaw.json")
     .action(wire((opts) => cmdOpenclawInstall(opts)));
   openclaw

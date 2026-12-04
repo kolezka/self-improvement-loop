@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fsx, paths, RULE_END, RULE_START, StateReadError, World } from "@sil/core";
@@ -164,4 +164,34 @@ test("a torn temporary file never replaces the cache, and the next write replace
   } finally {
     closeSync(oldCache);
   }
+});
+
+test("an unreadable RULES.md fails the run and leaves the previous cache intact", () => {
+  writeRules("- Keep the original rule.");
+  lesson("first");
+  openclaw.writeDeliveryCache(world);
+  const before = readFileSync(cachePath(), "utf8");
+  rmSync(join(tmp, "RULES.md"));
+  mkdirSync(join(tmp, "RULES.md"));
+  expect(() => openclaw.writeDeliveryCache(world)).toThrow(/RULES\.md/);
+  expect(readFileSync(cachePath(), "utf8")).toBe(before);
+});
+
+test("a missing RULES.md delivers no rules", () => {
+  lesson("first");
+  expect(openclaw.buildDeliveryCache(world).rules).toBe("");
+});
+
+test("workspace sync refuses to overwrite a bootstrap file it cannot read", () => {
+  const workspace = join(tmp, "ws");
+  mkdirSync(workspace);
+  const agents = join(workspace, "AGENTS.md");
+  writeFileSync(agents, "# The user's own instructions\n");
+  chmodSync(agents, 0o000);
+  try {
+    expect(() => openclaw.syncWorkspace(world, { workspace })).toThrow(/AGENTS\.md/);
+  } finally {
+    chmodSync(agents, 0o600);
+  }
+  expect(readFileSync(agents, "utf8")).toBe("# The user's own instructions\n");
 });

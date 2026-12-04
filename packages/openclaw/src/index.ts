@@ -5,3 +5,4 @@ export * from "./workspace.ts";
 export * from "./install.ts";
 export * from "./store.ts";
 export * from "./materialize.ts";
+export { buildDeliveryCache, deliveryCacheFile, recordSessionDelivery, writeDeliveryCache, type DeliveryCache } from "./delivery.ts";

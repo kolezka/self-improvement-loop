@@ -1,8 +1,9 @@
 {
   "id": "self-improvement-loop",
-  "name": "self-improvement-loop",
-  "description": "Queues OpenClaw sessions for reflection and delivers learned lessons back into the workspace.",
-  "version": "0.2.1",
+  "name": "Self-improvement loop",
+  "description": "Queues finished sessions, delivers rules and lessons, and serves the loop console.",
+  "version": "0.3.0",
+  "uiCapabilities": ["page", "navigation"],
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -13,23 +14,30 @@
       },
       "world": {
         "type": "string",
-        "description": "sil world that owns these sessions."
+        "description": "sil world that owns the delivery cache and usage events."
       },
-      "stateDir": {
+      "agents": {
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 },
+        "description": "Only these agents receive hook actions. An empty list disables them."
+      },
+      "cacheFile": {
         "type": "string",
-        "description": "sil state dir, used for the usage event log."
+        "description": "Absolute path to the delivery cache."
       },
-      "bootstrapFile": {
+      "webPort": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535,
+        "description": "Port of the sil web server on 127.0.0.1."
+      },
+      "tokenFile": {
         "type": "string",
-        "description": "Workspace file that receives the lesson block. Default AGENTS.md."
+        "description": "Absolute path to the sil web token file."
       },
-      "sync": {
-        "type": "boolean",
-        "description": "Write lessons into the workspace at session start. Default true."
-      },
-      "reflect": {
-        "type": "boolean",
-        "description": "Queue a finished session for reflection. Default true."
+      "gatewayOrigin": {
+        "type": "string",
+        "description": "Public origin of the gateway, with scheme and no trailing slash. Required for mutations."
       }
     }
   }

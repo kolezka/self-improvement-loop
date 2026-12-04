@@ -79,7 +79,7 @@ export function applyBlock(text: string, block: string): string {
 
 /** A rules file long enough to blow the bootstrap budget on its own is cut,
  * so lessons still have room and OpenClaw does not truncate the whole file. */
-function fitRules(worldName: string, rules: string, maxChars: number): string {
+export function fitRules(worldName: string, rules: string, maxChars: number): string {
   const suffix = "\n(rules trimmed by sil)";
   let out = rules;
   while (out && renderBlock(worldName, out, []).length > maxChars) {

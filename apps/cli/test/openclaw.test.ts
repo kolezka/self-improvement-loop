@@ -1,8 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { loadEntry } from "@sil/store";
+import { loadConfig, saveConfig } from "@sil/core";
+import { closeState, readRecords } from "@sil/statedb";
+import { listLessons, loadEntry, putLesson } from "@sil/store";
 import { agentStoreFile } from "@sil/openclaw";
 import { buildStore, sampleEvents } from "../../../packages/openclaw/test/fixtures/store.ts";
 import { run } from "../src/main.ts";
@@ -34,6 +36,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closeState();
   console.log = realLog;
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
@@ -93,6 +96,45 @@ describe("sil openclaw install", () => {
     expect(status["plugin_installed"]).toBe(true);
     expect(status["skill_installed"]).toBe(true);
     expect(status["plugin_enabled"]).toBe(false);
+  });
+
+  test("writes the configured port, agents, and canonical gateway origin", async () => {
+    installOpenclaw();
+    expect(await run(["init"])).toBe(0);
+    const cfg = loadConfig();
+    cfg.web.port = 9182;
+    saveConfig(cfg);
+    expect(await run(["openclaw", "install", "--agents", "first", "second", "--gateway-origin", "https://Gateway.example.test:443"])).toBe(0);
+    expect(JSON.parse(readFileSync(join(ocDir, "extensions", "self-improvement-loop", "sil-config.json"), "utf8"))).toMatchObject({
+      webPort: 9182, agents: ["first", "second"], gatewayOrigin: "https://gateway.example.test",
+    });
+  });
+
+  test("rejects an origin with a path before touching the plugin directory", async () => {
+    installOpenclaw();
+    expect(await run(["init"])).toBe(0);
+    const err = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const code = await run(["openclaw", "install", "--gateway-origin", "https://gateway.example.test/console"]);
+      expect(err).toHaveBeenCalledWith(expect.stringContaining("scheme://host[:port]"));
+      expect(code).toBe(1);
+      expect(existsSync(join(ocDir, "extensions", "self-improvement-loop"))).toBe(false);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  test("warns that hooks are disabled when no agents were selected", async () => {
+    installOpenclaw();
+    expect(await run(["init"])).toBe(0);
+    const err = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await run(["openclaw", "install"])).toBe(0);
+      expect(err).toHaveBeenCalledWith(expect.stringContaining("no agents configured"));
+      expect(JSON.parse(readFileSync(join(ocDir, "extensions", "self-improvement-loop", "sil-config.json"), "utf8"))).toMatchObject({ agents: [] });
+    } finally {
+      err.mockRestore();
+    }
   });
 
   test("--enable flips the flag in openclaw.json", async () => {
@@ -206,7 +248,57 @@ describe("sil openclaw scan and enqueue from the SQLite store", () => {
   });
 });
 
+describe("sil openclaw delivery verbs", () => {
+  test("deliver writes a cache without requiring a local OpenClaw install", async () => {
+    expect(await run(["init"])).toBe(0);
+    expect(await run(["openclaw", "deliver", "--world", "default"])).toBe(0);
+    const path = join(tmp, "sil_state_dir", "openclaw", "delivery-default.json");
+    expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ version: 1, world: "default" });
+  });
+
+  test("delivered counts CSV lesson ids once per session", async () => {
+    expect(await run(["init"])).toBe(0);
+    for (const id of ["one", "two"]) {
+      putLesson({ id, world: "default", pattern: "check-output", text: id, created: "2026-10-01T00:00:00Z", deliveries: 0, reflection_id: null, repo: null });
+    }
+    const args = ["openclaw", "delivered", "--world", "default", "--session", "s1", "--lessons", "one,two"];
+    expect(await run(args)).toBe(0);
+    expect(await run(args)).toBe(0);
+    expect(listLessons("default").map(({ deliveries }) => deliveries)).toEqual([1, 1]);
+  });
+
+  test("usage records a skill event through loop state", async () => {
+    expect(await run(["init"])).toBe(0);
+    expect(await run(["openclaw", "usage", "--world", "default", "--session", "s1", "--skill", "verify-results"])).toBe(0);
+    expect(readRecords("usage_events", "strict", "default").records).toEqual([
+      {
+        ts: expect.any(String),
+        session_id: "s1",
+        world: "default",
+        kind: "skill",
+        ref: "skill:verify-results",
+        detail: {},
+      },
+    ]);
+  });
+});
+
 describe("sil openclaw sync", () => {
+  test("a modern config gets a deprecation reminder on stderr while sync still writes", async () => {
+    installOpenclaw();
+    writeFileSync(join(ocDir, "openclaw.json"), JSON.stringify({ meta: { lastTouchedVersion: "2026.10.8" } }));
+    expect(await run(["init"])).toBe(0);
+    const original = console.error;
+    const errors: string[] = [];
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+    try {
+      expect(await run(["openclaw", "sync", "--workspace", join(tmp, "ws")])).toBe(0);
+    } finally {
+      console.error = original;
+    }
+    expect(errors.join("\n")).toMatch(/deprecated.*sil openclaw deliver/);
+    expect(readFileSync(join(tmp, "ws", "AGENTS.md"), "utf8")).toContain("<!--sil:end-->");
+  });
   test("--dry-run prints the block and writes nothing", async () => {
     installOpenclaw();
     expect(await run(["init"])).toBe(0);

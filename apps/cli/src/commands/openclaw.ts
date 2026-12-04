@@ -8,7 +8,8 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { ConfigError, loadConfig, ValidationError } from "@sil/core";
+import { ConfigError, fsx, loadConfig, ValidationError, worldNamed } from "@sil/core";
+import { appendUsage } from "@sil/feedback";
 import {
   agentStoreFile,
   enqueueSession,
@@ -19,9 +20,11 @@ import {
   listSessions,
   paths as ocPaths,
   pluginEnabled,
+  recordSessionDelivery,
   scanSessions,
   scanStore,
   syncWorkspace,
+  writeDeliveryCache,
   type EnqueueResult,
 } from "@sil/openclaw";
 import { loadEntry } from "@sil/store";
@@ -46,13 +49,20 @@ export interface InstallOptions {
   world?: string;
   workspace?: string;
   enable?: boolean;
+  agents?: string[];
+  gatewayOrigin?: string;
 }
 
 export function cmdOpenclawInstall(opts: InstallOptions): number {
   requireOpenclaw();
   const cfg = loadConfig();
   const world = resolveWorld(cfg, opts.world);
-  const result = installIntegration({ world: world.name, skillWorld: world, workspace: opts.workspace, enable: opts.enable === true });
+  const agents = opts.agents ?? [];
+  const result = installIntegration({
+    world: world.name, skillWorld: world, workspace: opts.workspace, enable: opts.enable === true,
+    agents, gatewayOrigin: opts.gatewayOrigin, webPort: cfg.web.port,
+  });
+  if (agents.length === 0) console.error("warning: no agents configured; OpenClaw hooks are disabled. Re-run install with --agents <id...>");
 
   console.log(`plugin  ${result.plugin_dir}`);
   console.log(`skill   ${result.skill_file}`);
@@ -75,7 +85,21 @@ export interface SyncOptions {
   dryRun?: boolean;
 }
 
+function warnIfSyncDeprecated(): void {
+  // Older installs may not have written version metadata. Keep legacy sync
+  // usable without launching the gateway or requiring its executable.
+  const config = fsx.readJsonOr<{ meta?: { lastTouchedVersion?: unknown } } | null>(ocPaths.configFile(), null);
+  const version = config?.meta?.lastTouchedVersion;
+  const match = typeof version === "string" && /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version);
+  if (!match) return;
+  const [year, month, day] = match.slice(1).map(Number) as [number, number, number];
+  if (year > 2026 || (year === 2026 && (month > 9 || (month === 9 && day >= 4)))) {
+    console.error("warning: sil openclaw sync is deprecated on OpenClaw 2026.9.4 or newer; use sil openclaw deliver and the plugin instead");
+  }
+}
+
 export function cmdOpenclawSync(opts: SyncOptions): number {
+  warnIfSyncDeprecated();
   const cfg = loadConfig();
   const world = resolveWorld(cfg, opts.world);
   const workspace = opts.workspace ?? ocPaths.workspaceDir();
@@ -149,6 +173,28 @@ export function cmdOpenclawEnqueue(opts: EnqueueOptions): number {
     return 1;
   }
   printResults([enqueueSession(cfg, session, { ended: opts.ended === true, world: opts.world })], opts.json);
+  return 0;
+}
+
+export function cmdOpenclawDeliver(opts: { world: string }): number {
+  console.log(writeDeliveryCache(worldNamed(loadConfig(), opts.world)));
+  return 0;
+}
+
+export function cmdOpenclawDelivered(opts: { world: string; session: string; lessons: string }): number {
+  const world = worldNamed(loadConfig(), opts.world);
+  const ids = opts.lessons.split(",").map((id) => id.trim());
+  if (ids.some((id) => id.length === 0)) throw new ValidationError("--lessons requires comma-separated lesson ids");
+  const counted = recordSessionDelivery(world.name, opts.session, ids);
+  console.log(`counted ${counted.length} lesson deliveries`);
+  return 0;
+}
+
+export function cmdOpenclawUsage(opts: { world: string; session: string; skill: string }): number {
+  const world = worldNamed(loadConfig(), opts.world);
+  if (!opts.session.trim()) throw new ValidationError("--session requires a nonempty id");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(opts.skill)) throw new ValidationError("--skill requires a skill name");
+  appendUsage({ ts: fsx.nowIso(), session_id: opts.session, world: world.name, kind: "skill", ref: `skill:${opts.skill}`, detail: {} });
   return 0;
 }
 

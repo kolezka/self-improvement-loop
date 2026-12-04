@@ -1,0 +1,22 @@
+.sil-review { display: flex; flex-direction: column; gap: 12px; padding: 16px; min-height: 0; height: 100%; box-sizing: border-box; }
+.sil-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.sil-header h2 { margin: 0; font-size: 1.1rem; }
+.sil-status { margin: 0; opacity: 0.8; }
+.sil-status[data-kind="error"], .sil-error { color: #c0392b; opacity: 1; }
+.sil-body { display: grid; grid-template-columns: minmax(200px, 280px) 1fr; gap: 16px; min-height: 0; flex: 1; }
+@media (max-width: 720px) { .sil-body { grid-template-columns: 1fr; } }
+.sil-list { list-style: none; margin: 0; padding: 0; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.sil-row { width: 100%; text-align: left; display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.sil-row[aria-current] { border-color: currentColor; background: color-mix(in srgb, currentColor 8%, transparent); }
+.sil-meta { font-size: 0.85em; opacity: 0.7; }
+.sil-detail { overflow: auto; min-width: 0; }
+.sil-detail h3 { margin: 0 0 4px; }
+.sil-detail h4 { margin: 16px 0 6px; font-size: 0.95em; }
+.sil-sources { margin: 0; padding-left: 18px; font-size: 0.9em; }
+.sil-pre { margin: 0; padding: 10px; border-radius: 6px; background: color-mix(in srgb, currentColor 6%, transparent); white-space: pre-wrap; word-break: break-word; font-size: 0.85em; max-height: 50vh; overflow: auto; }
+.sil-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.sil-button { padding: 6px 14px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.sil-button:disabled { opacity: 0.45; cursor: not-allowed; }
+.sil-primary { border-color: #2e7d32; color: #2e7d32; }
+.sil-danger { border-color: #c0392b; color: #c0392b; }
+.sil-note { font-size: 0.85em; opacity: 0.75; }

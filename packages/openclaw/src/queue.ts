@@ -2,7 +2,7 @@
 // use. The worker reads one queue and does not care which host wrote it: the
 // transcript parser detects the format from the file.
 
-import { fsx, SKIPPED_BELOW_MIN_TOOL_USES, worldForCwd, type Config, type QueueEntry } from "@sil/core";
+import { fsx, SKIPPED_BELOW_MIN_TOOL_USES, worldForCwd, worldNamed, type Config, type QueueEntry } from "@sil/core";
 import { loadEntry, writeEntry } from "@sil/store";
 import type { OpenclawSession } from "./sessions.ts";
 import { listSessions } from "./sessions.ts";
@@ -26,7 +26,9 @@ export interface EnqueueOptions {
 /** Queue one session. A session already reflected (done or failed) stays that
  * way; a session already pending has its stop counters refreshed. */
 export function enqueueSession(cfg: Config, session: OpenclawSession, opts: EnqueueOptions = {}): EnqueueResult {
-  const world = opts.world ?? worldForCwd(cfg, session.cwd).name;
+  // A forced world must exist now: the worker honors it without re-deriving
+  // the owner from cwd, so a typo would otherwise fail only at reflect time.
+  const world = opts.world !== undefined ? worldNamed(cfg, opts.world).name : worldForCwd(cfg, session.cwd).name;
 
   for (const bucket of ["done", "failed"] as const) {
     const prior = loadEntry(bucket, session.session_id);
@@ -46,6 +48,7 @@ export function enqueueSession(cfg: Config, session: OpenclawSession, opts: Enqu
     transcript_path: session.file,
     cwd: session.cwd,
     world,
+    world_forced: opts.world !== undefined,
     git_head: existing?.git_head ?? null,
     first_stop: existing?.first_stop ?? now,
     last_stop: now,

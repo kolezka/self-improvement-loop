@@ -12,7 +12,7 @@ import type { HookSnapshot, HookWorld } from "@sil/core/hook-snapshot";
 import type { SpoolAppend, SpoolMove, SpoolTarget } from "@sil/core/spool";
 import type { Nudge, RejectedNudge } from "@sil/nudges/dispatch-core";
 import type { EngineInterface } from "claude-code";
-import { listDirIfPresent, pathExists, readLayoutVars, readText, runCommand, writeText } from "./io.ts";
+import { listDir, listDirIfPresent, pathExists, readLayoutVars, readText, runCommand, writeText } from "./io.ts";
 
 export interface SessionState {
   sessionId: string;
@@ -28,7 +28,7 @@ export interface SessionState {
   worldName: string;
   sessionDir: string;
   markersDir: string;
-  /** Resolved absolute paths from the one `realpath -m` run at init. */
+  /** Resolved absolute paths from the one realpath run at init. */
   realpaths: Map<string, string>;
   /** Lesson ids delivered by this process, on top of the `delivered` file. */
   delivered: Set<string>;
@@ -72,8 +72,8 @@ export function nowIso(): string {
 }
 
 /** node:path's resolve plus ~ expansion, with no filesystem call: the fallback
- * for a path the one `realpath -m` run did not cover, or when that run failed
- * (a realpath build without -m, or none on PATH). */
+ * for a path the one realpath run did not resolve (it does not exist), or when
+ * that run failed (no sh or realpath on PATH). */
 export function pureReal(p: string, cwd: string, home: string): string {
   const expanded = expandHomeWith(p, home);
   return expanded.startsWith("/") ? posixJoin(expanded) : posixJoin(cwd, expanded);
@@ -89,14 +89,21 @@ export function cwdUnderRepo(state: SessionState, repo: string): boolean {
   return cwdUnderWith(state.cwd, repo, (p) => realpathOf(state, p));
 }
 
-/** One `realpath -m` over cwd and every configured repo. `-m` resolves a path
- * whose tail does not exist, which is what realpathSync's catch-and-resolve
- * fallback in apps/hook amounts to. */
+/** Plain `realpath` on each path, one line out per path in, an empty line for
+ * a path that does not resolve. No `-m`: macOS /bin/realpath has none. */
+export const REALPATH_SCRIPT = 'for p in "$@"; do r=$(realpath -- "$p" 2>/dev/null) || r=""; printf "%s\\n" "$r"; done';
+
+/** One process over cwd and every configured repo, resolved the way
+ * apps/hook's realOrResolve does: `~` expanded and made absolute first, then
+ * symlinks resolved when the path exists, else the absolute path unresolved
+ * (pureReal, via realpathOf's fallback). The two hook paths must agree on who
+ * owns a cwd. */
 async function resolveRealpaths($: EngineInterface, wanted: string[], cwd: string, home: string): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const unique = [...new Set(wanted.filter((p) => p))];
   if (unique.length === 0) return out;
-  const result = await runCommand($, ["realpath", "-m", ...unique]);
+  const args = unique.map((p) => pureReal(p, cwd, home));
+  const result = await runCommand($, ["sh", "-c", REALPATH_SCRIPT, "sil-realpath", ...args]);
   if (!result || result.exitCode !== 0) return out;
   const lines = result.stdout.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
@@ -104,7 +111,7 @@ async function resolveRealpaths($: EngineInterface, wanted: string[], cwd: strin
   for (let i = 0; i < unique.length; i++) {
     const key = unique[i];
     const value = lines[i];
-    if (key && value) out.set(key, value);
+    if (key && value && value.startsWith("/")) out.set(key, value);
   }
   return out;
 }
@@ -120,8 +127,29 @@ function rootsAreAbsolute(l: Layout): boolean {
 /** The snapshot's text, and whether the file exists at all: a file that exists
  * but cannot be read must not pass for "never init'ed" and its default world. */
 async function readSnapshotFile($: EngineInterface, path: string): Promise<{ present: boolean; text: string | null }> {
-  if (!(await pathExists($, path))) return { present: false, text: null };
+  if (!(await pathExists($, path)) && (await surelyAbsent($, path))) return { present: false, text: null };
   return { present: true, text: await readText($, path) };
+}
+
+/** `fs.exists` says false for a path it cannot stat, so an unsearchable
+ * directory (EACCES) looks the same as no file. apps/hook reads only ENOENT
+ * as absent. Confirm from the nearest existing ancestor: listed, and the next
+ * component not in it, is absent; an ancestor that cannot be listed is not. */
+async function surelyAbsent($: EngineInterface, path: string): Promise<boolean> {
+  let child = path;
+  for (;;) {
+    const cut = child.lastIndexOf("/");
+    if (cut < 0) return true;
+    const dir = cut === 0 ? "/" : child.slice(0, cut);
+    if (dir === child) return true;
+    if (await pathExists($, dir)) {
+      const entries = await listDir($, dir);
+      if (entries === null) return false;
+      const name = child.slice(cut + 1);
+      return !entries.some((e) => e.name === name);
+    }
+    child = dir;
+  }
 }
 
 async function initSession($: EngineInterface, sessionId: string, cwd: string): Promise<SessionState | null> {

@@ -123,9 +123,9 @@ function coerceWorld(v: unknown): { world: HookWorld | null; problem: string | n
   if (Array.isArray(rawRepos) && rawRepos.some((r) => typeof r !== "string")) {
     problem = `world ${JSON.stringify(name)} has a non-string repo`;
   }
-  // "" is dropped, not kept: path.resolve("") is the process cwd, so an
-  // empty string here would make this world match every cwd in resolveWorld.
-  const repos = Array.isArray(rawRepos) ? rawRepos.filter((r): r is string => typeof r === "string" && r !== "") : [];
+  // "" is kept, not dropped: dropping it would turn `repos: [""]` into `[]`,
+  // the catch-all. ownerWorld never matches an empty repo path.
+  const repos = Array.isArray(rawRepos) ? rawRepos.filter((r): r is string => typeof r === "string") : [];
   return {
     world: {
       name,
@@ -149,6 +149,21 @@ function coerceWorker(v: unknown): WorkerConfig {
   };
 }
 
+/** The first world name listed twice, or null. Two worlds with one name make
+ * ownership ambiguous: queue entries and the worker key worlds by name. */
+export function duplicateWorldName(worlds: readonly { name: string }[]): string | null {
+  const seen = new Set<string>();
+  for (const w of worlds) {
+    if (seen.has(w.name)) return w.name;
+    seen.add(w.name);
+  }
+  return null;
+}
+
+export function duplicateWorldProblem(name: string): string {
+  return `world name ${JSON.stringify(name)} appears more than once`;
+}
+
 /** Field-by-field coercion rather than a cast. The snapshot is a file on
  * disk: a hand-edited or half-written one with `"worlds": 5` used to reach
  * resolveWorld as a number and cost the whole SessionStart injection. Every
@@ -167,9 +182,11 @@ export function coerceSnapshot(obj: unknown, defaults: { defaultWorld: HookWorld
   const rawWorlds = obj["worlds"];
   const coerced = Array.isArray(rawWorlds) ? rawWorlds.map(coerceWorld) : [];
   const worlds = coerced.map((c) => c.world).filter((w): w is HookWorld => w !== null);
+  const dup = duplicateWorldName(worlds);
   const problem = !Array.isArray(rawWorlds)
     ? "hook snapshot has no worlds list"
-    : (coerced.find((c) => c.problem !== null)?.problem ?? (worlds.length === 0 ? "hook snapshot lists no world" : null));
+    : (coerced.find((c) => c.problem !== null)?.problem ??
+      (worlds.length === 0 ? "hook snapshot lists no world" : dup !== null ? duplicateWorldProblem(dup) : null));
   const snap: HookSnapshot = {
     version: num(obj["version"], 1),
     worlds: worlds.length > 0 ? worlds : [defaults.defaultWorld],
@@ -221,9 +238,14 @@ export function ownerWorld<W extends { repos: readonly string[] }>(
     const repos = w.repos ?? [];
     if (repos.length === 0 && fallback === null) fallback = w;
     for (const repo of repos) {
+      // An empty path means "the process cwd" to any resolver, which is no
+      // repo at all: it must never match.
+      if (repo === "") continue;
       const r = realpath(repo);
       if (isWithin(target, r)) {
-        const score = r.split("/").length;
+        // Count real segments: "/" is 0 and "/Users" is 1. split("/").length
+        // gave both 2, so the first listed won a tie it should have lost.
+        const score = r.split("/").filter((seg) => seg !== "").length;
         if (!best || score > best.score) best = { score, world: w };
       }
     }

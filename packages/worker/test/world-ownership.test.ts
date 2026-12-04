@@ -12,6 +12,7 @@ import { AliasSemanticConfig, LlmConfig, saveLlm, type Config, type QueueEntry, 
 import { closeState } from "@sil/statedb";
 import { loadEntry, writeEntry } from "@sil/store";
 import { runOnce } from "../src/index.ts";
+import { enqueueSession } from "../../openclaw/src/queue.ts";
 import { restoreEnv, setSilDirs, writeSampleTranscript } from "../../transcript/test/fixture.ts";
 
 let tmpDir: string;
@@ -162,5 +163,38 @@ describe("worker re-checks world ownership before the critic", () => {
     expect(called).toBe(0);
     expect(summary.failed).toEqual(["sess-only"]);
     expect(summary.reflected).toEqual([]);
+  });
+
+  // `sil openclaw enqueue --world` and `scan --world` force a world on
+  // purpose (docs/OPENCLAW.md). The worker used to re-check ownership from
+  // the cwd and fail every such entry terminally, so rescan skipped it too.
+  test("an OpenClaw session queued with an explicit world is reflected under that world", async () => {
+    const work = join(tmpDir, "repos", "work");
+    const other = join(tmpDir, "repos", "other");
+    const config = cfg([world("work", [work]), world("other", [other])]);
+    const cwd = join(other, "sub");
+    mkdirSync(cwd, { recursive: true });
+    const file = writeSampleTranscript(cwd, "sess-forced");
+    const queued = enqueueSession(config, { agent_id: "a", session_id: "sess-forced", file, cwd, mtime_ms: 0 }, { ended: true, world: "work" });
+    expect(queued.world).toBe("work");
+    // Positive control: the same mismatch without the explicit choice fails.
+    queue("sess-unforced", cwd, "work");
+
+    const summary = await runOnce(config, { reflect: true, curriculum: false, chat: async () => ANSWER });
+    expect(summary.reflected).toEqual(["sess-forced"]);
+    expect(summary.failed).toEqual(["sess-unforced"]);
+    expect(loadEntry("failed", "sess-forced")).toBeNull();
+    expect(loadEntry("done", "sess-forced")?.world_forced).toBe(true);
+  });
+
+  test("an explicit world that is not configured is refused at enqueue", () => {
+    const config = cfg([world("work", [join(tmpDir, "repos", "work")])]);
+    const cwd = join(tmpDir, "repos", "work");
+    mkdirSync(cwd, { recursive: true });
+    const file = writeSampleTranscript(cwd, "sess-typo");
+    expect(() => enqueueSession(config, { agent_id: "a", session_id: "sess-typo", file, cwd, mtime_ms: 0 }, { world: "wrok" })).toThrow(
+      'unknown world: "wrok"',
+    );
+    expect(loadEntry("pending", "sess-typo")).toBeNull();
   });
 });

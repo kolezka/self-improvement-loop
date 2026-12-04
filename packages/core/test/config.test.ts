@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +16,7 @@ import {
   modelFor,
   ModelNotConfigured,
   paths,
+  readConfig,
   resolveRole,
   saveConfig,
   saveLlm,
@@ -80,6 +81,18 @@ describe("config", () => {
     expect(worldForCwd(cfg, join(real, "sub")).name).toBe("bysub");
     expect(worldForCwd(cfg, join(link, "proj", "sub")).name).toBe("bysub");
     expect(worldForCwd(cfg, "/").name).toBe("default");
+  });
+
+  // Two worlds with one name make ownership ambiguous: the worker keys worlds
+  // by name, so one world's repos would queue under the other's model.
+  test("a config with duplicate world names is refused", () => {
+    const dir = mkdtempSync(join(tmp, "dup-"));
+    const path = join(dir, "config.yaml");
+    writeFileSync(path, "worlds:\n  - name: w\n    repos: [/a]\n  - name: w\n    repos: [/b]\n", "utf8");
+    expect(() => readConfig(path)).toThrow(ConfigError);
+    const parsed = Config.safeParse({ worlds: [{ name: "w" }, { name: "w", repos: ["/b"] }] });
+    expect(parsed.success).toBe(false);
+    expect(parsed.error?.issues.map((i) => i.message)).toEqual(['world name "w" appears more than once']);
   });
 
   test("worldForCwd throws without a catch-all", () => {

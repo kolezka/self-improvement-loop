@@ -603,8 +603,11 @@ async function reflectPending(
     // Its transcript goes to that world's model, so ownership is re-checked
     // against the live config first and a mismatch never reaches a provider.
     // A relative or empty cwd would resolve against the worker's own cwd.
-    let owner: string | null = null;
-    if (isAbsolute(entry.cwd)) {
+    // An operator's explicit world (`sil openclaw --world`) owns the entry by
+    // choice; the unknown-world check above already covers a removed world.
+    const forced = entry.world_forced === true;
+    let owner: string | null = forced ? entry.world : null;
+    if (!forced && isAbsolute(entry.cwd)) {
       try {
         owner = worldForCwd(cfg, entry.cwd).name;
       } catch (err) {

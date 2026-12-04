@@ -139,11 +139,10 @@ describe("coerceSnapshot", () => {
     expect(coerceSnapshot({ version: Number.NaN }, DEFAULTS).version).toBe(1);
   });
 
-  test("an empty string in repos is dropped, not kept", () => {
-    // path.resolve("") is the process cwd, so a kept "" would make this
-    // world's repos match every cwd in resolveWorld.
+  test("an empty string in repos is kept, so a lone one is not the catch-all", () => {
+    // ownerWorld never matches "" (see the ownerWorld tests below).
     const snap = coerceSnapshot({ worlds: [{ name: "w", repos: ["/r", ""] }] }, DEFAULTS);
-    expect(snap.worlds).toEqual([{ name: "w", repos: ["/r"], nudges_dir: "", rules_file: "", rules_inject: true, lessons_delivery: "inject" }]);
+    expect(snap.worlds).toEqual([{ name: "w", repos: ["/r", ""], nudges_dir: "", rules_file: "", rules_inject: true, lessons_delivery: "inject" }]);
   });
 });
 
@@ -255,5 +254,29 @@ describe("ownerWorld", () => {
     expect(ownerWorld(worlds, "/a/b/c", identity)?.name).toBe("inner");
     expect(ownerWorld(worlds, "/z", identity)).toBeNull();
     expect(ownerWorld([...worlds, world("all", [])], "/z", identity)?.name).toBe("all");
+  });
+
+  // An empty repo path resolves to the process cwd (the worker runs from "/"
+  // under launchd), and a world whose only repo is "" read as the catch-all
+  // once the "" was dropped. Either way it claimed every cwd.
+  test("an empty repo path never matches and does not make its world the catch-all", () => {
+    const fromRoot = (p: string): string => (p === "" ? "/" : p);
+    expect(ownerWorld([world("empty", [""])], "/anywhere", fromRoot)).toBeNull();
+    expect(ownerWorld([world("empty", [""]), world("work", ["/work"])], "/work/x", fromRoot)?.name).toBe("work");
+    const snap = coerceSnapshot({ worlds: [{ name: "empty", repos: [""] }] }, DEFAULTS);
+    expect(resolveWorld(snap, "/anywhere", identity)).toBeNull();
+  });
+
+  test("the more specific repo wins over / whatever the world order", () => {
+    const a = [world("root", ["/"]), world("users", ["/Users"])];
+    expect(ownerWorld(a, "/Users/me", identity)?.name).toBe("users");
+    expect(ownerWorld([...a].reverse(), "/Users/me", identity)?.name).toBe("users");
+    expect(ownerWorld(a, "/etc", identity)?.name).toBe("root");
+  });
+
+  test("a snapshot with two worlds of the same name is malformed and owns nothing", () => {
+    const snap = coerceSnapshot({ worlds: [{ name: "w", repos: ["/a"] }, { name: "w", repos: ["/b"] }] }, DEFAULTS);
+    expect(snap.malformed).toBe('world name "w" appears more than once');
+    expect(resolveWorld(snap, "/a/x", identity)).toBeNull();
   });
 });

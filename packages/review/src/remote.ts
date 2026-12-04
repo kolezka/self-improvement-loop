@@ -6,6 +6,7 @@
 
 import { ReviewError, type World } from "@sil/core";
 import { git } from "@sil/curriculum";
+import type { Snapshot } from "./snapshot.ts";
 
 export const GH_TIMEOUT_MS = 60_000;
 export const NET_TIMEOUT_MS = 120_000;
@@ -42,10 +43,7 @@ const realOps: RemoteOps = {
    * `ls-remote` rather than a remote-tracking ref: the tracking ref reports the
    * last fetch, which is the staleness this check exists to catch. */
   lsRemote(repo, ref) {
-    const line = git.git(repo, ["ls-remote", "origin", `refs/heads/${ref}`], {
-      check: false,
-      timeout: NET_TIMEOUT_MS,
-    });
+    const line = git.git(repo, ["ls-remote", "origin", `refs/heads/${ref}`], { timeout: NET_TIMEOUT_MS });
     return line ? line.split("\t")[0]!.trim() : "";
   },
 };
@@ -71,20 +69,33 @@ export interface PublishResult {
 /** Push or open a pull request, per the world's `remote` setting. */
 export function publish(
   world: World,
-  repo: string,
-  defaultRef: string,
-  branch: string,
-  pattern: string,
+  snap: Snapshot,
+  prepared: string,
   artifactType: string,
   retiring = false,
 ): PublishResult {
   const out: PublishResult = {};
   if (world.remote === "none") return out;
   const io = ops();
+  const { repo, base_ref: defaultRef, branch, pattern } = snap;
+
+  let remoteBase: string;
+  try {
+    if (world.remote === "pr" && !io.hasGh()) {
+      out.remote_error = "gh not found on PATH; the artifact is merged locally but no pull request was opened";
+      return out;
+    }
+    remoteBase = checkedRemoteBase(io, snap, prepared);
+  } catch (e) {
+    out.remote_error = `merged locally, not published: ${(e as Error).message}\n` +
+      `Check origin/${defaultRef} and reconcile or review the commits before publishing manually.`;
+    return out;
+  }
 
   if (world.remote === "push") {
+    const ref = `refs/heads/${defaultRef}`;
     try {
-      io.push(repo, ["-q", "origin", defaultRef]);
+      io.push(repo, ["-q", `--force-with-lease=${ref}:${remoteBase}`, "origin", `${prepared}:${ref}`]);
       out.pushed = true;
     } catch (e) {
       out.remote_error = `merged locally, not pushed: ${(e as Error).message}`;
@@ -93,16 +104,7 @@ export function publish(
   }
 
   try {
-    // Inside the try with the rest of it: accept is already merged by the time
-    // publish runs, so every remote step, the probe included, records its own
-    // problem instead of throwing back into a caller that cannot unwind.
-    if (!io.hasGh()) {
-      out.remote_error = "gh not found on PATH; the artifact is merged locally but no pull request was opened";
-      return out;
-    }
-    io.push(repo, ["-q", "-u", "origin", branch]);
-    const headAtCreate = git.git(repo, ["rev-parse", branch], { check: false });
-    const baseAtCreate = io.lsRemote(repo, defaultRef);
+    io.push(repo, ["-q", "origin", `${prepared}:refs/heads/${branch}`]);
     // A retirement deletes the artifact. Read by a team, a pull request that
     // announces a promotion for it is the same wrong record the ledger kept.
     const title = retiring ? `feat(${artifactType}): retire ${pattern} (reviewed)` : `feat(${artifactType}): ${pattern} (reviewed)`;
@@ -122,12 +124,12 @@ export function publish(
     }
     out.pr = Number(first["number"]);
     out.pr_url = String(first["url"] ?? "");
-    const moved = prMoved(io, repo, defaultRef, out.pr, headAtCreate, baseAtCreate);
+    const moved = prMoved(io, repo, defaultRef, out.pr, prepared, remoteBase);
     if (moved) {
       out.remote_error = moved;
       return out;
     }
-    io.gh(repo, ["pr", "merge", String(out.pr), "--merge"]);
+    io.gh(repo, ["pr", "merge", String(out.pr), "--merge", "--match-head-commit", prepared]);
   } catch (e) {
     // Already merged locally; this is a warning.
     out.remote_error = `merged locally, but the pull request step failed: ${(e as Error).message}`;
@@ -135,12 +137,28 @@ export function publish(
   return out;
 }
 
+function checkedRemoteBase(io: RemoteOps, snap: Snapshot, prepared: string): string {
+  const { repo, base_ref: defaultRef, base_sha: reviewedBase } = snap;
+  const remoteBase = io.lsRemote(repo, defaultRef);
+  if (!remoteBase) throw new ReviewError(`cannot read origin/${defaultRef}`);
+
+  // Accept builds prepared from the staged head and the reviewed base. The
+  // staged-only range was reviewed; any newly published base commits were not.
+  const outsideReview = git.git(repo, ["log", "--format=%H %s", `${remoteBase}..${reviewedBase}`, "--"]);
+  if (outsideReview) {
+    throw new ReviewError(`these commits are not in the reviewed range and are absent from origin/${defaultRef}:\n${outsideReview}`);
+  }
+  // An exact lease checks ref identity, not fast-forward ancestry.
+  if (!git.isAncestor(repo, remoteBase, prepared)) {
+    throw new ReviewError(`origin/${defaultRef} at ${remoteBase} is not an ancestor of accepted commit ${prepared}`);
+  }
+  return remoteBase;
+}
+
 /** Why this pull request must not be merged now, or null when nothing moved.
  *
- * Between `pr create` and `pr merge` anyone can push to either side. Merging on
- * the state read at create would publish a head nobody reviewed, or squash it
- * onto a base that changed underneath. Both are recorded and skipped rather than
- * thrown: the artifact is already merged locally by this point. */
+ * GitHub enforces the expected head at merge time. This precheck reports both a
+ * moved head and a base that changed after preflight; GitHub does not lease the base. */
 function prMoved(
   io: RemoteOps,
   repo: string,

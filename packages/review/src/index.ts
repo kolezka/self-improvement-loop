@@ -579,7 +579,7 @@ function acceptInner(world: World, _cfg: Config, pattern: string, reviewedState:
     out.link_error = (e as Error).message;
   }
 
-  Object.assign(out, publish(world, repo, defaultRef, snap.branch, pattern, atype, retiring));
+  Object.assign(out, publish(world, snap, prepared, atype, retiring));
 
   git.git(repo, ["branch", "-q", "-D", snap.branch], { check: false });
   out.branch_deleted = !git.refExists(repo, `refs/heads/${snap.branch}`);

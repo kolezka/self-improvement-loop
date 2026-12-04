@@ -1602,12 +1602,80 @@ describe("relink", () => {
 // --- the remote half ----------------------------------------------------------
 
 describe("the remote half", () => {
+  test.each(["push", "pr"] as const)("accept refuses to publish an unreviewed local commit in %s mode", async (remote) => {
+    const world = makeWorld({ remote });
+    const repo = seed(world);
+    const remoteBase = git.head(repo);
+    commitFile(repo, "local.txt", "not part of the review\n", "chore: unpublished local work");
+    const extra = git.head(repo);
+    await stage(world);
+    const rendered = review.diff(world, cfg(), PATTERN);
+    expect(rendered.diff).toContain(`skills/${PATTERN}/SKILL.md`);
+    expect(rendered.diff).not.toContain("local.txt");
+
+    const pushes: string[][] = [];
+    review.setRemoteOps({
+      hasGh: () => true,
+      push: (_repo, args) => { pushes.push(args); },
+      lsRemote: () => remoteBase,
+      gh: () => "",
+    });
+
+    const out = review.accept(world, cfg(), PATTERN, rendered.reviewed_state);
+
+    expect(out.merged).toBe(true);
+    expect(pushes).toEqual([]);
+    expect(out.remote_error).toContain(extra.slice(0, 7));
+    expect(out.remote_error).toContain("chore: unpublished local work");
+    expect(readFileSync(join(repo, "local.txt"), "utf8")).toBe("not part of the review\n");
+  });
+
+  test("push uses the accepted commit and leases the current remote default ref", async () => {
+    const world = makeWorld({ remote: "push" });
+    const repo = seed(world);
+    const remoteBase = git.head(repo);
+    await stage(world);
+    const detail = review.detail(world, cfg(), PATTERN);
+    const pushes: string[][] = [];
+    review.setRemoteOps({
+      push: (_repo, args) => { pushes.push(args); },
+      lsRemote: () => remoteBase,
+    });
+
+    const out = review.accept(world, cfg(), PATTERN, detail.reviewed_state);
+
+    expect(out.pushed).toBe(true);
+    expect(out.remote_error).toBeUndefined();
+    expect(pushes).toEqual([["-q", `--force-with-lease=refs/heads/main:${remoteBase}`, "origin", `${git.head(repo)}:refs/heads/main`]]);
+  });
+
+  test.each(["unreadable", "diverged"] as const)("push refuses the %s remote default without undoing accept", async (state) => {
+    const world = makeWorld({ remote: "push" });
+    const repo = seed(world);
+    const base = git.head(repo);
+    const remoteBase = state === "unreadable" ? "" : git.git(repo, ["commit-tree", `${base}^{tree}`, "-p", base, "-m", "remote change"]);
+    await stage(world);
+    const detail = review.detail(world, cfg(), PATTERN);
+    const pushes: string[][] = [];
+    review.setRemoteOps({
+      push: (_repo, args) => { pushes.push(args); },
+      lsRemote: () => remoteBase,
+    });
+
+    const out = review.accept(world, cfg(), PATTERN, detail.reviewed_state);
+
+    expect(out.merged).toBe(true);
+    expect(pushes).toEqual([]);
+    expect(out.remote_error).toContain(state === "unreadable" ? "cannot read origin/main" : remoteBase.slice(0, 7));
+  });
+
   test("a pull request whose head moved is recorded and not merged", async () => {
     // `gh pr merge` merges whatever the pull request points at now, not what was
     // pushed. Between create and merge anyone can push to the branch, and
     // merging on the state read at create publishes a commit nobody reviewed.
     const world = makeWorld({ remote: "pr" });
     const repo = seed(world);
+    const remoteBase = git.head(repo);
     await stage(world);
     const detail = review.detail(world, cfg(), PATTERN);
 
@@ -1615,7 +1683,7 @@ describe("the remote half", () => {
     review.setRemoteOps({
       hasGh: () => true,
       push: () => {},
-      lsRemote: () => "",
+      lsRemote: () => remoteBase,
       gh: (_repo, args) => {
         seen.push(args);
         if (args[0] === "pr" && args[1] === "list") {
@@ -1635,34 +1703,40 @@ describe("the remote half", () => {
     expect(existsSync(join(repo, "skills", PATTERN, "SKILL.md"))).toBe(true);
   });
 
-  test("an unmoved pull request is merged", async () => {
+  test("an unmoved pull request merges only the accepted commit", async () => {
     const world = makeWorld({ remote: "pr" });
     const repo = seed(world);
+    const remoteBase = git.head(repo);
     await stage(world);
     const detail = review.detail(world, cfg(), PATTERN);
     const branch = branchName(world.name, PATTERN);
 
+    const pushes: string[][] = [];
     const seen: string[][] = [];
     review.setRemoteOps({
       hasGh: () => true,
-      push: () => {},
-      lsRemote: () => "",
+      push: (_repo, args) => { pushes.push(args); },
+      lsRemote: () => remoteBase,
       gh: (_repo, args) => {
         seen.push(args);
         if (args[0] === "pr" && args[1] === "list") {
           return JSON.stringify([{ number: 7, url: "https://example.invalid/pr/7" }]);
         }
         if (args[0] === "pr" && args[1] === "view") {
-          return JSON.stringify({ headRefOid: git.git(repo, ["rev-parse", branch]) });
+          return JSON.stringify({ headRefOid: git.head(repo) });
         }
         return "";
       },
     });
 
     const out = review.accept(world, cfg(), PATTERN, detail.reviewed_state);
+    const acceptedHead = git.head(repo);
 
     expect(out.remote_error).toBeUndefined();
-    expect(seen.some((a) => a[0] === "pr" && a[1] === "merge")).toBe(true);
+    expect(seen.find((a) => a[0] === "pr" && a[1] === "merge")).toEqual([
+      "pr", "merge", "7", "--merge", "--match-head-commit", acceptedHead,
+    ]);
+    expect(pushes).toEqual([["-q", "origin", `${acceptedHead}:refs/heads/${branch}`]]);
   });
 
   test("a retirement opens a pull request that says retire, not promote", async () => {
@@ -1672,11 +1746,12 @@ describe("the remote half", () => {
     const world = makeWorld({ remote: "pr" });
     const repo = seed(world);
     const branch = branchName(world.name, PATTERN);
+    let remoteBase = git.head(repo);
     const seen: string[][] = [];
     review.setRemoteOps({
       hasGh: () => true,
       push: () => {},
-      lsRemote: () => "",
+      lsRemote: () => remoteBase,
       gh: (_repo, args) => {
         seen.push(args);
         if (args[0] === "pr" && args[1] === "list") {
@@ -1690,7 +1765,9 @@ describe("the remote half", () => {
     });
 
     await stage(world);
-    review.accept(world, cfg(), PATTERN, review.detail(world, cfg(), PATTERN).reviewed_state);
+    const promotion = review.accept(world, cfg(), PATTERN, review.detail(world, cfg(), PATTERN).reviewed_state);
+    expect(promotion.remote_error).toBeUndefined();
+    remoteBase = git.head(repo);
     seen.length = 0;
 
     review.retire(world, cfg(), PATTERN);

@@ -780,6 +780,20 @@ describe("failed session with a kept transcript", () => {
 });
 
 describe("reapStaleSessionDirs", () => {
+  test("keeps a failed session's old dir: the retry window starts at the failure", () => {
+    prepareEnv();
+    const entry = writePending("sess-old-fail", { ended: true });
+    const dir = paths.sessionDir(entry.session_id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "transcript.jsonl"), "{}\n", "utf8");
+    const oldTime = (Date.now() - 8 * 86_400_000) / 1000;
+    utimesSync(dir, oldTime, oldTime);
+
+    expect(moveToTerminal(entry, "failed", "failed: boom")).toBe(true);
+    expect(reapStaleSessionDirs(new Date())).toBe(0);
+    expect(existsSync(join(dir, "transcript.jsonl"))).toBe(true);
+  });
+
   test("never removes the dir of a pending session", () => {
     prepareEnv();
     writePending("sess-pending-old", { ended: true });

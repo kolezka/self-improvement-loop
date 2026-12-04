@@ -1,7 +1,7 @@
 // Background worker: reflect, curriculum, feedback, outline export. Runs
 // under a single-instance lock; a queue entry's failure never stops the run.
 
-import { closeSync, mkdirSync, openSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readdirSync, utimesSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   ConfigError,
@@ -247,6 +247,9 @@ export function moveToTerminal(entry: QueueEntry, to: "done" | "failed", result:
     }
     moveEntry(entry, "pending", to, result);
     if (to === "done") reapSessionDir(entry.session_id);
+    // The retry window runs ABANDONED_AFTER_DAYS from the failure, not from
+    // the dir's last change.
+    else touchSessionDir(entry.session_id);
     return true;
   });
   if (!moved) log({ action: "finalize", session_id: entry.session_id, result: `superseded: pending row changed since it was read, left pending (not ${to})` });
@@ -261,6 +264,15 @@ export function rewritePending(seen: QueueEntry, next: QueueEntry): void {
     const current = pendingGenerationState(seen) === "changed" ? loadEntry("pending", seen.session_id) : null;
     writeEntry("pending", current === null ? next : { ...current, attempts: next.attempts, result: next.result });
   });
+}
+
+function touchSessionDir(sessionId: string): void {
+  const now = new Date();
+  try {
+    utimesSync(paths.sessionDir(sessionId), now, now);
+  } catch {
+    // no session dir: nothing to keep
+  }
 }
 
 /** Empties the session dir. The dir and its lock stay, so a hook waiting on

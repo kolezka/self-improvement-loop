@@ -15,7 +15,18 @@ export interface EvidencePack {
   hooks: Record<string, HookStat>; errors: string[];
   counts: { tool_uses: number; turns: number; user_prompts: number; attachments: number };
   git: { head_at_start: string | null; head_now: string | null; diff_stat: string; diff_excerpt: string; files_changed: string[] };
+  /** How many entries each list lost to the caps and the budget, so the
+   * critic knows a list is not the whole story. Absent when none were. */
+  truncated?: Partial<Record<TruncatedField, number>>;
 }
+export type TruncatedField =
+  | "skills_used" | "agents_used" | "files_changed" | "hooks" | "errors"
+  | "prompts" | "final_assistant_texts" | "tool_calls" | "bash" | "test_like";
+
+/** Hard per-field caps. One entry per tool call, so before these a session
+ * with hundreds of Agent or Skill uses blew past the budget: the trim loop
+ * never touched these lists. */
+export const EVIDENCE_LIST_CAPS = { skills_used: 40, agents_used: 40, files_changed: 100, hooks: 30 } as const;
 export interface EvidenceOptions { gitHeadAtStart?: string | null; maxChars?: number }
 
 const NOISE_TYPES = new Set(["ai-title", "last-prompt", "queue-operation", "atis-latch"]);
@@ -347,9 +358,66 @@ function gitInfo(cwd: string, headAtStart: string | null): EvidencePack["git"] {
   return info;
 }
 
+function noteDropped(pack: EvidencePack, field: TruncatedField, n: number): void {
+  if (n <= 0) return;
+  pack.truncated = { ...pack.truncated, [field]: (pack.truncated?.[field] ?? 0) + n };
+}
+
+function capLists(pack: EvidencePack): void {
+  const caps = EVIDENCE_LIST_CAPS;
+  if (pack.skills_used.length > caps.skills_used) {
+    noteDropped(pack, "skills_used", pack.skills_used.length - caps.skills_used);
+    pack.skills_used = pack.skills_used.slice(0, caps.skills_used);
+  }
+  if (pack.agents_used.length > caps.agents_used) {
+    noteDropped(pack, "agents_used", pack.agents_used.length - caps.agents_used);
+    pack.agents_used = pack.agents_used.slice(0, caps.agents_used);
+  }
+  if (pack.git.files_changed.length > caps.files_changed) {
+    noteDropped(pack, "files_changed", pack.git.files_changed.length - caps.files_changed);
+    pack.git.files_changed = pack.git.files_changed.slice(0, caps.files_changed);
+  }
+  const hooks = Object.entries(pack.hooks);
+  if (hooks.length > caps.hooks) {
+    // The busiest hooks say the most about the session.
+    hooks.sort((a, b) => b[1].runs - a[1].runs);
+    noteDropped(pack, "hooks", hooks.length - caps.hooks);
+    pack.hooks = Object.fromEntries(hooks.slice(0, caps.hooks));
+  }
+}
+
+interface ListSlot {
+  field: TruncatedField;
+  get: () => unknown[];
+  set: (v: unknown[]) => void;
+  /** Keep the newest entries rather than the oldest. */
+  tail: boolean;
+}
+
+function listSlots(pack: EvidencePack): ListSlot[] {
+  return [
+    { field: "agents_used", get: () => pack.agents_used, set: (v) => (pack.agents_used = v as EvidencePack["agents_used"]), tail: false },
+    { field: "skills_used", get: () => pack.skills_used, set: (v) => (pack.skills_used = v as string[]), tail: false },
+    { field: "files_changed", get: () => pack.git.files_changed, set: (v) => (pack.git.files_changed = v as string[]), tail: false },
+    {
+      field: "hooks",
+      get: () => Object.entries(pack.hooks),
+      set: (v) => (pack.hooks = Object.fromEntries(v as Array<[string, HookStat]>)),
+      tail: false,
+    },
+    { field: "errors", get: () => pack.errors, set: (v) => (pack.errors = v as string[]), tail: false },
+    { field: "prompts", get: () => pack.prompts, set: (v) => (pack.prompts = v as string[]), tail: false },
+    { field: "final_assistant_texts", get: () => pack.final_assistant_texts, set: (v) => (pack.final_assistant_texts = v as string[]), tail: true },
+    { field: "test_like", get: () => pack.test_like, set: (v) => (pack.test_like = v as BashCall[]), tail: true },
+    { field: "bash", get: () => pack.bash, set: (v) => (pack.bash = v as BashCall[]), tail: true },
+    { field: "tool_calls", get: () => pack.tool_calls, set: (v) => (pack.tool_calls = v as ToolCall[]), tail: true },
+  ];
+}
+
 function enforceBudget(pack: EvidencePack, maxChars: number): EvidencePack {
   const size = () => JSON.stringify(pack).length;
 
+  capLists(pack);
   if (size() <= maxChars) return pack;
 
   let excerpt = pack.git.diff_excerpt;
@@ -368,5 +436,35 @@ function enforceBudget(pack: EvidencePack, maxChars: number): EvidencePack {
     longest.tail = longest.tail.slice(0, Math.floor(longest.tail.length / 2));
   }
 
+  // Hard bound. Whatever is still over loses entries from its biggest list,
+  // half at a time, each drop counted in `truncated`.
+  const slots = listSlots(pack);
+  while (size() > maxChars) {
+    let best: ListSlot | null = null;
+    let bestChars = 0;
+    for (const slot of slots) {
+      const list = slot.get();
+      if (list.length === 0) continue;
+      const chars = JSON.stringify(list).length;
+      if (chars > bestChars) {
+        best = slot;
+        bestChars = chars;
+      }
+    }
+    if (best === null) break;
+    const list = best.get();
+    const keep = Math.floor(list.length / 2);
+    noteDropped(pack, best.field, list.length - keep);
+    best.set(best.tail ? list.slice(list.length - keep) : list.slice(0, keep));
+  }
+  if (size() > maxChars) {
+    pack.git.diff_stat = "";
+    pack.git.diff_excerpt = "";
+  }
+
+  const final = size();
+  if (final > maxChars) {
+    throw new Error(`evidence pack is ${final} chars with every list emptied, over the budget of ${maxChars}`);
+  }
   return pack;
 }

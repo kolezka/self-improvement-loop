@@ -202,7 +202,9 @@ export function buildMessages(pack: EvidencePack, opts: BuildOptions): ChatMessa
     '{"ref": string, "reason": string}), rules_relevant (list of strings). ' +
     "artifacts_used/artifacts_helpful/artifacts_misfired/rules_relevant " +
     "must only reference refs from the installed artifacts list, or ones " +
-    "derivable from the pack's skills_used/agents_used/hooks fields. Set " +
+    "derivable from the pack's skills_used/agents_used/hooks fields. A " +
+    "`truncated` map in the pack counts entries dropped from a list to fit " +
+    "the budget: such a list is a sample, not the whole session. Set " +
     "record false and pattern null when there is no concrete reusable " +
     "lesson.\n\n" +
     `The slug(s) ${JSON.stringify(closed)} are CLOSED and must not be returned ` +

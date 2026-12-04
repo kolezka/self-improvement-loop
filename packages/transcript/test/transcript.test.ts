@@ -194,6 +194,47 @@ describe("truncation and caps", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // skills_used, agents_used and git file lists survived the trim loop: 400
+  // Agent uses came out at 33,632 chars against the 24,000 default.
+  test("400 Agent uses stay within the budget, and the drop is counted", () => {
+    const dir = tmp();
+    const records: Record<string, unknown>[] = [];
+    for (let i = 0; i < 400; i++) {
+      records.push({
+        type: "assistant",
+        sessionId: SESSION_ID,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: `a${i}`, name: "Agent", input: { subagent_type: `general-purpose-worker-${i}`, model: "sonnet", prompt: "p".repeat(200) } }],
+        },
+      });
+      records.push({
+        type: "user",
+        sessionId: SESSION_ID,
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: `a${i}`, is_error: false, content: "done" }] },
+      });
+    }
+    const p = writeTranscript(join(dir, "t.jsonl"), records);
+    for (const budget of [24_000, 8_000, 3_000]) {
+      const pack = evidencePack(p, dir, { maxChars: budget });
+      expect(JSON.stringify(pack).length).toBeLessThanOrEqual(budget);
+      expect(pack.counts.tool_uses).toBe(400);
+      expect(pack.agents_used.length + (pack.truncated?.agents_used ?? 0)).toBe(400);
+      expect(pack.truncated?.agents_used).toBeGreaterThan(0);
+    }
+    // The default budget too, which is the one the critic uses.
+    expect(JSON.stringify(evidencePack(p, dir)).length).toBeLessThanOrEqual(24_000);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a small pack is untouched and carries no truncated map (positive control)", () => {
+    const dir = tmp();
+    const p = writeSampleTranscript(dir, SESSION_ID);
+    const pack = evidencePack(p, dir);
+    expect(pack.truncated).toBeUndefined();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   test("respects max_chars budget", () => {
     const dir = tmp();
     const records: Record<string, unknown>[] = [];
@@ -211,7 +252,7 @@ describe("truncation and caps", () => {
     }
     const p = writeTranscript(join(dir, "t.jsonl"), records);
     const pack = evidencePack(p, dir, { maxChars: 2000 });
-    expect(JSON.stringify(pack).length).toBeLessThan(20_000); // trimmed well below the untrimmed size
+    expect(JSON.stringify(pack).length).toBeLessThanOrEqual(2000);
     rmSync(dir, { recursive: true, force: true });
   });
 });

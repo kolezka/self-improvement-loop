@@ -59,6 +59,8 @@ export function cmdReviewAccept(pattern: string, opts: ReviewAcceptOptions, deps
   const out = deps.review.accept(world, cfg, pattern, opts.reviewedState);
   const what = out.status === "retired" ? "retired" : "accepted";
   console.log(`${what} ${pattern} in world ${world.name}`);
+  // The local merge stands; the remote half did not, and the human must see why.
+  if (out.remote_error) process.stderr.write(`warning: ${out.remote_error}\n`);
   return 0;
 }
 

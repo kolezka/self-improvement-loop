@@ -82,3 +82,27 @@ describe("sil review delete", () => {
     expect(code).toBe(2);
   });
 });
+
+describe("sil review accept remote warning", () => {
+  test("prints the remote refusal and its commit list, keeping the local success", async () => {
+    const { cmdReviewAccept } = await import("../src/commands/review.ts");
+    const { defaultDeps } = await import("../src/deps.ts");
+    expect(await run(["init"])).toBe(0);
+    const remoteError = "merged locally, not published: these commits are not in the reviewed range\nabc1234 feat: unreviewed";
+    const deps = {
+      ...defaultDeps,
+      review: { ...defaultDeps.review, accept: () => ({ status: "accepted", remote_error: remoteError }) },
+    } as unknown as typeof defaultDeps;
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...a: unknown[]) => void logs.push(a.join(" "));
+    try {
+      const { code, stderr } = await captureStderr(async () => cmdReviewAccept("p", { world: "default", reviewedState: "d" }, deps));
+      expect(code).toBe(0);
+      expect(logs.join("\n")).toContain("accepted p in world default");
+      expect(stderr).toContain("abc1234 feat: unreviewed");
+    } finally {
+      console.log = origLog;
+    }
+  });
+});

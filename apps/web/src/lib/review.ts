@@ -84,3 +84,14 @@ export function actionTarget(selected: string | null, detail: { pattern: string 
   if (selected === null || detail === null) return null;
   return selected === detail.pattern ? selected : null;
 }
+
+/** The toast for an accept: a remote refusal keeps the local verb but turns
+ * the toast into an error that carries the refusal text and commit list. */
+export function acceptOutcome(res: { status?: string; remote_error?: string } | null | undefined): {
+  verb: string;
+  kind: "ok" | "error";
+} {
+  const verb = res?.status === "retired" ? "retired" : "accepted";
+  if (res?.remote_error) return { verb: `${verb} locally; ${res.remote_error}`, kind: "error" };
+  return { verb, kind: "ok" };
+}

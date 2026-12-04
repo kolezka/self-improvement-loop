@@ -156,6 +156,13 @@ Accept includes the reviewed state digest, so a proposal that changed since
 it was opened must be reviewed again. With read access only, the page disables
 accept and reject.
 
+Screenshots from a sandbox pilot on OpenClaw 2026.11.5: the queue, a staged
+rule with its diff, and the page after accept.
+
+![Review queue](images/openclaw/review-page.png)
+![Proposal detail and diff](images/openclaw/review-detail.png)
+![Queue after accept](images/openclaw/review-accepted.png)
+
 Run `sil web --token` on the gateway host. The scheduled web service uses
 `--token` when installed with `--openclaw-agents`. The gateway plugin calls
 `sil web` on `127.0.0.1:<webPort>` and reads `tokenFile` for each action. If

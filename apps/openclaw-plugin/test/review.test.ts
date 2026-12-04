@@ -361,3 +361,32 @@ test.each([
     await up.server.stop(true);
   }
 });
+
+test("queue.list and worker.status ask sil web for this world before its row cap", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  // sil web's queue.list: filter by the world argument when given, then keep
+  // the newest 200 rows per bucket.
+  const rows = [
+    ...Array.from({ length: 250 }, (_, i) => ({ session_id: `o${i}`, world: "other", last_stop: `2026-01-02T00:00:${String(i % 60).padStart(2, "0")}Z` })),
+    { session_id: "mine", world: "demo", last_stop: "2026-01-01T00:00:00Z" },
+  ];
+  const up = upstream((seen) => {
+    if (seen.path === "/api/queue/list") {
+      const world = seen.query["world"];
+      const pending = rows.filter((r) => world === undefined || r.world === world).slice(0, 200);
+      return Response.json({ pending, done: [], failed: [], hidden: { done: world === undefined ? 7 : 0, failed: 0 }, cleared: { done: null, failed: null } });
+    }
+    return Response.json({ lock_held: false, lock_pid: null, pending: 251, done: 0, failed: 0, last_run: null, last_summary: null, last_curriculum: {} });
+  });
+  try {
+    const actions = register(up.port);
+    const queue = JSON.parse((await call(actions, "sil.get", { path: "api/queue/list", query: {} })).result!.body);
+    expect(queue.pending.map((r: { session_id: string }) => r.session_id)).toEqual(["mine"]);
+    expect(queue.hidden).toEqual({ done: 0, failed: 0 });
+    const status = JSON.parse((await call(actions, "sil.get", { path: "api/worker/status", query: {} })).result!.body);
+    expect(status.pending).toBe(1);
+    expect(up.seen.filter((s) => s.path === "/api/queue/list").map((s) => s.query["world"])).toEqual(["demo", "demo"]);
+  } finally {
+    await up.server.stop(true);
+  }
+});

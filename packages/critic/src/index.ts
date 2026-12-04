@@ -24,7 +24,7 @@ import type { ChatFn, ChatMessage } from "@sil/providers";
 import { chat as defaultChat } from "@sil/providers";
 import { appendRecord } from "@sil/statedb";
 import { listReflectionHeads, loadLedger, patternCounts, putLesson, writeReflection } from "@sil/store";
-import { evidencePack, type EvidencePack } from "@sil/transcript";
+import { evidencePack, loadRedactionPatterns, redactEvidencePack, type EvidencePack, type RedactionPattern } from "@sil/transcript";
 
 export interface CriticAnswer {
   record: boolean; pattern: string | null; mechanism: string | null; what_worked: string; what_failed: string; lesson: string; verification: string;
@@ -389,12 +389,23 @@ function misfiredList(v: unknown): Array<{ ref: string; reason: string }> {
 
 // --- reflect -------------------------------------------------------------------
 
+const redactionPatterns = new Map<string, RedactionPattern[]>();
+
 export async function reflectSession(entry: QueueEntry, opts: ReflectOptions): Promise<ReflectResult> {
   const chatFn = opts.chat ?? defaultChat;
   const llmCfg = opts.llm ?? loadLlm(opts.world);
   const model = modelFor(llmCfg, "critic", opts.world); // raises on misconfig; enforces locality
 
-  const pack = evidencePack(entry.transcript_path, entry.cwd, { gitHeadAtStart: entry.git_head });
+  let pack = evidencePack(entry.transcript_path, entry.cwd, { gitHeadAtStart: entry.git_head });
+  const patternsFile = process.env["SIL_REDACTION_PATTERNS"];
+  if (patternsFile !== undefined) {
+    let patterns = redactionPatterns.get(patternsFile);
+    if (!patterns) {
+      patterns = loadRedactionPatterns(patternsFile);
+      redactionPatterns.set(patternsFile, patterns);
+    }
+    pack = redactEvidencePack(pack, patterns);
+  }
   const existingPatterns = patternCounts(opts.world.name);
   const recentTitles = listReflectionHeads(opts.world.name).slice(0, 25).map((r) => r.id);
   const artifacts = installedArtifacts(opts.world, opts.cfg);

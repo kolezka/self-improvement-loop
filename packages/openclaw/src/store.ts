@@ -145,8 +145,8 @@ function decode(sessionId: string, row: EventRow): Record<string, unknown> {
 export function* readSessionEvents(db: Database, sessionId: string): Generator<Record<string, unknown>> {
   const hasActive = db.query("SELECT 1 FROM session_transcript_active_events WHERE session_id = ? LIMIT 1").get(sessionId) !== null;
   const sql = hasActive
-    ? `SELECT e.seq, e.event_json, e.event_zstd FROM session_transcript_active_events a
-       JOIN transcript_events e ON e.session_id = a.session_id AND e.seq = a.event_seq
+    ? `SELECT a.event_seq AS pointer, e.seq, e.event_json, e.event_zstd FROM session_transcript_active_events a
+       LEFT JOIN transcript_events e ON e.session_id = a.session_id AND e.seq = a.event_seq
        WHERE a.session_id = ? ORDER BY a.active_position`
     : "SELECT seq, event_json, event_zstd FROM transcript_events WHERE session_id = ? ORDER BY seq";
   if (hasActive) {
@@ -162,5 +162,9 @@ export function* readSessionEvents(db: Database, sessionId: string): Generator<R
       if (header["type"] === "session") yield header;
     }
   }
-  for (const row of db.query(sql).iterate(sessionId) as IterableIterator<EventRow>) yield decode(sessionId, row);
+  for (const row of db.query(sql).iterate(sessionId) as IterableIterator<EventRow & { pointer?: number }>) {
+    // A dropped event would silently cut the transcript the critic reads.
+    if (row.seq === null) throw new TranscriptDecodeError(sessionId, row.pointer ?? -1, "active branch points at a missing event");
+    yield decode(sessionId, row);
+  }
 }

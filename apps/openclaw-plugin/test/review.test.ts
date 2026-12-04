@@ -47,6 +47,8 @@ const OPS = [
   { name: "lessons.get", tier: "read" },
   { name: "lessons.capture", tier: "local" },
   { name: "mystery.op", tier: "read" },
+  { name: "worker.status", tier: "read" },
+  { name: "lessons.store", tier: "read" },
 ];
 
 interface Seen { method: string; path: string; query: Record<string, string>; local: string | null; token: string | null; contentType: string | null; body: unknown }
@@ -238,6 +240,36 @@ test("own-world lesson keys and curation mutations are forwarded", async () => {
     expect((await call(actions, "sil.get", { path: "api/lessons/get", query: { key: lessonKey("demo"), project: "world", binding: "x" } })).ok).toBe(true);
     expect((await call(actions, "sil.post", { path: "api/lessons/capture", body: envelope("demo", "demo") })).ok).toBe(true);
     expect(up.seen.map((s) => s.path)).toEqual(["/api/lessons/get", "/api/lessons/capture"]);
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test("worker.status is readable with operator.read and counts only this gateway's queue", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream((seen) => seen.path === "/api/queue/list"
+    ? Response.json({
+        pending: [{ session_id: "a", world: "demo" }, { session_id: "b", world: "other" }, { session_id: "c", world: "other" }],
+        done: [], failed: [], hidden: { done: 0, failed: 0 }, cleared: { done: null, failed: null },
+      })
+    : Response.json({ lock_held: true, lock_pid: 42, pending: 3, done: 9, failed: 1, last_run: "t", last_summary: "other world text", last_curriculum: null }));
+  try {
+    const actions = register(up.port);
+    const result = await call(actions, "sil.get", { path: "api/worker/status", query: {} });
+    expect(result.ok).toBe(true);
+    expect(JSON.parse(result.result!.body)).toEqual({ lock_held: true, lock_pid: 42, pending: 1 });
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test("lessons.store is readable with operator.read", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream(() => Response.json({ state: "uninitialized", binding: { kind: "location", id: "x" } }));
+  try {
+    const result = await call(register(up.port), "sil.get", { path: "api/lessons/store", query: {} });
+    expect(result.ok).toBe(true);
+    expect(up.seen.map((s) => s.path)).toEqual(["/api/lessons/store"]);
   } finally {
     await up.server.stop(true);
   }

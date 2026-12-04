@@ -231,11 +231,27 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
       }, true);
     }
     let body = res.body;
-    if (res.ok && policy === "filtered") body = filterReply(op, body, world);
+    if (res.ok && op === "worker.status") body = await workerStatusOf(body, world);
+    else if (res.ok && policy === "filtered") body = filterReply(op, body, world);
     if (res.ok && op === "queue.detail" && field(parseReply(op, body), "entry", "world") !== world) {
       return { ok: false, error: `session ${JSON.stringify(String(field(args, "session_id")))} belongs to another world` };
     }
     return { ok: true, result: { status: res.status, body } };
+  }
+
+  /** The worker's lock state plus this world's pending count. The installation
+   * wide counts and last summary would describe other worlds, so they are dropped. */
+  async function workerStatusOf(body: string, world: string): Promise<string> {
+    const status = parseReply("worker.status", body);
+    const lockHeld = field(status, "lock_held");
+    const lockPid = field(status, "lock_pid");
+    if (typeof lockHeld !== "boolean" || !(lockPid === null || typeof lockPid === "number")) {
+      throw new Error("sil web worker.status did not return lock_held and lock_pid");
+    }
+    const queue = await get("api/queue/list", {});
+    if (!queue.ok) throw new Error(`sil web queue.list failed (${queue.status})`);
+    const pending = ofWorld("queue.list", field(parseReply("queue.list", queue.body), "pending"), world, "world").length;
+    return JSON.stringify({ lock_held: lockHeld, lock_pid: lockPid, pending });
   }
 
   return { call };

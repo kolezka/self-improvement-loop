@@ -15,7 +15,7 @@ const API_PATH_RE = new RegExp(API_PATH);
  * - lessonKey: names a curated lesson by encoded key; the key's world must match.
  * - mutation: a curation mutation envelope; its key and scope world must match.
  * - installation: host-wide state or settings, operator.admin only.
- * - meta: the op list itself.
+ * - meta: carries no world data: the op list, or the curation store state.
  */
 export type OpPolicy = "world" | "filtered" | "session" | "lessonKey" | "mutation" | "installation" | "meta";
 
@@ -37,7 +37,7 @@ export const OP_POLICY: Readonly<Record<string, OpPolicy>> = Object.freeze({
   "queue.unclear": "installation",
   "history.series": "world",
   "queue.detail": "session",
-  "worker.status": "installation",
+  "worker.status": "filtered",
   "loop.run": "world",
   "curriculum.plan": "world",
   "curriculum.run": "world",
@@ -72,7 +72,7 @@ export const OP_POLICY: Readonly<Record<string, OpPolicy>> = Object.freeze({
   "lessons.locate": "lessonKey",
   "lessons.history": "lessonKey",
   "lessons.receipt": "lessonKey",
-  "lessons.store": "installation",
+  "lessons.store": "meta",
   "lessons.capture": "mutation",
   "lessons.edit": "mutation",
   "lessons.setImportant": "mutation",

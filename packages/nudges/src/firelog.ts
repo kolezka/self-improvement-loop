@@ -71,6 +71,14 @@ function reclaimable(lockDir: string, staleMs: number): boolean {
  * Waits at most `staleMs` (floor MIN_WAIT_MS). The critical section is one
  * append and the hook's own timeout is 5 s, so a longer wait is dead time
  * either way. */
+/** Thrown when withDirLock gives up: the lock is held by a live holder. */
+export class DirLockTimeout extends Error {
+  constructor(readonly lockDir: string) {
+    super(`withDirLock: timed out waiting for ${lockDir}`);
+    this.name = "DirLockTimeout";
+  }
+}
+
 export function withDirLock<T>(lockDir: string, fn: () => T, staleMs = DEFAULT_STALE_MS): T {
   const giveUpAt = Date.now() + Math.max(staleMs, MIN_WAIT_MS);
   for (;;) {
@@ -101,7 +109,7 @@ export function withDirLock<T>(lockDir: string, fn: () => T, staleMs = DEFAULT_S
     // Every retry lands here. No path above may skip the deadline check or
     // the sleep: a lock that can be neither taken nor reclaimed (a dangling
     // symlink on the path) would otherwise spin at 100% CPU forever.
-    if (Date.now() > giveUpAt) throw new Error(`withDirLock: timed out waiting for ${lockDir}`);
+    if (Date.now() > giveUpAt) throw new DirLockTimeout(lockDir);
     Bun.sleepSync(5);
   }
 

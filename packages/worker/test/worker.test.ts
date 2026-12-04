@@ -21,6 +21,8 @@ import {
   STATUS_SUMMARY_IDS,
 } from "../src/index.ts";
 import { setSilDirs, restoreEnv, writeSampleTranscript } from "../../transcript/test/fixture.ts";
+import { sessionLock, upsertStopQueue } from "../../../apps/hook/src/queue.ts";
+import { cmdQueueRequeue } from "../../../apps/cli/src/commands/queue.ts";
 
 let tmpDir: string;
 let savedEnv: Record<string, string | undefined>;
@@ -251,7 +253,7 @@ describe("runOnce entry below min_tool_uses", () => {
     const done = loadEntry("done", "sess-tiny");
     expect(done).not.toBeNull();
     expect(done!.result).toBe("skipped: below min_tool_uses");
-    expect(existsSync(sessionDir)).toBe(false);
+    expect(existsSync(join(sessionDir, "start.json"))).toBe(false);
   });
 });
 
@@ -671,20 +673,226 @@ describe("Lock", () => {
 // --- session dir reaping -----------------------------------------------------
 
 describe("moveToTerminal", () => {
-  test.each(["done", "failed"] as const)("reaps the session dir on move to %s", (toBucket) => {
+  test("empties the session dir on move to done", () => {
     prepareEnv();
     const entry = writePending("sess-close", { ended: true });
     const sessionDir = paths.sessionDir(entry.session_id);
     mkdirSync(sessionDir, { recursive: true });
     writeFileSync(join(sessionDir, "start.json"), "{}", "utf8");
 
-    moveToTerminal(entry, toBucket, "done");
+    expect(moveToTerminal(entry, "done", "done")).toBe(true);
 
-    expect(existsSync(sessionDir)).toBe(false);
+    expect(existsSync(join(sessionDir, "start.json"))).toBe(false);
+    expect(loadEntry("done", entry.session_id)).not.toBeNull();
+  });
+
+  test("keeps the session dir on move to failed, so a requeue can retry it", () => {
+    prepareEnv();
+    const entry = writePending("sess-fail", { ended: true });
+    const sessionDir = paths.sessionDir(entry.session_id);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, "transcript.jsonl"), "{}\n", "utf8");
+
+    expect(moveToTerminal(entry, "failed", "failed: boom")).toBe(true);
+
+    expect(existsSync(join(sessionDir, "transcript.jsonl"))).toBe(true);
+    expect(loadEntry("failed", entry.session_id)).not.toBeNull();
+  });
+});
+
+// --- a Stop that lands while the critic runs ------------------------------------
+
+describe("pending row rewritten during the model call", () => {
+  // The real hook write, under the real hook lock, fired from inside the
+  // critic's model call: what a Stop does while the worker waits on a model.
+  function concurrentStop(entry: QueueEntry): void {
+    sessionLock(entry.session_id, () =>
+      upsertStopQueue({ cwd: entry.cwd, transcript_path: entry.transcript_path }, entry.world, entry.session_id),
+    );
+  }
+
+  test("a Stop during a held model response survives the finalize", async () => {
+    prepareEnv();
+    const entry = writePending("sess-race", { ended: true });
+    const chat = async (): Promise<string> => {
+      concurrentStop(entry);
+      return goodAnswer();
+    };
+
+    const summary = await runOnce(cfg(), { reflect: true, curriculum: false, chat });
+
+    expect(summary.failed).toEqual([]);
+    const pending = loadEntry("pending", "sess-race");
+    expect(pending).not.toBeNull();
+    expect(pending!.stops).toBe(2);
+    expect(loadEntry("done", "sess-race")).toBeNull();
+
+    // The work that Stop brought is not covered by the reflection just
+    // written, so the next pass reflects it instead of retiring it as a
+    // duplicate.
+    const next = await runOnce(cfg(), { reflect: true, curriculum: false, chat: goodChat });
+    expect(next.reflected).toEqual(["sess-race"]);
+    expect(loadEntry("done", "sess-race")!.result?.startsWith("recorded:")).toBe(true);
+  });
+
+  test("a Stop during a transient failure keeps its count and the retry's attempt", async () => {
+    prepareEnv();
+    const entry = writePending("sess-race-retry", { ended: true });
+    const down = async (): Promise<string> => {
+      concurrentStop(entry);
+      throw new ProviderError("provider unreachable");
+    };
+
+    await runOnce(cfg(), { reflect: true, curriculum: false, chat: down });
+
+    const pending = loadEntry("pending", "sess-race-retry");
+    expect(pending).not.toBeNull();
+    expect(pending!.stops).toBe(2);
+    expect(pending!.attempts).toBe(1);
+  });
+});
+
+// --- a session lock the worker cannot take ---------------------------------------
+
+describe("session lock busy at finalize", () => {
+  function lockDir(sessionId: string): string {
+    return join(paths.sessionDir(sessionId), "lock.lockdir");
+  }
+
+  // Hold the session lock under a live pid, so withDirLock cannot reclaim it.
+  function holdLock(sessionId: string, pid: number): void {
+    mkdirSync(lockDir(sessionId), { recursive: true });
+    writeFileSync(join(lockDir(sessionId), "pid"), `${pid}\n`, "utf8");
+  }
+
+  function alive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // A holder that lets go after `seconds`: an orphaned sleep, reaped by init,
+  // so its pid really dies while the worker sits in a blocking lock wait.
+  function transientHolder(seconds: number): number {
+    const out = Bun.spawnSync(["/bin/sh", "-c", `/bin/sleep ${seconds} >/dev/null 2>&1 & echo $!`], {
+      env: { PATH: "/bin:/usr/bin", HOME: tmpDir },
+    });
+    return Number.parseInt(out.stdout.toString().trim(), 10);
+  }
+
+  test("a lock timeout after the model call keeps the newer Stop for the next pass", async () => {
+    prepareEnv();
+    const entry = writePending("sess-busy", { ended: true });
+    let holder = 0;
+    const chat = async (): Promise<string> => {
+      sessionLock(entry.session_id, () =>
+        upsertStopQueue({ cwd: entry.cwd, transcript_path: entry.transcript_path }, entry.world, entry.session_id),
+      );
+      // Held past the 2 s lock wait, released before a second wait ends.
+      holder = transientHolder(2.6);
+      holdLock(entry.session_id, holder);
+      return goodAnswer();
+    };
+
+    const first = await runOnce(cfg(), { reflect: true, curriculum: false, chat });
+    expect(first.failed).toEqual([]);
+    expect(loadEntry("failed", "sess-busy")).toBeNull();
+    expect(loadEntry("pending", "sess-busy")!.stops).toBe(2);
+
+    for (let i = 0; i < 100 && alive(holder); i++) await Bun.sleep(50);
+    expect(alive(holder)).toBe(false);
+    const next = await runOnce(cfg(), { reflect: true, curriculum: false, chat: goodChat });
+    expect(next.reflected).toEqual(["sess-busy"]);
+    expect(loadEntry("done", "sess-busy")!.result?.startsWith("recorded:")).toBe(true);
+  }, 20_000);
+
+  test("a lock held on one entry does not abort the pass for the others", async () => {
+    prepareEnv();
+    writePending("sess-locked", { ended: true });
+    writePending("sess-free", { ended: true });
+    holdLock("sess-locked", process.pid);
+
+    const summary = await runOnce(cfg(), { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(summary.reflected).toContain("sess-free");
+    expect(loadEntry("done", "sess-free")).not.toBeNull();
+    expect(summary.failed).toEqual([]);
+    expect(loadEntry("pending", "sess-locked")).not.toBeNull();
+    expect(loadEntry("failed", "sess-locked")).toBeNull();
+
+    // Once the lock is free, the deferred finalize lands: the reflection
+    // already written covers the unchanged row, so it is not run again.
+    rmSync(lockDir("sess-locked"), { recursive: true, force: true });
+    let calls = 0;
+    const counting = async (): Promise<string> => {
+      calls += 1;
+      return goodAnswer();
+    };
+    await runOnce(cfg(), { reflect: true, curriculum: false, chat: counting });
+    expect(calls).toBe(0);
+    expect(loadEntry("pending", "sess-locked")).toBeNull();
+    expect(loadEntry("done", "sess-locked")!.result?.startsWith("recorded:")).toBe(true);
+  }, 30_000);
+});
+
+// --- failed DSH session: transcript kept in the session dir ----------------------
+
+describe("failed session with a kept transcript", () => {
+  test("is reflected after sil queue requeue instead of skipped", async () => {
+    prepareEnv();
+    const base = writePending("sess-dsh", { ended: true });
+    // keepHarnessTranscript points the entry at a copy in the session dir.
+    const kept = join(paths.sessionDir("sess-dsh"), "transcript.jsonl");
+    mkdirSync(paths.sessionDir("sess-dsh"), { recursive: true });
+    writeFileSync(kept, readFileSync(base.transcript_path, "utf8"), "utf8");
+    rmSync(base.transcript_path);
+    writeEntry("pending", { ...base, transcript_path: kept });
+
+    const broken = async (): Promise<string> => {
+      throw new Error("boom");
+    };
+    const first = await runOnce(cfg(), { reflect: true, curriculum: false, chat: broken });
+    expect(first.failed).toEqual(["sess-dsh"]);
+
+    expect(await cmdQueueRequeue({ failed: true })).toBe(0);
+    const second = await runOnce(cfg(), { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(second.reflected).toEqual(["sess-dsh"]);
+    expect(loadEntry("done", "sess-dsh")!.result?.startsWith("recorded:")).toBe(true);
   });
 });
 
 describe("reapStaleSessionDirs", () => {
+  test("keeps a failed session's old dir: the retry window starts at the failure", () => {
+    prepareEnv();
+    const entry = writePending("sess-old-fail", { ended: true });
+    const dir = paths.sessionDir(entry.session_id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "transcript.jsonl"), "{}\n", "utf8");
+    const oldTime = (Date.now() - 8 * 86_400_000) / 1000;
+    utimesSync(dir, oldTime, oldTime);
+
+    expect(moveToTerminal(entry, "failed", "failed: boom")).toBe(true);
+    expect(reapStaleSessionDirs(new Date())).toBe(0);
+    expect(existsSync(join(dir, "transcript.jsonl"))).toBe(true);
+  });
+
+  test("never removes the dir of a pending session", () => {
+    prepareEnv();
+    writePending("sess-pending-old", { ended: true });
+    const dir = paths.sessionDir("sess-pending-old");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "transcript.jsonl"), "{}\n", "utf8");
+    const oldTime = (Date.now() - 8 * 86_400_000) / 1000;
+    utimesSync(dir, oldTime, oldTime);
+
+    expect(reapStaleSessionDirs(new Date())).toBe(0);
+    expect(existsSync(join(dir, "transcript.jsonl"))).toBe(true);
+  });
+
   test("removes only dirs older than the cutoff", () => {
     prepareEnv();
     const oldDir = paths.sessionDir("sess-old");

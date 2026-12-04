@@ -1,4 +1,4 @@
-// Applies a hooks-module spool and deletes it. The module (task C) runs its
+// Claims, applies and deletes a hooks-module spool. The module (task C) runs its
 // SessionStart/UserPromptSubmit/PreToolUse/PostToolUse work in a sandbox with
 // no Node and no append, so it buffers writes into
 // sessionDir(sessionId)/module-spool.json and hands them to this command hook
@@ -171,30 +171,97 @@ function deleteSpool(file: string): void {
   }
 }
 
-/** Applies and deletes sessionDir(sessionId)/module-spool.json. Never
+// A claimed spool: module-spool.json renamed before anything in it is applied.
+// The rename is the commit point that makes ingest at-most-once per spool
+// generation: only a claimed name is ever applied, and a claimed name is never
+// read twice.
+export const SPOOL_CLAIM_SUFFIX = ".ingesting";
+// A claim an earlier ingest did not finish: it died, or its delete failed,
+// somewhere after the rename. It may have been applied in part or in full, so
+// it is renamed aside for a human, never applied again.
+export const SPOOL_INTERRUPTED_SUFFIX = ".interrupted";
+const SPOOL_STEM = SPOOL_FILE_NAME.slice(0, -".json".length);
+
+let claimSeq = 0;
+
+function isClaimName(name: string): boolean {
+  return name.startsWith(`${SPOOL_STEM}.`) && name.endsWith(SPOOL_CLAIM_SUFFIX);
+}
+
+/** Renames claims an earlier ingest of this session left behind to
+ * `*.interrupted` and logs each one. Runs under the session lock, so no live
+ * ingest owns them. */
+function setAsideInterruptedClaims(sessionId: string): void {
+  const dir = paths.sessionDir(sessionId);
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!isClaimName(name)) continue;
+    const from = `${dir}/${name}`;
+    const to = `${from.slice(0, -SPOOL_CLAIM_SUFFIX.length)}${SPOOL_INTERRUPTED_SUFFIX}`;
+    try {
+      renameSync(from, to);
+      log(`spool claim ${from} was left by an interrupted ingest and may already be applied, not re-applied, kept as ${to}`);
+    } catch (e) {
+      log(`spool claim ${from} was left by an interrupted ingest, not re-applied, could not be set aside: ${(e as Error).message}`);
+    }
+  }
+}
+
+/** Takes the spool out of the module's path in one rename. Returns the claimed
+ * path, or null when there is no spool or it could not be claimed. A spool
+ * that stays in place is not applied: the module sees it still there and
+ * offers its lines again at the next Stop, so nothing is lost or doubled. */
+function claimSpool(file: string, sessionId: string): string | null {
+  const claimed = `${file.slice(0, -".json".length)}.${process.pid}.${Date.now()}.${claimSeq++}${SPOOL_CLAIM_SUFFIX}`;
+  try {
+    renameSync(file, claimed);
+    return claimed;
+  } catch (e) {
+    if ((e as { code?: unknown }).code !== "ENOENT") {
+      log(`spool for session ${sessionId} could not be claimed, left for the next Stop: ${(e as Error).message}`);
+    }
+    return null;
+  }
+}
+
+/** Claims, applies and deletes sessionDir(sessionId)/module-spool.json. Never
  * throws: a spool problem is logged, not raised. Safe to call twice, since
- * the file is gone after the first call. A line that cannot be written is
- * counted skipped and lost, not retried: the spool is deleted regardless of
- * how many appends or moves failed, so a standing failure (a directory
- * blocked by a stray file) never reapplies the lines that did succeed. */
+ * the file is gone after the first call. The rename that claims the spool
+ * comes before any write, so a failed delete or a process that dies mid-ingest
+ * can never make a later ingest apply the same lines again: a leftover claim
+ * is set aside, not replayed (at-most-once). A line that cannot be written is
+ * counted skipped and lost, not retried: a standing failure (a directory
+ * blocked by a stray file) would fail again, and the spool path is the
+ * module's acknowledgment channel, so a retry file written there would read to
+ * the module as "not ingested" and double every line that did succeed. */
 export function ingestSpool(sessionId: string): { appends: number; moves: number; skipped: number } {
-  const file = spoolPath(sessionId);
+  setAsideInterruptedClaims(sessionId);
+  const claimed = claimSpool(spoolPath(sessionId), sessionId);
+  if (claimed === null) return { appends: 0, moves: 0, skipped: 0 };
+
   let text: string;
   try {
-    text = readFileSync(file, "utf8");
-  } catch {
-    return { appends: 0, moves: 0, skipped: 0 };
+    text = readFileSync(claimed, "utf8");
+  } catch (e) {
+    log(`claimed spool ${claimed} could not be read, discarding: ${(e as Error).message}`);
+    deleteSpool(claimed);
+    return { appends: 0, moves: 0, skipped: 1 };
   }
 
   const spool = parseSpool(text);
   if (!spool) {
     log(`spool for session ${sessionId} could not be parsed, discarding`);
-    deleteSpool(file);
+    deleteSpool(claimed);
     return { appends: 0, moves: 0, skipped: 1 };
   }
   if (spool.session_id !== sessionId) {
     log(`spool session_id mismatch for ${sessionId}: file claims ${spool.session_id}, discarding`);
-    deleteSpool(file);
+    deleteSpool(claimed);
     return { appends: 0, moves: 0, skipped: 1 };
   }
 
@@ -210,7 +277,7 @@ export function ingestSpool(sessionId: string): { appends: number; moves: number
     // "missing" is a source that never existed: nothing to move, nothing to report.
   }
 
-  deleteSpool(file);
+  deleteSpool(claimed);
   return { appends, moves, skipped: appendSkipped + moveSkipped };
 }
 

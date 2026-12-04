@@ -9,6 +9,7 @@ import {
 } from "../src/lessons.ts";
 import type { LessonCandidate } from "../src/lessons.ts";
 import { RULE_END, RULE_START } from "../src/consts.ts";
+import { cwdUnder } from "../src/hook-snapshot.ts";
 
 function candidate(id: string, fields: Record<string, unknown> = {}, mtimeMs = 0): LessonCandidate {
   return { path: `/inbox/${id}.json`, stem: id, mtimeMs, raw: { id, created: "2026-01-01T00:00:00.000Z", ...fields } };
@@ -67,9 +68,17 @@ describe("selectLessons", () => {
     expect(selectLessons(scoped, new Set(), ALWAYS_UNDER, 10, null).length).toBe(1);
   });
 
-  test("an empty or non-string repo is not a filter", () => {
-    const candidates = [candidate("blank-repo", { repo: "" }), candidate("number-repo", { repo: 7 })];
+  test("a non-string repo is not a filter", () => {
+    const candidates = [candidate("number-repo", { repo: 7 }), candidate("null-repo", { repo: null })];
     expect(selectLessons(candidates, new Set(), NEVER_UNDER, 10, null).length).toBe(2);
+  });
+
+  test("an empty repo string matches no cwd, through the real cwdUnder", () => {
+    // A realpath that maps "" to the cwd, as node:path resolve does.
+    const real = (p: string): string => (p === "" ? "/work/repo" : p);
+    const under = (repo: string): boolean => cwdUnder("/work/repo", repo, real);
+    const candidates = [candidate("blank-repo", { repo: "" }), candidate("scoped", { repo: "/work/repo" })];
+    expect(selectLessons(candidates, new Set(), under, 10, null).map((c) => c.obj["id"])).toEqual(["scoped"]);
   });
 
   test("unparseable or non-object raw is skipped", () => {

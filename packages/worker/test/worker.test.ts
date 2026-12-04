@@ -838,6 +838,53 @@ describe("session lock busy at finalize", () => {
   }, 30_000);
 });
 
+// --- unreadable finalize-deferred.json ------------------------------------------
+
+describe("finalize-deferred.json", () => {
+  test("a malformed file fails the session loudly and is kept as evidence", async () => {
+    prepareEnv();
+    writePending("sess-badfile", { ended: true });
+    const file = join(paths.sessionDir("sess-badfile"), "finalize-deferred.json");
+    mkdirSync(paths.sessionDir("sess-badfile"), { recursive: true });
+    writeFileSync(file, "{not json", "utf8");
+    let calls = 0;
+    const counting = async (): Promise<string> => {
+      calls += 1;
+      return goodAnswer();
+    };
+
+    const summary = await runOnce(cfg(), { reflect: true, curriculum: false, chat: counting });
+
+    expect(summary.failed).toEqual(["sess-badfile"]);
+    expect(summary.skipped).toEqual([]);
+    expect(calls).toBe(0);
+    expect(summary.errors?.["sess-badfile"]).toContain("finalize-deferred.json cannot be read");
+    expect(loadEntry("pending", "sess-badfile")).toBeNull();
+    const failed = loadEntry("failed", "sess-badfile")!;
+    expect(failed.result).toContain("finalize-deferred.json cannot be read: JSON Parse error");
+    expect(readFileSync(paths.logFile("worker"), "utf8")).toContain("finalize-deferred.json cannot be read");
+    expect(readFileSync(file, "utf8")).toBe("{not json");
+  });
+
+  test("a valid file still applies the deferred finalize (positive control)", async () => {
+    prepareEnv();
+    const entry = writePending("sess-goodfile", { ended: true });
+    mkdirSync(paths.sessionDir("sess-goodfile"), { recursive: true });
+    writeFileSync(
+      join(paths.sessionDir("sess-goodfile"), "finalize-deferred.json"),
+      JSON.stringify({ entry, to: "failed", result: "failed: deferred earlier" }),
+      "utf8",
+    );
+
+    const summary = await runOnce(cfg(), { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(summary.failed).toEqual(["sess-goodfile"]);
+    expect(summary.errors).toBeUndefined();
+    expect(loadEntry("failed", "sess-goodfile")!.result).toBe("failed: deferred earlier");
+    expect(existsSync(join(paths.sessionDir("sess-goodfile"), "finalize-deferred.json"))).toBe(false);
+  });
+});
+
 // --- failed DSH session: transcript kept in the session dir ----------------------
 
 describe("failed session with a kept transcript", () => {

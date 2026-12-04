@@ -34,7 +34,10 @@ import { exportNew } from "./outline.ts";
 export interface RunCounts { reflected: number; failed: number; skipped: number }
 // `counts` holds the full totals when the id lists are a sample; it is absent
 // on the in-process summary, where every list is complete.
-export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts }
+/** `errors`: session id to the reason, for entries this pass moved to failed
+ * because worker state of theirs could not be read (an unreadable
+ * finalize-deferred.json). Absent when there were none. */
+export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string> }
 export interface WorkerStatus { lock_held: boolean; lock_pid: number | null; pending: number; done: number; failed: number; last_run: string | null; last_summary: RunSummary | null; last_curriculum: Record<string, string> }
 export interface RunOnceOptions { worldName?: string; reflect?: boolean; curriculum?: boolean; chat?: ChatFn }
 
@@ -568,8 +571,22 @@ async function reflectPending(
     try {
       deferred = readDeferredFinalize(entry.session_id);
     } catch (e) {
-      summary.skipped.push(entry.session_id);
-      log({ action: "finalize", session_id: entry.session_id, result: `skipped: ${(e as Error).message}`.slice(0, 300) });
+      // Skipping it every pass left the session pending forever with nothing
+      // to show for it. It goes to failed instead, naming the error, and the
+      // file stays in the kept session dir as evidence. Not finalize(): its
+      // lock-busy path would overwrite that file.
+      const reason =
+        `failed: ${FINALIZE_DEFERRED} cannot be read: ${(e as Error).message}`.slice(0, 300) +
+        `; file kept in the session dir, remove it before sil queue requeue`;
+      let moved = false;
+      try {
+        moved = moveToTerminal(entry, "failed", reason);
+      } catch (err) {
+        if (!(err instanceof DirLockTimeout)) throw err;
+      }
+      (moved ? summary.failed : summary.skipped).push(entry.session_id);
+      if (moved) summary.errors = { ...summary.errors, [entry.session_id]: reason };
+      log({ action: "finalize", session_id: entry.session_id, result: moved ? reason : `skipped: session lock busy; ${reason}` });
       continue;
     }
     if (deferred !== null) {

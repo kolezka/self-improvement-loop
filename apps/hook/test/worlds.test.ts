@@ -35,6 +35,11 @@ describe("cwdUnder", () => {
     mkdirSync(join(root, "other"), { recursive: true });
     expect(cwdUnder(join(root, "other"), join(root, "repo"))).toBe(false);
   });
+
+  test("an empty repo is never a match, even though it resolves to the process cwd", () => {
+    expect(cwdUnder(process.cwd(), "")).toBe(false);
+    expect(cwdUnder(process.cwd(), process.cwd())).toBe(true);
+  });
 });
 
 describe("resolveWorld", () => {

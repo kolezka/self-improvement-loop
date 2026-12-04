@@ -129,6 +129,14 @@ the same longest-prefix match as Claude Code. A session with no header (or an
 agent that never left the workspace) falls back to the workspace dir, which
 normally lands in the catch-all world. `--world <name>` forces one instead.
 
+A forced world is checked once, at enqueue: `sil openclaw scan --world <name>`
+or `sil openclaw enqueue --world <name>` with a name that is not in
+`config.yaml` is refused there with `unknown world: "<name>"`, and nothing is
+queued. The queue entry then carries `world_forced: true`, and the worker
+honors that world without re-checking that it owns the session `cwd`. A world
+removed from the config after enqueue still fails the entry at reflect time
+(`failed: unknown world`).
+
 ## Commands
 
 | Command | What it does |

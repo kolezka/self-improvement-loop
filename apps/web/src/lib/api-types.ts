@@ -43,6 +43,9 @@ export interface QueueEntry {
   tool_uses: number;
   attempts: number;
   result: string | null;
+  // True when an operator picked the world (`sil openclaw --world`): the
+  // worker then skips the cwd ownership re-check. Absent on older entries.
+  world_forced?: boolean;
 }
 
 export type QueueBucketName = "pending" | "done" | "failed";

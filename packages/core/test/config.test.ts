@@ -95,6 +95,22 @@ describe("config", () => {
     expect(parsed.error?.issues.map((i) => i.message)).toEqual(['world name "w" appears more than once']);
   });
 
+  // ownerWorld gave a repo listed by two worlds to the first one listed.
+  test("a config listing one repo in two worlds is refused, nested repos are not", () => {
+    const dir = mkdtempSync(join(tmp, "duprepo-"));
+    const path = join(dir, "config.yaml");
+    writeFileSync(path, "worlds:\n  - name: a\n    repos: [/work/x]\n  - name: b\n    repos: [/work/x/]\n", "utf8");
+    expect(() => readConfig(path)).toThrow(ConfigError);
+    const parsed = Config.safeParse({ worlds: [{ name: "a", repos: ["/work/x"] }, { name: "b", repos: ["/work/./x//"] }] });
+    expect(parsed.success).toBe(false);
+    expect(parsed.error?.issues.map((i) => i.message)).toEqual([
+      'repo "/work/x" is listed by both world "a" and world "b"',
+    ]);
+    // Positive controls: nested paths across worlds, and one path twice in one world.
+    expect(Config.safeParse({ worlds: [{ name: "a", repos: ["/work"] }, { name: "b", repos: ["/work/x"] }] }).success).toBe(true);
+    expect(Config.safeParse({ worlds: [{ name: "a", repos: ["/work/x", "/work/x/"] }] }).success).toBe(true);
+  });
+
   test("worldForCwd throws without a catch-all", () => {
     const cfg = Config.parse({ worlds: [{ name: "w", repos: ["/nonexistent/x"] }] });
     expect(() => worldForCwd(cfg, "/")).toThrow(ConfigError);

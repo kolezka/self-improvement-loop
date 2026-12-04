@@ -210,6 +210,12 @@ describe("cwdUnder", () => {
     expect(cwdUnder("/a/bc", "/a/b", identity)).toBe(false);
   });
 
+  test("an empty repo is never a match, even when realpath maps it to cwd", () => {
+    const toCwd = (p: string): string => (p === "" ? "/a/b" : p);
+    expect(cwdUnder("/a/b", "", toCwd)).toBe(false);
+    expect(cwdUnder("/a/b", "/a/b", toCwd)).toBe(true);
+  });
+
   test("a realpath that throws is not-under, never an exception", () => {
     const boom = (): string => {
       throw new Error("no such path");
@@ -278,5 +284,15 @@ describe("ownerWorld", () => {
     const snap = coerceSnapshot({ worlds: [{ name: "w", repos: ["/a"] }, { name: "w", repos: ["/b"] }] }, DEFAULTS);
     expect(snap.malformed).toBe('world name "w" appears more than once');
     expect(resolveWorld(snap, "/a/x", identity)).toBeNull();
+  });
+
+  test("a snapshot listing one repo in two worlds is malformed and owns nothing", () => {
+    const snap = coerceSnapshot({ worlds: [{ name: "a", repos: ["/r"] }, { name: "b", repos: ["/r/"] }] }, DEFAULTS);
+    expect(snap.malformed).toBe('repo "/r" is listed by both world "a" and world "b"');
+    expect(resolveWorld(snap, "/r/x", identity)).toBeNull();
+    // Positive control: nested repos in different worlds stay legal.
+    const nested = coerceSnapshot({ worlds: [{ name: "a", repos: ["/r"] }, { name: "b", repos: ["/r/x"] }] }, DEFAULTS);
+    expect(nested.malformed).toBeUndefined();
+    expect(resolveWorld(nested, "/r/x/y", identity)?.name).toBe("b");
   });
 });

@@ -7,7 +7,7 @@
 // Never import zod or yaml from here, directly or indirectly: the hook must
 // not pay for them at runtime.
 
-import { isWithin } from "./layout.ts";
+import { isWithin, posixJoin } from "./layout.ts";
 import { lessonsDeliverable } from "./lessons.ts";
 
 export interface HookWorld {
@@ -164,6 +164,38 @@ export function duplicateWorldProblem(name: string): string {
   return `world name ${JSON.stringify(name)} appears more than once`;
 }
 
+/** A repo path in a comparable form: `.`, `..`, doubled and trailing slashes
+ * folded. Lexical only: `~` is not expanded and links are not followed. */
+function normalizedRepo(repo: string): string {
+  const joined = posixJoin(repo);
+  return joined.length > 1 ? joined.replace(/\/+$/, "") : joined;
+}
+
+/** The first repo path listed by two different worlds, or null. ownerWorld
+ * would give such a cwd to whichever world is listed first, a silent guess.
+ * Nested paths in different worlds stay legal: the more specific one wins.
+ * The same path twice in one world is harmless. "" never matches, so it is
+ * skipped. */
+export function duplicateWorldRepo(
+  worlds: readonly { name: string; repos: readonly string[] }[],
+): { repo: string; worlds: [string, string] } | null {
+  const owner = new Map<string, string>();
+  for (const w of worlds) {
+    for (const repo of w.repos ?? []) {
+      if (typeof repo !== "string" || repo === "") continue;
+      const key = normalizedRepo(repo);
+      const first = owner.get(key);
+      if (first === undefined) owner.set(key, w.name);
+      else if (first !== w.name) return { repo: key, worlds: [first, w.name] };
+    }
+  }
+  return null;
+}
+
+export function duplicateWorldRepoProblem(dup: { repo: string; worlds: [string, string] }): string {
+  return `repo ${JSON.stringify(dup.repo)} is listed by both world ${JSON.stringify(dup.worlds[0])} and world ${JSON.stringify(dup.worlds[1])}`;
+}
+
 /** Field-by-field coercion rather than a cast. The snapshot is a file on
  * disk: a hand-edited or half-written one with `"worlds": 5` used to reach
  * resolveWorld as a number and cost the whole SessionStart injection. Every
@@ -183,10 +215,17 @@ export function coerceSnapshot(obj: unknown, defaults: { defaultWorld: HookWorld
   const coerced = Array.isArray(rawWorlds) ? rawWorlds.map(coerceWorld) : [];
   const worlds = coerced.map((c) => c.world).filter((w): w is HookWorld => w !== null);
   const dup = duplicateWorldName(worlds);
+  const dupRepo = duplicateWorldRepo(worlds);
   const problem = !Array.isArray(rawWorlds)
     ? "hook snapshot has no worlds list"
     : (coerced.find((c) => c.problem !== null)?.problem ??
-      (worlds.length === 0 ? "hook snapshot lists no world" : dup !== null ? duplicateWorldProblem(dup) : null));
+      (worlds.length === 0
+        ? "hook snapshot lists no world"
+        : dup !== null
+          ? duplicateWorldProblem(dup)
+          : dupRepo !== null
+            ? duplicateWorldRepoProblem(dupRepo)
+            : null));
   const snap: HookSnapshot = {
     version: num(obj["version"], 1),
     worlds: worlds.length > 0 ? worlds : [defaults.defaultWorld],
@@ -211,8 +250,11 @@ export function snapshotFromText(text: string | null, defaults: { defaultWorld: 
 }
 
 /** cwd is the repo itself, or under it. Malformed input is not-under, never
- * an exception: a bad path in an inbox lesson must not break delivery. */
+ * an exception: a bad path in an inbox lesson must not break delivery. An
+ * empty repo resolves to cwd itself, so it is never a match (same rule as
+ * ownerWorld). */
 export function cwdUnder(cwd: string, repo: string, realpath: (p: string) => string): boolean {
+  if (repo === "") return false;
   try {
     return isWithin(realpath(cwd), realpath(repo));
   } catch {

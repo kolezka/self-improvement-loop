@@ -155,6 +155,21 @@ worlds:
 
 The gateway's skill watcher picks a new link up on the next turn.
 
+### What the host already has
+
+The Artifacts pane has a second panel, "Already on this host". It lists skills
+the gateway loads that sil did not promote, read only. On a gateway world
+(`skills_link_dir` set) the sources are `skill_inventory_dirs`, the
+`skills.load.extraDirs` in `openclaw.json` (minus `skills_link_dir`, which is
+sil's), `<workspace>/skills`, `<openclaw dir>/plugin-skills`, and the
+workspace `AGENTS.md` as one rules row. A gateway world never reads
+`~/.claude`. Rows already in the ledger are left out. A dir that is missing
+adds nothing; one that exists but cannot be read is an error, not an empty
+list. The list stops at 2000 rows and says so. Uses in 30 days come from the
+`sil openclaw usage --skill` records the gateway hook writes. Preview takes a ref from the current list,
+never a path. Votes go through `feedback.add`; refine, retire and delete are
+not offered, because sil does not own these files.
+
 ## Console
 
 In the OpenClaw Control UI, open **Pages > Self-improvement**. The page runs

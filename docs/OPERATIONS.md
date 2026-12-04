@@ -111,6 +111,14 @@ instead of redrafting or overwriting it.
 The web console's Artifacts pane lists every ledger row with up to five row
 actions. Rows deleted with `sil review delete` are not listed.
 
+Below it, "Already on this host" (`artifacts.external`) lists skills, agents,
+hooks and rules files the host loads that are not in the ledger: on a Claude
+Code world `<claude config dir>/skills`, `agents`, enabled plugins, the
+`settings.json` hooks (sil's own skipped) and `CLAUDE.md`; on a gateway world
+the OpenClaw dirs in docs/OPENCLAW.md. Each row has Preview and, where the ref
+fits `feedback.add`, a Good or Bad vote. Rules files and `plugin:name` refs
+cannot be voted on. No refine, retire or delete.
+
 - **Preview** (every row) opens a read-only drawer with the artifact's body
   exactly as it is on the target repo's checked-out working tree, never a
   staged review branch. That tree is normally the default branch, but it can

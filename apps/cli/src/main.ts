@@ -299,6 +299,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .command("scan")
     .description("queue OpenClaw session transcripts for reflection")
     .option("--world <name>", "force a world instead of resolving one per session cwd")
+    .option("--agents <ids>", "comma separated agent ids whose SQLite stores are scanned")
     .option("--max-age-hours <n>", "", intOption)
     .option("--json")
     .action(wire((opts) => cmdOpenclawScan(opts)));
@@ -308,6 +309,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .option("--agent <id>")
     .option("--ended", "the session is over: do not wait for the idle window")
     .option("--world <name>")
+    .option("--unavailable <reason>", "OpenClaw reported the transcript unavailable; recorded when the store has no events")
     .option("--json")
     .action(wire((opts) => cmdOpenclawEnqueue(opts)));
   openclaw

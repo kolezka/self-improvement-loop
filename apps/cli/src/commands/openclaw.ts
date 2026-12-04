@@ -10,13 +10,16 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ConfigError, loadConfig, ValidationError } from "@sil/core";
 import {
+  agentStoreFile,
   enqueueSession,
+  enqueueStoreSession,
   findSession,
   installIntegration,
   listSessions,
   paths as ocPaths,
   pluginEnabled,
   scanSessions,
+  scanStore,
   syncWorkspace,
   type EnqueueResult,
 } from "@sil/openclaw";
@@ -86,6 +89,9 @@ export function cmdOpenclawSync(opts: SyncOptions): number {
 }
 
 export interface ScanOptions {
+  /** Comma separated agent ids. Given: read their SQLite stores. Absent: the
+   * legacy per-session JSONL files. */
+  agents?: string;
   world?: string;
   maxAgeHours?: number;
   json?: boolean;
@@ -96,6 +102,13 @@ export function cmdOpenclawScan(opts: ScanOptions): number {
   const cfg = loadConfig();
   // No --world: each session goes to the world that owns its own cwd, not the
   // cwd of this process.
+  if (opts.agents !== undefined) {
+    const agents = opts.agents.split(",").map((a) => a.trim()).filter((a) => a !== "");
+    if (agents.length === 0) throw new ValidationError("--agents needs at least one agent id");
+    const results = scanStore(cfg, { agents, maxAgeHours: opts.maxAgeHours ?? 0, world: opts.world });
+    printResults(results, opts.json);
+    return results.some((r) => r.status === "error") ? 1 : 0;
+  }
   printResults(scanSessions(cfg, { world: opts.world, maxAgeHours: opts.maxAgeHours }), opts.json);
   return 0;
 }
@@ -105,6 +118,8 @@ export interface EnqueueOptions {
   agent?: string;
   ended?: boolean;
   world?: string;
+  /** OpenClaw's reason the transcript was unavailable at session_end. */
+  unavailable?: string;
   json?: boolean;
 }
 
@@ -112,6 +127,20 @@ export function cmdOpenclawEnqueue(opts: EnqueueOptions): number {
   requireOpenclaw();
   if (!opts.session) throw new ValidationError("--session <id> is required");
   const cfg = loadConfig();
+  // An agent with a SQLite store is read from the store; one without keeps
+  // the legacy JSONL path.
+  if (opts.agent !== undefined && existsSync(agentStoreFile(opts.agent))) {
+    const result = enqueueStoreSession(cfg, opts.agent, opts.session, {
+      ended: opts.ended === true,
+      world: opts.world,
+      unavailable: opts.unavailable,
+    });
+    printResults([result], opts.json);
+    return 0;
+  }
+  if (opts.unavailable !== undefined) {
+    throw new ValidationError(`--unavailable needs --agent with an OpenClaw store (none at ${opts.agent === undefined ? "<no --agent>" : agentStoreFile(opts.agent)})`);
+  }
   const session = findSession(opts.session, opts.agent);
   if (!session) {
     console.error(`error: no OpenClaw transcript for session ${opts.session}`);

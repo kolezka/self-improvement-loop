@@ -3,3 +3,5 @@ export * from "./sessions.ts";
 export * from "./queue.ts";
 export * from "./workspace.ts";
 export * from "./install.ts";
+export * from "./store.ts";
+export * from "./materialize.ts";

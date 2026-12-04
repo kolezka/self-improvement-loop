@@ -13,6 +13,7 @@ import {
   type QueueEntry,
 } from "@sil/core";
 import { loadEntry, writeEntry } from "@sil/store";
+import * as ocPaths from "./paths.ts";
 import type { OpenclawSession } from "./sessions.ts";
 import { listSessions } from "./sessions.ts";
 import { materializedFile, materializeSession, SKIPPED_NO_EVENTS } from "./materialize.ts";
@@ -113,18 +114,19 @@ export interface StoreEnqueueOptions extends EnqueueOptions {
 
 /** Retire a store session without a reflection, unless it is already queued
  * or reflected. */
-function retire(cfg: Config, agentId: string, sessionId: string, bucket: "done" | "failed", result: string, opts: EnqueueOptions): EnqueueResult {
+function retire(cfg: Config, agentId: string, sessionId: string, bucket: "done" | "failed", result: string, opts: StoreEnqueueOptions): EnqueueResult {
+  // No session header was decoded, so the agent workspace stands in for the
+  // cwd, the same fallback the JSONL reader uses for a headerless session.
+  const cwd = ocPaths.workspaceDir(opts.env ?? process.env);
+  const world = opts.world !== undefined ? worldNamed(cfg, opts.world).name : worldForCwd(cfg, cwd).name;
   for (const b of ["pending", "done", "failed"] as const) {
-    if (loadEntry(b, sessionId) !== null) return { session_id: sessionId, status: "skipped", world: opts.world ?? "", reason: `already ${b}` };
+    if (loadEntry(b, sessionId) !== null) return { session_id: sessionId, status: "skipped", world, reason: `already ${b}` };
   }
-  const world = opts.world !== undefined ? worldNamed(cfg, opts.world).name : "";
   const now = fsx.nowIso();
   writeEntry(bucket, {
     session_id: sessionId,
     transcript_path: materializedFile(agentId, sessionId),
-    // No cwd is known without a decoded session header; the worker never
-    // reads a retired entry.
-    cwd: "",
+    cwd,
     world,
     world_forced: opts.world !== undefined,
     git_head: null,

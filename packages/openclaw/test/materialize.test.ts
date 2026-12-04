@@ -136,6 +136,15 @@ describe("enqueue store sessions", () => {
     expect(loadEntry("pending", "s1")).toBeNull();
   });
 
+  test("a retired entry carries the agent workspace as cwd and its owning world", () => {
+    store(AGENT, [session("s1", { coldOnly: true })]);
+    const result = enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() });
+    const entry = loadEntry("done", "s1");
+    expect(entry?.cwd).toBe(join(ocDir, "workspace"));
+    expect(entry?.world).not.toBe("");
+    expect(result.world).toBe(entry!.world);
+  });
+
   test("unavailable reason is recorded", () => {
     store(AGENT, [session("empty", { events: [] }), session("full")]);
     enqueueStoreSession(cfg(), AGENT, "empty", { ended: true, unavailable: "incognito", env: env() });

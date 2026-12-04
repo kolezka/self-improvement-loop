@@ -89,11 +89,6 @@ export function installIntegration(opts: InstallOptions): InstallResult {
   const configFile = ocPaths.configFile(env);
   const configDoc = gatewayWorld || enable ? readOpenclawConfig(configFile, enable) : undefined;
   const skillTargets = gatewayWorld && configDoc ? checkSkillTargets(gatewayWorld, enable, configDoc.cfg) : undefined;
-  const enabled = enable && configDoc ? setPluginEnabled(configDoc.cfg) : false;
-
-  const pluginDir = ocPaths.pluginDir(env);
-  const files = copyDir(pluginSource, pluginDir);
-
   const config: PluginConfigFile = {
     sil: silCommand(),
     world: opts.world,
@@ -103,6 +98,12 @@ export function installIntegration(opts: InstallOptions): InstallResult {
     tokenFile: paths.webTokenFile(),
     cacheFile: deliveryCacheFile(opts.world),
   };
+  const enabled = enable && configDoc ? setPluginEnabled(configDoc.cfg) : false;
+  const entryChanged = enable && configDoc ? setEntrySettings(configDoc.cfg, config) : false;
+
+  const pluginDir = ocPaths.pluginDir(env);
+  const files = copyDir(pluginSource, pluginDir);
+
   const configPath = join(pluginDir, PLUGIN_CONFIG_FILE);
   fsx.writeJson(configPath, config);
   files.push(configPath);
@@ -115,7 +116,7 @@ export function installIntegration(opts: InstallOptions): InstallResult {
   files.push(skillFile);
 
   // One backup for both grants, so restoring it undoes the entire config edit.
-  if (configDoc && (enabled || skillTargets?.written)) writeOpenclawConfig(configFile, configDoc);
+  if (configDoc && (enabled || entryChanged || skillTargets?.written)) writeOpenclawConfig(configFile, configDoc);
   return { plugin_dir: pluginDir, skill_file: skillFile, files, enabled, config_file: configFile, ...(skillTargets && { skill_targets: skillTargets }) };
 }
 
@@ -163,6 +164,28 @@ function setPluginEnabled(cfg: JsonObject): boolean {
   plugins["entries"] = entries;
   cfg["plugins"] = plugins;
   return true;
+}
+
+function pluginEntry(cfg: JsonObject): JsonObject {
+  const plugins = childObject(cfg, "plugins", "plugins");
+  const entries = childObject(plugins, "entries", "plugins.entries");
+  const entry = childObject(entries, ocPaths.PLUGIN_ID, `plugins.entries.${ocPaths.PLUGIN_ID}`);
+  entries[ocPaths.PLUGIN_ID] = entry;
+  plugins["entries"] = entries;
+  cfg["plugins"] = plugins;
+  return entry;
+}
+
+/** The gateway replaces the plugin dir on `openclaw plugins install`, which
+ * drops sil-config.json, so the settings also live in the entry config. Non
+ * bundled plugins need hooks.allowConversationAccess for before_prompt_build. */
+function setEntrySettings(cfg: JsonObject, settings: PluginConfigFile): boolean {
+  const entry = pluginEntry(cfg);
+  const before = JSON.stringify({ config: entry["config"], hooks: entry["hooks"] });
+  const { state_dir: _stateDir, ...entrySettings } = settings;
+  entry["config"] = { ...childObject(entry, "config", `plugins.entries.${ocPaths.PLUGIN_ID}.config`), ...entrySettings };
+  entry["hooks"] = { ...childObject(entry, "hooks", `plugins.entries.${ocPaths.PLUGIN_ID}.hooks`), allowConversationAccess: true };
+  return JSON.stringify({ config: entry["config"], hooks: entry["hooks"] }) !== before;
 }
 
 /** Set `plugins.entries.<id>.enabled = true` in openclaw.json, keeping a copy

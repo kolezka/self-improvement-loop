@@ -31,20 +31,24 @@ sil openclaw status
 `~/.openclaw/extensions/self-improvement-loop/` and adds `sil-config.json`.
 Release bundles include the plugin. From a source checkout, run `bun run build`
 first. The config sets `sil`, `world`, `agents`, `cacheFile`, `webPort` (from
-`web.port` in the sil config), and `tokenFile`. To override these values, use
-`plugins.entries.self-improvement-loop.config` in `openclaw.json`.
+`web.port` in the sil config), and `tokenFile`. With `--enable` the same values
+also go into `plugins.entries.self-improvement-loop.config` in `openclaw.json`,
+because `openclaw plugins install` replaces the plugin dir and drops
+`sil-config.json`. Entry config wins over the file. Keys you added to the entry
+config yourself are kept.
 
 - `--agents` is the hook allowlist. When empty, the plugin injects nothing and
   spawns nothing. The review page does not depend on this list.
-- `--enable` sets `plugins.entries."self-improvement-loop".enabled` and, for a
+- `--enable` sets `plugins.entries."self-improvement-loop".enabled`, its
+  `config`, `hooks.allowConversationAccess: true` and, for a
   world with `skills_link_dir`, adds that dir's real path to
   `skills.load.allowSymlinkTargets`. Both edits go in one write with one backup,
   `openclaw.json.sil-bak`. Nothing else in `openclaw.json` is touched, in
   particular not `skills.load.extraDirs`.
 
-The plugin needs conversation access for `session_end` to carry the ended
-transcript (`allowConversationAccess: true` on its entry) and prompt injection
-left on for `before_prompt_build`. Restart the gateway after install. When
+The plugin needs conversation access (`hooks.allowConversationAccess: true` on
+its entry, set by `--enable`) for `session_end` and `before_prompt_build`, and
+prompt injection left on. Restart the gateway after install. When
 upgrading the plugin, remove the old gateway origin override from its
 `openclaw.json` config before restarting.
 

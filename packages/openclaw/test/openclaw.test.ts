@@ -345,6 +345,25 @@ describe("install", () => {
     expect(existsSync(`${ocPaths.configFile()}.sil-bak`)).toBe(true);
   });
 
+  test("--enable stores the plugin settings in openclaw.json so a plugin reinstall keeps them", () => {
+    writeOpenclawConfig({ plugins: { entries: { "self-improvement-loop": { enabled: true, config: { extra: "kept" } } } } });
+    installIntegration({ world: "default", workspace: join(tmp, "ws"), enable: true, agents: ["main"], webPort: 8766 });
+
+    const cfg = JSON.parse(readFileSync(ocPaths.configFile(), "utf8")) as Record<string, Record<string, Record<string, Record<string, unknown>>>>;
+    const entry = cfg["plugins"]!["entries"]!["self-improvement-loop"]!;
+    expect(entry["config"]).toEqual({
+      extra: "kept",
+      sil: join(REPO_ROOT, "scripts", "sil"),
+      world: "default",
+      agents: ["main"],
+      webPort: 8766,
+      tokenFile: paths.webTokenFile(),
+      cacheFile: join(paths.stateDir(), "openclaw", "delivery-default.json"),
+    });
+    expect(entry["hooks"]).toEqual({ allowConversationAccess: true });
+    expect(existsSync(`${ocPaths.configFile()}.sil-bak`)).toBe(true);
+  });
+
   test("enabling twice is a no-op", () => {
     writeOpenclawConfig({});
     expect(enablePlugin()).toBe(true);

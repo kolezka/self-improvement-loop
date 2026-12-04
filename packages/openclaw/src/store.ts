@@ -60,10 +60,11 @@ export function agentStoreFile(agentId: string, env: NodeJS.ProcessEnv = process
   return join(ocPaths.agentsDir(env), agentId, "agent", "openclaw-agent.sqlite");
 }
 
-/** Open a store read only. `mode=ro` keeps SQLite from creating the file. */
+/** Open a store read only, by plain path: Linux bun's SQLite has no URI
+ * filenames, and `readonly` alone never creates the file. */
 export function openStore(file: string): Database {
   if (!existsSync(file)) throw new Error(`no OpenClaw store at ${file}`);
-  return new Database(`file:${file}?mode=ro`, { readonly: true });
+  return new Database(file, { readonly: true });
 }
 
 function storeVersion(db: Database): string {

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -159,6 +159,16 @@ describe("store reader", () => {
     db.close();
     opened.length = 0;
     expect(sha256(file)).toBe(before);
+  });
+
+  // The store is opened by plain path: Linux bun's SQLite ignores `file:` URIs,
+  // and a URI would also cut the path at `?` or `#`.
+  test("opens a store whose path contains URI characters", () => {
+    const dir = join(tmp, "a?b#c%20d");
+    mkdirSync(dir);
+    file = join(dir, "openclaw-agent.sqlite");
+    buildStore(file, [session()]);
+    expect([...readSessionEvents(open(), "s1")]).toEqual(EVENTS);
   });
 
   test("a missing store file throws with the path", () => {

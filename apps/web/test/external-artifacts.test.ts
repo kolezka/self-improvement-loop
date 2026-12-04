@@ -17,15 +17,22 @@ describe("canVoteExternal", () => {
     expect(canVoteExternal({ ref: "agent:helper" })).toBe(true);
   });
 
+  test("allows the hook and plugin refs artifacts.external emits", () => {
+    for (const ref of ["skill:kit:fresh", "agent:kit:reviewer", "hook:Stop", "hook:PreToolUse:Bash", "hook:Stop#2", "skill:Upper_case.v2"]) {
+      expect(canVoteExternal({ ref })).toBe(true);
+      expect(ARTIFACT_REF_RE.test(ref)).toBe(true);
+    }
+  });
+
   test("hides the vote where feedback.add would refuse the ref", () => {
-    for (const ref of ["rules:CLAUDE.md", "rules:AGENTS.md", "skill:kit:fresh", "hook:PreToolUse:Bash", "hook:Stop", "skill:Upper"]) {
+    for (const ref of ["rules:CLAUDE.md", "rules:AGENTS.md", "skill:../x", "skill:a/b", "skill:a b", "skill:", `skill:${"a".repeat(200)}`]) {
       expect(canVoteExternal({ ref })).toBe(false);
       expect(ARTIFACT_REF_RE.test(ref)).toBe(false);
     }
   });
 
   test("agrees with the core ARTIFACT_REF_RE on every case", () => {
-    for (const ref of ["skill:a", "rule:x-y", "hook:a-b-c", "agent:z9", "skill:-a", "skill:a--b", "skills:a", "skill:a_b", ""]) {
+    for (const ref of ["skill:a", "rule:x-y", "hook:a-b-c", "agent:z9", "skill:-a", "skill:a--b", "skills:a", "skill:a_b", "", "hook:Stop#0", "skill:a::b", "skill:a:", "skill:a..b", "skill:.a"]) {
       expect(canVoteExternal({ ref })).toBe(ARTIFACT_REF_RE.test(ref));
     }
   });

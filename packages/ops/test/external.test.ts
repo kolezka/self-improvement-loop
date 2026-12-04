@@ -262,10 +262,50 @@ describe("feedback.add on an external row", () => {
     expect(res.feedback.ref).toBe("skill:mine");
   });
 
-  test("refuses a rules or plugin ref, which the pane hides the vote for", async () => {
+  test("a vote on a plugin or hook ref lands under that exact ref", async () => {
     claudeWorld();
-    for (const ref of ["rules:CLAUDE.md", "skill:kit:fresh"]) {
-      await expect(invoke("feedback.add", { world: "cc", ref, vote: "good" })).rejects.toThrow();
+    ledger({});
+    for (const ref of ["skill:kit:fresh", "hook:PreToolUse:Bash", "hook:Stop#2"]) {
+      const res = (await invoke("feedback.add", { world: "cc", ref, vote: "good" })) as { feedback: { ref: string } };
+      expect(res.feedback.ref).toBe(ref);
     }
+    const cards = (await invoke("artifacts.scorecards", { world: "cc" })) as Array<{ ref: string; type: string; name: string; human_good: number }>;
+    const fresh = cards.find((c) => c.ref === "skill:kit:fresh");
+    expect(fresh).toMatchObject({ type: "skill", name: "kit:fresh", human_good: 1 });
+    expect(cards.find((c) => c.ref === "hook:PreToolUse:Bash")).toMatchObject({ type: "hook", name: "PreToolUse:Bash", human_good: 1 });
+  });
+
+  test("an old single-segment ref keeps its scorecard key, type and name", async () => {
+    claudeWorld();
+    ledger({});
+    appendRecord("usage_events", { ts: new Date().toISOString(), session_id: "s1", world: "cc", kind: "skill", ref: "skill:verify-callsites" });
+    await invoke("feedback.add", { world: "cc", ref: "skill:verify-callsites", vote: "good" });
+    const cards = (await invoke("artifacts.scorecards", { world: "cc" })) as Array<{ ref: string; type: string; name: string; human_good: number; uses_30d: number }>;
+    expect(cards.filter((c) => c.name === "verify-callsites")).toEqual([
+      expect.objectContaining({ ref: "skill:verify-callsites", type: "skill", name: "verify-callsites", human_good: 1, uses_30d: 1 }),
+    ]);
+  });
+
+  test("every skill, agent and hook row artifacts.external lists is votable", async () => {
+    claudeWorld();
+    write("claude/agents/helper.md", "agent");
+    write("claude/settings.json", JSON.stringify({ hooks: { Stop: [{ hooks: [] }, { hooks: [{ type: "command", command: "b" }] }], PreToolUse: [{ matcher: "Bash", hooks: [] }] } }));
+    ledger({});
+    const { rows } = await list("cc");
+    const votable = rows.filter((r) => r.artifact_type !== "rules");
+    expect(votable.map((r) => r.ref).sort()).toEqual(["agent:helper", "hook:PreToolUse:Bash", "hook:Stop", "hook:Stop#2"]);
+    for (const r of votable) await invoke("feedback.add", { world: "cc", ref: r.ref, vote: "bad" });
+  });
+
+  test.each([
+    ["a rules file", "rules:CLAUDE.md"],
+    ["a parent segment", "skill:../x"],
+    ["a slash", "skill:a/b"],
+    ["an empty name", "skill:"],
+    ["whitespace", "skill:a b"],
+    ["an over-long ref", `skill:${"a".repeat(200)}`],
+  ])("refuses %s", async (_label, ref) => {
+    claudeWorld();
+    await expect(invoke("feedback.add", { world: "cc", ref, vote: "good" })).rejects.toThrow();
   });
 });

@@ -265,7 +265,12 @@ export const ReflectRunEvent = z.object({
 });
 export type ReflectRunEvent = z.infer<typeof ReflectRunEvent>;
 
-export const ARTIFACT_REF_RE = /^(skill|hook|rule|agent):[a-z0-9]+(?:-[a-z0-9]+)*$/;
+/** `<type>:<name>`. The name is one or more segments joined by ":" (a plugin
+ * artifact is `kit:fresh`, a hook is named by event and matcher), with an
+ * optional `#<n>` for a duplicate hook group. Bounded, no "/", no "..", no
+ * whitespace: the ref is a stream key, never a path. */
+export const ARTIFACT_REF_MAX = 200;
+export const ARTIFACT_REF_RE = /^(?=.{1,200}$)(?!.*\.\.)(skill|hook|rule|agent):[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)*(?:#[1-9][0-9]{0,3})?$/;
 
 export const HumanFeedback = z.object({
   ts: isoTs,

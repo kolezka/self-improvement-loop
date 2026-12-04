@@ -24,11 +24,11 @@ export interface ExternalPreview {
 
 // The same pattern as ARTIFACT_REF_RE in @sil/core schemas (a test pins the
 // two together). The browser bundle cannot import the core root.
-const VOTABLE_REF_RE = /^(skill|hook|rule|agent):[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const VOTABLE_REF_RE = /^(?=.{1,200}$)(?!.*\.\.)(skill|hook|rule|agent):[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)*(?:#[1-9][0-9]{0,3})?$/;
 
-/** feedback.add only takes a ref that matches ARTIFACT_REF_RE. A rules file,
- * a plugin artifact ("kit:name") or a hook named by event does not, so the
- * pane hides the vote for those rather than offering one that fails. */
+/** feedback.add only takes a ref that matches ARTIFACT_REF_RE. A rules file
+ * does not, nor does a name with a space or a "/", so the pane hides the vote
+ * for those rather than offering one that fails. */
 export function canVoteExternal(row: Pick<ExternalRow, "ref">): boolean {
   return VOTABLE_REF_RE.test(row.ref);
 }

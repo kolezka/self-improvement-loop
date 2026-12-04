@@ -9,14 +9,11 @@ const WRITE_TIMEOUT_MS = 180_000;
 
 export type ActionResult = { ok: true; result: unknown } | { ok: false; error: string };
 
-function readToken(file: string | undefined): string | undefined {
-  if (!file) return undefined;
+function readToken(file: string): string {
   let raw: string;
   try {
     raw = readFileSync(file, "utf8");
   } catch (err) {
-    // A loopback `sil web` without --token needs none; sil answers 401 if it does.
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new Error(`sil web token could not be read: ${(err as NodeJS.ErrnoException).code ?? "error"}`);
   }
   const token = raw.trim();
@@ -31,12 +28,12 @@ function opPath(op: string): string {
 /** Calls one sil web op on 127.0.0.1 with the same headers the console uses. */
 export async function callSil(settings: Settings, id: ActionId, payload: Record<string, unknown>, fetchImpl: typeof fetch = fetch): Promise<ActionResult> {
   const action = ACTIONS[id];
-  if (!settings.world || !settings.webPort) return { ok: false, error: "sil review is not configured: set world and webPort" };
+  if (!settings.world || !settings.webPort || !settings.tokenFile) {
+    return { ok: false, error: "sil review is not configured: set world, webPort, and tokenFile" };
+  }
   const args = { ...payload, world: settings.world };
   const url = new URL(opPath(action.op), `http://127.0.0.1:${settings.webPort}`);
-  const headers: Record<string, string> = { "x-sil-local": "1" };
-  const token = readToken(settings.tokenFile);
-  if (token) headers["x-sil-token"] = token;
+  const headers: Record<string, string> = { "x-sil-local": "1", "x-sil-token": readToken(settings.tokenFile) };
   let init: RequestInit;
   if (action.write) {
     headers["content-type"] = "application/json";

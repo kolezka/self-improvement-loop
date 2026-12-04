@@ -1,0 +1,173 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import childProcess, { type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPlugin, type PluginApi } from "../src/index.ts";
+
+
+const RULES = "- Read the relevant callers.\n  Keep indentation.";
+let dir: string;
+let cacheFile: string;
+let calls: Array<{ cmd: string; args: string[]; opts: unknown }>;
+let spawnSpy: ReturnType<typeof spyOn>;
+let children: EventEmitter[];
+
+type Hook = Parameters<PluginApi["on"]>[1];
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "sil-openclaw-plugin-"));
+  cacheFile = join(dir, "cache.json");
+  calls = [];
+  children = [];
+  spawnSpy = spyOn(childProcess, "spawn").mockImplementation(((cmd: string, args: string[], opts: unknown) => {
+    calls.push({ cmd, args, opts });
+    const child = Object.assign(new EventEmitter(), { unref() {} });
+    children.push(child);
+    return child as ChildProcess;
+  }) as typeof childProcess.spawn);
+});
+
+afterEach(() => {
+  spawnSpy.mockRestore();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function fixture(opts: Record<string, unknown> = {}) {
+  const hooks = new Map<string, Hook>();
+  const warnings: string[] = [];
+  createPlugin({ configFile: join(dir, "sil-config.json") }).register({
+    pluginConfig: { sil: "/test/sil", world: "demo", agents: ["side"], cacheFile, webPort: 8768, tokenFile: join(dir, "token"), ...opts },
+    logger: { warn: (message) => warnings.push(message) },
+    on: (name, handler) => hooks.set(name, handler),
+    registerSessionAction() {},
+  });
+  expect([...hooks.keys()].sort()).toEqual(opts["agents"] instanceof Array && opts["agents"].length === 0
+    ? [] : ["after_tool_call", "before_prompt_build", "session_end"]);
+  return { hooks, warnings };
+}
+
+function writeCache(overrides = {}) {
+  writeFileSync(cacheFile, JSON.stringify({
+    version: 1,
+    world: "demo",
+    generated_at: "2026-12-04T01:10:00.000Z",
+    rules: RULES,
+    lessons: [{ id: "l1", text: "Check the first call." }, { id: "l2", text: "Check the second call." }],
+    ...overrides,
+  }));
+}
+
+const side = Object.freeze({ agentId: "side", sessionId: "s1" });
+
+test("reads rules verbatim and lessons in their own channel, counting only one delivery across two turns", () => {
+  const { hooks } = fixture();
+  writeCache();
+  const messages = Object.freeze([Object.freeze({ role: "user", content: "one" })]);
+  const event = Object.freeze({ messages });
+  const first = hooks.get("before_prompt_build")?.(event, side);
+  const second = hooks.get("before_prompt_build")?.(event, side);
+  expect(first).toEqual({ appendSystemContext: RULES, prependContext: "- Check the first call.\n- Check the second call." });
+  expect(second).toEqual(first);
+  expect(calls).toEqual([{ cmd: "/test/sil", args: ["openclaw", "delivered", "--world", "demo", "--session", "s1", "--lessons", "l1,l2"], opts: { detached: true, stdio: "ignore" } }]);
+});
+
+test("counts a new lesson mid-session and counts the same lesson for another session", () => {
+  const { hooks } = fixture();
+  writeCache();
+  hooks.get("before_prompt_build")?.({}, side);
+  writeCache({ lessons: [{ id: "l1", text: "Check the first call." }, { id: "l3", text: "Check the third call." }] });
+  hooks.get("before_prompt_build")?.({}, side);
+  hooks.get("before_prompt_build")?.({}, { ...side, sessionId: "s2" });
+  expect(calls.map(({ args }) => [args[5], args[7]])).toEqual([["s1", "l1,l2"], ["s1", "l3"], ["s2", "l1,l3"]]);
+});
+
+test("a failed count is released so the next turn tries again", () => {
+  const { hooks, warnings } = fixture();
+  writeCache();
+  hooks.get("before_prompt_build")?.({}, side);
+  children[0]!.emit("exit", 1, null);
+  hooks.get("before_prompt_build")?.({}, side);
+  hooks.get("before_prompt_build")?.({}, side);
+  expect(calls.map(({ args }) => args.at(-1))).toEqual(["l1,l2", "l1,l2"]);
+  expect(warnings).toEqual([expect.stringContaining("exit 1")]);
+});
+
+test("a missing delivery cache provides no context and logs only once", () => {
+  const { hooks, warnings } = fixture();
+  const prompt = hooks.get("before_prompt_build");
+  expect(prompt?.({}, side)).toBeUndefined();
+  expect(prompt?.({}, side)).toBeUndefined();
+  expect(warnings).toEqual([expect.stringContaining("missing")]);
+  expect(calls).toEqual([]);
+});
+
+test.each([
+  ["malformed JSON", "{"],
+  ["wrong version", '{"version":2}'],
+  ["oversized bytes", " ".repeat(64 * 1024 + 1)],
+])("a %s cache provides no context and logs every read", (_case, content) => {
+  const { hooks, warnings } = fixture();
+  writeFileSync(cacheFile, content);
+  for (let i = 0; i < 2; i++) expect(hooks.get("before_prompt_build")?.({}, side)).toBeUndefined();
+  expect(warnings).toHaveLength(2);
+  expect(warnings.every((line) => /delivery cache/i.test(line))).toBe(true);
+  expect(calls).toEqual([]);
+});
+
+test("a cache for another world is never injected", () => {
+  const { hooks, warnings } = fixture();
+  writeCache({ world: "other" });
+  expect(hooks.get("before_prompt_build")?.({}, side)).toBeUndefined();
+  expect(warnings).toEqual([expect.stringContaining("world")]);
+  expect(calls).toEqual([]);
+});
+
+test("an agent outside the allowlist gets no context and spawns no CLI calls", () => {
+  const { hooks } = fixture();
+  writeCache();
+  const other = { agentId: "other", sessionId: "s1" };
+  expect(hooks.get("before_prompt_build")?.({}, other)).toBeUndefined();
+  hooks.get("session_end")?.({ sessionId: "s1" }, other);
+  hooks.get("after_tool_call")?.({ toolName: "read", params: { path: "skills/check-output/SKILL.md" } }, other);
+  expect(calls).toEqual([]);
+});
+
+test("an empty allowlist disables delivery, enqueue and skill usage", () => {
+  const { hooks } = fixture({ agents: [] });
+  writeCache();
+  expect(hooks.get("before_prompt_build")?.({}, side)).toBeUndefined();
+  hooks.get("session_end")?.({ sessionId: "s1" }, side);
+  hooks.get("after_tool_call")?.({ toolName: "read", params: { path: "skills/check-output/SKILL.md" } }, side);
+  expect(calls).toEqual([]);
+});
+
+test("session_end queues the session and passes the host's unavailable reason", () => {
+  const { hooks } = fixture();
+  hooks.get("session_end")?.({ sessionId: "s1" }, side);
+  hooks.get("session_end")?.({ sessionId: "s2" }, { ...side, endedTranscript: { available: false, reason: "incognito" } });
+  expect(calls.map(({ args }) => args)).toEqual([
+    ["openclaw", "enqueue", "--session", "s1", "--agent", "side", "--ended"],
+    ["openclaw", "enqueue", "--session", "s2", "--agent", "side", "--ended", "--unavailable", "incognito"],
+  ]);
+});
+
+test("only a successful skill read records usage and sends no free-form params", () => {
+  const { hooks } = fixture();
+  const after = hooks.get("after_tool_call");
+  const event = { toolName: "read", params: { path: "/workspace/skills/check-output/SKILL.md", ignored: "not usage data" } };
+  after?.({ ...event, error: "failed" }, side);
+  after?.({ ...event, toolName: "write" }, side);
+  after?.({ ...event, params: { path: "/workspace/notes.md" } }, side);
+  after?.(event, side);
+  expect(calls.map(({ args }) => args)).toEqual([
+    ["openclaw", "usage", "--world", "demo", "--session", "s1", "--skill", "check-output"],
+  ]);
+});
+
+test("a skill read from the gateway skill dir records usage", () => {
+  const { hooks } = fixture();
+  hooks.get("after_tool_call")?.({ toolName: "read", params: { path: "/home/u/.openclaw/skills-live/check-output/SKILL.md" } }, side);
+  expect(calls.map(({ args }) => args)).toEqual([["openclaw", "usage", "--world", "demo", "--session", "s1", "--skill", "check-output"]]);
+});

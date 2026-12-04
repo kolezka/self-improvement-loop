@@ -97,7 +97,7 @@ function registerReview(api: PluginApi, settings: Settings, warn: Warn, fetchImp
     warn("sil review page disabled: this OpenClaw has no registerSessionAction");
     return;
   }
-  if (!settings.world || !settings.webPort) warn("sil review page disabled: configure world and webPort");
+  if (!settings.world || !settings.webPort || !settings.tokenFile) warn("sil review page disabled: configure world, webPort, and tokenFile");
   for (const id of Object.keys(ACTIONS) as ActionId[]) {
     const action = ACTIONS[id];
     register({

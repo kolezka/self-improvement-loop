@@ -297,10 +297,14 @@ describe("install", () => {
     const workspace = join(tmp, "ws");
     const result = installIntegration({ world: "default", workspace });
 
-    expect(existsSync(join(result.plugin_dir, "openclaw.plugin.json"))).toBe(true);
-    expect(existsSync(join(result.plugin_dir, "index.mjs"))).toBe(true);
-    for (const file of ["prompt.mjs", "proxy.mjs", "spawn.mjs"]) {
-      expect(existsSync(join(result.plugin_dir, file))).toBe(true);
+    const manifest = JSON.parse(readFileSync(join(result.plugin_dir, "openclaw.plugin.json"), "utf8")) as {
+      controlUi: { entry: string; styles: string[] };
+    };
+    const pkg = JSON.parse(readFileSync(join(result.plugin_dir, "package.json"), "utf8")) as { openclaw: { extensions: string[] } };
+    expect(pkg.openclaw.extensions).toEqual(["./dist/index.js"]);
+    expect(manifest.controlUi.styles).toHaveLength(1);
+    for (const file of [...pkg.openclaw.extensions, manifest.controlUi.entry, ...manifest.controlUi.styles]) {
+      expect(readFileSync(join(result.plugin_dir, file))).toEqual(readFileSync(join(REPO_ROOT, "dist", "openclaw-plugin", file)));
     }
     expect(existsSync(result.skill_file)).toBe(true);
 
@@ -313,6 +317,21 @@ describe("install", () => {
     expect(cfg["tokenFile"]).toBe(paths.webTokenFile());
     expect(cfg["cacheFile"]).toBe(join(paths.stateDir(), "openclaw", "delivery-default.json"));
     expect(result.enabled).toBe(false);
+  });
+
+  test("refuses an unbuilt checkout before writing to OpenClaw", () => {
+    const root = join(tmp, "checkout");
+    mkdirSync(join(root, "integrations", "openclaw", "skill"), { recursive: true });
+    writeFileSync(join(root, "integrations", "openclaw", "skill", "SKILL.md"), "fixture\n");
+    process.env["CLAUDE_PLUGIN_ROOT"] = root;
+    writeOpenclawConfig({});
+    const workspace = join(tmp, "ws");
+
+    expect(() => installIntegration({ world: "default", workspace, enable: true })).toThrow(/openclaw plugin.*bun run build/);
+    expect(existsSync(ocPaths.pluginDir())).toBe(false);
+    expect(existsSync(workspace)).toBe(false);
+    expect(existsSync(`${ocPaths.configFile()}.sil-bak`)).toBe(false);
+    expect(pluginEnabled()).toBe(false);
   });
 
   test("--enable patches openclaw.json and keeps a backup", () => {

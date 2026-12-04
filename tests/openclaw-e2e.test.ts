@@ -15,13 +15,10 @@ import * as review from "@sil/review";
 import { closeState, openState } from "@sil/statedb";
 import * as store from "@sil/store";
 import * as worker from "@sil/worker";
+import { createDeliveryReader } from "../apps/openclaw-plugin/src/delivery.ts";
 import { buildStore } from "../packages/openclaw/test/fixtures/store.ts";
 
 const REPO = join(import.meta.dir, "..");
-// The plugin ships as untyped .mjs for the gateway; load it as the gateway does.
-const PROMPT_MODULE = join(REPO, "integrations/openclaw/plugin/prompt.mjs");
-type Delivery = { prependContext?: string; appendSystemContext?: string; lessonIds: string[] };
-const { readDelivery } = (await import(PROMPT_MODULE)) as { readDelivery: (file: string, log: (m: string) => void, world?: string) => Delivery };
 const CLI = join(REPO, "apps/cli/src/main.ts");
 const AGENT = "software-factory";
 const PATTERN = "verify-callsites";
@@ -146,7 +143,7 @@ describe("OpenClaw gateway: session to lesson to the next turn", () => {
 
     const cache = writeDeliveryCache(world);
     const logs: string[] = [];
-    const turn = readDelivery(cache, (m: string) => logs.push(m), world.name);
+    const turn = createDeliveryReader((message) => logs.push(message))(cache, world.name);
     expect(logs).toEqual([]);
     expect(turn.prependContext).toContain("Enumerate every callsite");
     expect(turn.lessonIds).toHaveLength(1);

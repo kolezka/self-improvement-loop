@@ -7,7 +7,7 @@
 
 import { copyFileSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { ConfigError, fsx, loadConfig, paths, targetRoot, ValidationError, type World } from "@sil/core";
+import { ConfigError, fsx, loadConfig, paths, targetRoot, type World } from "@sil/core";
 import { isWithin } from "@sil/core/layout";
 import { deliveryCacheFile } from "./delivery.ts";
 import * as ocPaths from "./paths.ts";
@@ -21,12 +21,11 @@ export interface PluginConfigFile {
   webPort: number;
   tokenFile: string;
   cacheFile: string;
-  gatewayOrigin?: string;
 }
 
 export const PLUGIN_CONFIG_FILE = "sil-config.json";
 
-/** Source of the plugin and the skill inside the sil checkout or plugin root. */
+/** Source of the workspace skill inside the sil checkout or plugin root. */
 export function sourceDir(): string {
   return join(paths.pluginRoot(), "integrations", "openclaw");
 }
@@ -63,7 +62,6 @@ export interface InstallOptions {
   enable?: boolean;
   env?: NodeJS.ProcessEnv;
   agents?: string[];
-  gatewayOrigin?: string;
   webPort?: number;
 }
 
@@ -76,22 +74,15 @@ export interface InstallResult {
   skill_targets?: SkillTargetsResult;
 }
 
-function configuredOrigin(value: string): string {
-  if (/^https?:\/\/[\w.:[\]-]+$/i.test(value)) {
-    const url = URL.parse(value);
-    if (url) return url.origin;
-  }
-  throw new ValidationError("--gateway-origin requires scheme://host[:port] with no path, credentials, query, or fragment");
-}
-
 export function installIntegration(opts: InstallOptions): InstallResult {
   const env = opts.env ?? process.env;
-  const gatewayOrigin = opts.gatewayOrigin === undefined ? undefined : configuredOrigin(opts.gatewayOrigin);
-  const webPort = opts.webPort ?? loadConfig().web.port;
-  const src = sourceDir();
-  if (!fsx.exists(src)) {
-    throw new Error(`openclaw integration sources missing: ${src}`);
+  const pluginSource = join(paths.pluginRoot(), "dist", "openclaw-plugin");
+  if (!fsx.exists(join(pluginSource, "openclaw.plugin.json"))) {
+    throw new ConfigError(`openclaw plugin bundle missing: ${pluginSource}. Run \`bun run build\` from the sil checkout.`);
   }
+  const skillSource = join(sourceDir(), "skill", "SKILL.md");
+  if (!fsx.exists(skillSource)) throw new ConfigError(`openclaw skill source missing: ${skillSource}`);
+  const webPort = opts.webPort ?? loadConfig().web.port;
 
   const gatewayWorld = opts.skillWorld?.skills_link_dir ? opts.skillWorld : undefined;
   const enable = opts.enable === true;
@@ -101,7 +92,7 @@ export function installIntegration(opts: InstallOptions): InstallResult {
   const enabled = enable && configDoc ? setPluginEnabled(configDoc.cfg) : false;
 
   const pluginDir = ocPaths.pluginDir(env);
-  const files = copyDir(join(src, "plugin"), pluginDir);
+  const files = copyDir(pluginSource, pluginDir);
 
   const config: PluginConfigFile = {
     sil: silCommand(),
@@ -111,7 +102,6 @@ export function installIntegration(opts: InstallOptions): InstallResult {
     webPort,
     tokenFile: paths.webTokenFile(),
     cacheFile: deliveryCacheFile(opts.world),
-    gatewayOrigin,
   };
   const configPath = join(pluginDir, PLUGIN_CONFIG_FILE);
   fsx.writeJson(configPath, config);
@@ -121,7 +111,7 @@ export function installIntegration(opts: InstallOptions): InstallResult {
   const skillDir = ocPaths.skillDir(workspace);
   fsx.ensureDir(skillDir);
   const skillFile = join(skillDir, "SKILL.md");
-  copyFileSync(join(src, "skill", "SKILL.md"), skillFile);
+  copyFileSync(skillSource, skillFile);
   files.push(skillFile);
 
   // One backup for both grants, so restoring it undoes the entire config edit.

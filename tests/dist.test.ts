@@ -5,6 +5,7 @@
 // input is hashed, and the hash must match dist/.srchash exactly.
 
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { checkBundleSize, checkForbiddenModuleImports, DIST, MAX_HOOK_MODULE_BYTES, sourceHash } from "../scripts/build.ts";
@@ -24,6 +25,52 @@ describe.skipIf(!built)("dist/", () => {
 
   test("dist/web/index.html exists", () => {
     expect(existsSync(join(DIST, "web", "index.html"))).toBe(true);
+  });
+
+  test("the packaged OpenClaw plugin registers its hooks, actions and native page", async () => {
+    const dir = join(DIST, "openclaw-plugin");
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    const manifest = JSON.parse(readFileSync(join(dir, "openclaw.plugin.json"), "utf8"));
+    expect(pkg.openclaw.extensions).toEqual(["./dist/index.js"]);
+    expect(manifest.controlUi.styles).toHaveLength(1);
+    const uiEntry = join(dir, manifest.controlUi.entry);
+    const uiStyle = join(dir, manifest.controlUi.styles[0]);
+    const hash = createHash("sha256").update(readFileSync(uiEntry)).update("\0").update(readFileSync(uiStyle)).digest("hex");
+    expect(manifest.controlUi).toEqual({
+      entry: `dist/control-ui/${hash}/index.js`,
+      styles: [`dist/control-ui/${hash}/index.css`],
+    });
+    const { default: gateway } = (await import(join(dir, pkg.openclaw.extensions[0]))) as typeof import("../apps/openclaw-plugin/src/index.ts");
+    const { default: ui } = (await import(uiEntry)) as typeof import("../apps/openclaw-plugin/src/control-ui.ts");
+    expect(gateway.id).toBe(manifest.id);
+    expect(ui.id).toBe(manifest.id);
+    const hooks: string[] = [];
+    const actions: string[] = [];
+    gateway.register({
+      pluginConfig: { sil: "sil", world: "default", agents: ["main"], cacheFile: join(dir, "cache.json"), webPort: 8768, tokenFile: join(dir, "web-token") },
+      on: (id) => { hooks.push(id); },
+      session: { controls: { registerSessionAction: ({ id }) => { actions.push(id); } } },
+    });
+    expect(hooks.sort()).toEqual(["after_tool_call", "before_prompt_build", "session_end"]);
+    expect(actions.sort()).toEqual(["review.accept", "review.detail", "review.diff", "review.queue", "review.reject"]);
+    let page: { id: string; label: string } | undefined;
+    let nav: { page: { id: string }; label: string } | undefined;
+    const dispose = ui.activate({
+      pluginId: manifest.id,
+      request: async () => { throw new Error("unexpected request during registration"); },
+      connection: { connected: false, canWrite: false },
+      subscribe: () => () => {},
+      ui: {
+        registerPage: (value) => { page = value; return () => {}; },
+        registerNavigation: (value) => { nav = value; return () => {}; },
+      },
+    });
+    try {
+      expect(page).toMatchObject({ label: "Self-improvement", mount: expect.any(Function) });
+      expect(nav).toMatchObject({ label: "Self-improvement", page: { id: page!.id } });
+    } finally {
+      dispose();
+    }
   });
 
   // dist/hook-module.js runs in the hooks-module sandbox, which has no Node and

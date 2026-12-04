@@ -87,7 +87,7 @@ describe("sil openclaw install", () => {
 
     out = [];
     expect(await run(["openclaw", "install"])).toBe(0);
-    expect(existsSync(join(ocDir, "extensions", "self-improvement-loop", "index.mjs"))).toBe(true);
+    expect(existsSync(join(ocDir, "extensions", "self-improvement-loop", "dist", "index.js"))).toBe(true);
     expect(existsSync(join(tmp, "ws", "skills", "self-improvement-loop", "SKILL.md"))).toBe(true);
 
     out = [];
@@ -98,30 +98,22 @@ describe("sil openclaw install", () => {
     expect(status["plugin_enabled"]).toBe(false);
   });
 
-  test("writes the configured port, agents, and canonical gateway origin", async () => {
+  test("writes the configured port and agents to the installed plugin config", async () => {
     installOpenclaw();
     expect(await run(["init"])).toBe(0);
     const cfg = loadConfig();
     cfg.web.port = 9182;
     saveConfig(cfg);
-    expect(await run(["openclaw", "install", "--agents", "first", "second", "--gateway-origin", "https://Gateway.example.test:443"])).toBe(0);
-    expect(JSON.parse(readFileSync(join(ocDir, "extensions", "self-improvement-loop", "sil-config.json"), "utf8"))).toMatchObject({
-      webPort: 9182, agents: ["first", "second"], gatewayOrigin: "https://gateway.example.test",
+    expect(await run(["openclaw", "install", "--agents", "first", "second"])).toBe(0);
+    expect(JSON.parse(readFileSync(join(ocDir, "extensions", "self-improvement-loop", "sil-config.json"), "utf8"))).toEqual({
+      agents: ["first", "second"],
+      cacheFile: join(tmp, "sil_state_dir", "openclaw", "delivery-default.json"),
+      sil: join(REPO_ROOT, "scripts", "sil"),
+      state_dir: join(tmp, "sil_state_dir"),
+      tokenFile: join(tmp, "sil_state_dir", "web-token"),
+      webPort: 9182,
+      world: "default",
     });
-  });
-
-  test("rejects an origin with a path before touching the plugin directory", async () => {
-    installOpenclaw();
-    expect(await run(["init"])).toBe(0);
-    const err = spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const code = await run(["openclaw", "install", "--gateway-origin", "https://gateway.example.test/console"]);
-      expect(err).toHaveBeenCalledWith(expect.stringContaining("scheme://host[:port]"));
-      expect(code).toBe(1);
-      expect(existsSync(join(ocDir, "extensions", "self-improvement-loop"))).toBe(false);
-    } finally {
-      err.mockRestore();
-    }
   });
 
   test("warns that hooks are disabled when no agents were selected", async () => {

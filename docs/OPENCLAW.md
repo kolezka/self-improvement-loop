@@ -5,14 +5,10 @@ that run on the gateway go into the same queue, the same reflections and the
 same review UI. Accepted rules and lessons reach the agent on every turn, and
 accepted skills land in a skill dir the gateway loads.
 
-This page covers OpenClaw 2026.9.4 and later (the SQLite session store and the
-plugin SDK hooks). The older file based path, with JSONL transcripts and a
-managed block in `AGENTS.md`, is described under "Legacy path" at the end.
-
-Not yet verified on a live gateway: plugin loading, the Control UI tab
-(`registerControlUiDescriptor` is not in the public docs, so the plugin skips
-the tab with one log line when the gateway lacks it), the request scope
-accessor, and the store's `meta` table. Check these before a pilot.
+The native Control UI page was tested on OpenClaw 2026.11.5. The SQLite
+session store and plugin hooks date from OpenClaw 2026.9.4. For earlier
+versions, see "Legacy path" for JSONL transcripts and the managed block in
+`AGENTS.md`.
 
 ## The pieces
 
@@ -21,27 +17,25 @@ accessor, and the store's `meta` table. Check these before a pilot.
 | Reflections | `session_end` hook, `sil openclaw scan` timer | queues the session from the agent's SQLite store |
 | Rules and lessons | `before_prompt_build` hook | reads one cache file written by `sil openclaw deliver` |
 | Skills | `sil review` accept | links the skill into `skills_link_dir` |
-| Review | Control UI tab, standalone `sil web` | the tab is read only; accept and reject on the standalone page |
+| Review | Control UI and standalone `sil web` | view, accept, or reject staged skills |
 | Privacy | critic | redacts the evidence pack before it reaches the model |
 
 ## Install
 
 ```
-sil openclaw install --world <world> --agents software-factory \
-  --gateway-origin https://gateway.example --enable
+sil openclaw install --world <world> --agents software-factory --enable
 sil openclaw status
 ```
 
-`install` copies the plugin to `~/.openclaw/extensions/self-improvement-loop/`
-with a `sil-config.json` that records `sil`, `world`, `agents`, `cacheFile`,
-`webPort` (from `web.port` in the sil config), `tokenFile` and
-`gatewayOrigin`. Plugin config in `plugins.entries.self-improvement-loop.config`
-overrides any of them.
+`install` copies the built plugin to
+`~/.openclaw/extensions/self-improvement-loop/` and adds `sil-config.json`.
+Release bundles include the plugin. From a source checkout, run `bun run build`
+first. The config sets `sil`, `world`, `agents`, `cacheFile`, `webPort` (from
+`web.port` in the sil config), and `tokenFile`. To override these values, use
+`plugins.entries.self-improvement-loop.config` in `openclaw.json`.
 
-- `--agents` is the allowlist. It defaults to none, and with none the plugin
-  injects nothing and spawns nothing. Install says so.
-- `--gateway-origin` is the gateway's own origin. Without it every write
-  through the gateway is refused with 403.
+- `--agents` is the hook allowlist. When empty, the plugin injects nothing and
+  spawns nothing. The review page does not depend on this list.
 - `--enable` sets `plugins.entries."self-improvement-loop".enabled` and, for a
   world with `skills_link_dir`, adds that dir's real path to
   `skills.load.allowSymlinkTargets`. Both edits go in one write with one backup,
@@ -50,7 +44,9 @@ overrides any of them.
 
 The plugin needs conversation access for `session_end` to carry the ended
 transcript (`allowConversationAccess: true` on its entry) and prompt injection
-left on for `before_prompt_build`. Restart the gateway after install.
+left on for `before_prompt_build`. Restart the gateway after install. When
+upgrading the plugin, remove the old gateway origin override from its
+`openclaw.json` config before restarting.
 
 ## Schedule
 
@@ -139,28 +135,30 @@ The gateway's skill watcher picks a new link up on the next turn.
 
 ## Review
 
-The plugin serves the console under `/plugins/self-improvement-loop/` with
-gateway auth and proxies it to `sil web` on `127.0.0.1:<webPort>`, adding the
-web token from `tokenFile`. A missing token file is a 503 with the reason.
-`sil schedule install --openclaw-agents ...` starts `sil web --token` so the
-file exists; a hand-started loopback `sil web` without `--token` mints none.
+In the OpenClaw Control UI, open **Pages > Self-improvement** to view the
+queue, inspect a proposal and its diff, and accept or reject a staged skill.
+The page calls `plugins.sessionAction` on the gateway, which checks the
+caller's scopes before running the action.
 
-Inside the Control UI tab the console is read only: every write in the console
-refuses before it sends, and the accept, reject, retire and curation controls
-are hidden. The header links to the standalone review page.
+| Session action | Required scope | sil operation |
+| --- | --- | --- |
+| `review.queue` | `operator.read` | `review.queue` |
+| `review.detail` | `operator.read` | `review.detail` |
+| `review.diff` | `operator.read` | `review.diff` |
+| `review.accept` | `operator.write` | `skill.accept` |
+| `review.reject` | `operator.write` | `skill.reject` |
 
-The proxy itself allows GET and HEAD. Any other method passes only when all of
-these hold, else it is a 403 with the reason:
+Accept includes the reviewed state digest, so a proposal that changed since
+it was opened must be reviewed again. With read access only, the page disables
+accept and reject.
 
-- `gatewayOrigin` is configured and the request's `Origin` matches it exactly.
-- The request is not from a frame (`Sec-Fetch-Dest: iframe` is refused) and the
-  body is `application/json`.
-- The gateway confirms `operator.write` for the caller through its request
-  scope accessor. The raw `x-openclaw-scopes` header is never trusted. A
-  gateway without the accessor refuses every write and logs that once.
+Run `sil web --token` on the gateway host. The scheduled web service uses
+`--token` when installed with `--openclaw-agents`. The gateway plugin calls
+`sil web` on `127.0.0.1:<webPort>` and reads `tokenFile` for each action. If
+`tokenFile` is not set or the file cannot be read, the action fails without
+contacting `sil web`. Errors from `sil web` appear in the page.
 
-Until the accessor is confirmed on the pilot gateway, accept and reject from a
-local `sil web`.
+Use standalone `sil web` for review tasks other than staged skill review.
 
 ## Redaction
 
@@ -209,7 +207,7 @@ removed from the config after enqueue still fails the entry at reflect time
 
 | Command | What it does |
 | --- | --- |
-| `sil openclaw install [--world] [--agents] [--gateway-origin] [--enable]` | copy the plugin, write its config, optionally enable it |
+| `sil openclaw install [--world] [--agents] [--enable]` | copy the plugin, write its config, optionally enable it |
 | `sil openclaw status [--json]` | install state, skill grant, session and queue counts per agent store; exit 1 if a store cannot be read |
 | `sil openclaw scan --agents <ids> [--max-age-hours n]` | queue sessions from the SQLite stores |
 | `sil openclaw enqueue --session <id> --agent <id> [--ended] [--unavailable <reason>]` | queue one session |
@@ -222,7 +220,6 @@ removed from the config after enqueue still fails the entry at reflect time
 
 ## Limits
 
-- The review tab cannot accept or reject until the scope accessor is verified.
 - The review does not record which gateway user accepted.
 - Lessons do not cross hosts: a Mac world and the gateway world keep separate
   lessons.

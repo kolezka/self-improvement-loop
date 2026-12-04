@@ -137,70 +137,53 @@ worlds:
 
 The gateway's skill watcher picks a new link up on the next turn.
 
-## Review
+## Console
 
-In the OpenClaw Control UI, open **Pages > Self-improvement** to view the
-queue, inspect a proposal and its diff, and accept or reject a staged skill.
-The page calls `plugins.sessionAction` on the gateway, which checks the
-caller's scopes before running the action.
+In the OpenClaw Control UI, open **Pages > Self-improvement**. The page runs
+the whole sil web console, with every view: overview, queue, reflections, logs,
+review, artifacts, loop, models and worlds. It renders inside a shadow root, so
+its styles and the Control UI's styles do not mix.
 
-| Session action | Required scope | sil operation |
+Every console request goes through `plugins.sessionAction` on the gateway,
+which checks the caller's scopes before the plugin forwards it to `sil web`.
+The plugin registers three actions:
+
+| Session action | Required scope | Carries |
 | --- | --- | --- |
-| `review.queue` | `operator.read` | `review.queue` |
-| `review.detail` | `operator.read` | `review.detail` |
-| `review.diff` | `operator.read` | `review.diff` |
-| `review.accept` | `operator.write` | `skill.accept` |
-| `review.reject` | `operator.write` | `skill.reject` |
+| `sil.get` | `operator.read` | ops whose tier is `read`, as GET with a query |
+| `sil.post` | `operator.write` | every other op except the three below, as POST JSON |
+| `sil.admin` | `operator.admin` | `config.set`, `llm.set`, `llm.use` |
 
-Accept includes the reviewed state digest, so a proposal that changed since
-it was opened must be reviewed again. With read access only, the page disables
-accept and reject.
+The plugin reads the tier of each op from `/api/ops` and refuses an op sent
+through the wrong action, so a read-only caller cannot reach a write by
+picking a different action. It also refuses any request whose `world` field,
+at any depth, names a world other than the plugin's `world`, and
+`worlds.list` returns only that world. A refused request never reaches
+`sil web`.
 
-Screenshots from a sandbox pilot on OpenClaw 2026.11.5: the queue, a staged
-rule with its diff, and the page after accept.
+With read access only, the console runs read-only and disables its write
+buttons. Accept still carries the reviewed state digest, so a proposal that
+changed since it was opened must be reviewed again.
 
-![Review queue](images/openclaw/review-page.png)
-![Proposal detail and diff](images/openclaw/review-detail.png)
-![Queue after accept](images/openclaw/review-accepted.png)
+The live log tail polls `logs.tail` every two seconds instead of holding a
+stream open, because a session action returns one reply.
+
+`config.get` returns the whole `config.yaml`, which lists every world on the
+host, to anyone with `operator.read`. It holds paths and settings, not keys
+(`llm.yaml` stores only the name of the environment variable that holds a
+key). Editing it needs `operator.admin`.
+
+Screenshots of the console mounted in a Control UI stand-in, on a real local
+`sil web`:
+
+![Console overview](images/openclaw/console-overview.png)
+![Console review](images/openclaw/console-review.png)
 
 Run `sil web --token` on the gateway host. The scheduled web service uses
 `--token` when installed with `--openclaw-agents`. The gateway plugin calls
-`sil web` on `127.0.0.1:<webPort>` and reads `tokenFile` for each action. If
-`tokenFile` is not set or the file cannot be read, the action fails without
-contacting `sil web`. Errors from `sil web` appear in the page.
-
-### Skills and rules
-
-**Pages > Skills and rules** lists every artifact the loop serves to the
-agent, with the scorecard the worker keeps for each one: uses in the last 30
-days, the critic's helpful and misfired verdicts on the agent's sessions, human
-votes, how often the failure came back, and the failure rate before promotion,
-since promotion and since the last revision. From those numbers the scorecard
-proposes `keep`, `refine` or `retire-candidate` with a reason. Flagged rows
-come first.
-
-For a live artifact the page can:
-
-- record your own good or bad vote, with a note;
-- draft a refine proposal, optionally with an instruction for the drafter;
-- stage its retirement.
-
-Refine and retire only stage a proposal. It then waits on the Self-improvement
-page like any other, and nothing changes until someone accepts it there.
-**Rebuild scores** recomputes the scorecards now instead of after the next
-worker pass.
-
-| Session action | Required scope | sil operation |
-| --- | --- | --- |
-| `artifacts.list` | `operator.read` | `router.inventory` |
-| `artifacts.preview` | `operator.read` | `artifacts.preview` |
-| `artifacts.vote` | `operator.write` | `feedback.add` |
-| `artifacts.refine` | `operator.write` | `artifacts.refine` |
-| `artifacts.retire` | `operator.write` | `router.retire` (the plugin adds `confirm: true` after the page's confirm dialog) |
-| `artifacts.rebuild` | `operator.write` | `artifacts.rebuild` |
-
-Use standalone `sil web` for the remaining console views (reflections, queue,
-logs, models).
+`sil web` on `127.0.0.1:<webPort>` and reads `tokenFile` for each request. If
+`tokenFile` is not set or the file cannot be read, the request fails without
+contacting `sil web`. Errors from `sil web` appear in the console.
 
 ## Redaction
 

@@ -3,7 +3,7 @@
 // Hooks never wait on sil: every call is a detached `sil` process.
 import { ACTIONS, type ActionId, PLUGIN_ID } from "./contract.ts";
 import { createDeliveryReader } from "./delivery.ts";
-import { type ActionResult, callSil } from "./review.ts";
+import { type ActionResult, createSilProxy } from "./review.ts";
 import { loadSettings, type Settings } from "./settings.ts";
 import { runSil } from "./spawn.ts";
 
@@ -89,25 +89,26 @@ function registerHooks(api: PluginApi, settings: Settings, warn: Warn): void {
   }));
 }
 
-function registerReview(api: PluginApi, settings: Settings, warn: Warn, fetchImpl: typeof fetch): void {
+function registerConsole(api: PluginApi, settings: Settings, warn: Warn, fetchImpl: typeof fetch): void {
   const controls = api.session?.controls;
   // 2026.11 moved this under session.controls; 2026.10 has it on the api.
   const register = controls?.registerSessionAction?.bind(controls) ?? api.registerSessionAction?.bind(api);
   if (!register) {
-    warn("sil review page disabled: this OpenClaw has no registerSessionAction");
+    warn("sil console page disabled: this OpenClaw has no registerSessionAction");
     return;
   }
-  if (!settings.world || !settings.webPort || !settings.tokenFile) warn("sil review page disabled: configure world, webPort, and tokenFile");
+  if (!settings.world || !settings.webPort || !settings.tokenFile) warn("sil console page disabled: configure world, webPort, and tokenFile");
+  const proxy = createSilProxy(settings, fetchImpl);
   for (const id of Object.keys(ACTIONS) as ActionId[]) {
     const action = ACTIONS[id];
     register({
       id,
       description: action.description,
       schema: action.schema,
-      requiredScopes: [action.write ? "operator.write" : "operator.read"],
+      requiredScopes: [action.scope],
       handler: async ({ payload }) => {
         try {
-          return await callSil(settings, id, (payload ?? {}) as Record<string, unknown>, fetchImpl);
+          return await proxy.call(id, (payload ?? {}) as Record<string, unknown>);
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
@@ -120,12 +121,12 @@ export function createPlugin(options: { configFile?: URL | string; fetch?: typeo
   return {
     id: PLUGIN_ID,
     name: "Self-improvement loop",
-    description: "Queues finished sessions, delivers rules and lessons, and reviews staged skills.",
+    description: "Queues finished sessions, delivers rules and lessons, and serves the sil console.",
     register(api: PluginApi) {
       const warn: Warn = (message) => api.logger?.warn?.(message);
       const settings = loadSettings(options.configFile ?? CONFIG_FILE, api.pluginConfig, warn);
       registerHooks(api, settings, warn);
-      registerReview(api, settings, warn, options.fetch ?? fetch);
+      registerConsole(api, settings, warn, options.fetch ?? fetch);
     },
   };
 }

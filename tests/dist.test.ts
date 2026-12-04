@@ -27,7 +27,7 @@ describe.skipIf(!built)("dist/", () => {
     expect(existsSync(join(DIST, "web", "index.html"))).toBe(true);
   });
 
-  test("the packaged OpenClaw plugin registers its hooks, actions and native page", async () => {
+  test("the packaged OpenClaw plugin registers its hooks, proxy actions and console page", async () => {
     const dir = join(DIST, "openclaw-plugin");
     const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
     const manifest = JSON.parse(readFileSync(join(dir, "openclaw.plugin.json"), "utf8"));
@@ -41,7 +41,7 @@ describe.skipIf(!built)("dist/", () => {
       styles: [`dist/control-ui/${hash}/index.css`],
     });
     const { default: gateway } = (await import(join(dir, pkg.openclaw.extensions[0]))) as typeof import("../apps/openclaw-plugin/src/index.ts");
-    const { default: ui } = (await import(uiEntry)) as typeof import("../apps/openclaw-plugin/src/control-ui.ts");
+    const { default: ui } = (await import(uiEntry)) as { default: ControlUiModule };
     expect(gateway.id).toBe(manifest.id);
     expect(ui.id).toBe(manifest.id);
     const hooks: string[] = [];
@@ -52,31 +52,21 @@ describe.skipIf(!built)("dist/", () => {
       session: { controls: { registerSessionAction: ({ id }) => { actions.push(id); } } },
     });
     expect(hooks.sort()).toEqual(["after_tool_call", "before_prompt_build", "session_end"]);
-    expect(actions.sort()).toEqual([
-      "artifacts.list", "artifacts.preview", "artifacts.rebuild", "artifacts.refine", "artifacts.retire", "artifacts.vote",
-      "review.accept", "review.detail", "review.diff", "review.queue", "review.reject",
-    ]);
+    expect(actions.sort()).toEqual(["sil.admin", "sil.get", "sil.post"]);
     const pages: { id: string; label: string }[] = [];
     const navs: { page: { id: string }; label: string }[] = [];
     const dispose = ui.activate({
       pluginId: manifest.id,
       request: async () => { throw new Error("unexpected request during registration"); },
       connection: { connected: false, canWrite: false },
-      subscribe: () => () => {},
       ui: {
         registerPage: (value) => { pages.push(value); return () => {}; },
         registerNavigation: (value) => { navs.push(value); return () => {}; },
       },
     });
     try {
-      expect(pages).toMatchObject([
-        { id: "review", label: "Self-improvement", mount: expect.any(Function) },
-        { id: "artifacts", label: "Self-improvement artifacts", mount: expect.any(Function) },
-      ]);
-      expect(navs).toMatchObject([
-        { label: "Self-improvement", page: { id: "review" } },
-        { label: "Skills and rules", page: { id: "artifacts" } },
-      ]);
+      expect(pages).toMatchObject([{ id: "sil-console", label: "Self-improvement", mount: expect.any(Function) }]);
+      expect(navs).toMatchObject([{ label: "Self-improvement", page: { id: "sil-console" } }]);
     } finally {
       dispose();
     }
@@ -101,6 +91,22 @@ describe.skipIf(!built)("dist/", () => {
     expect(bytes).toBeLessThan(MAX_HOOK_MODULE_BYTES);
   });
 });
+
+// The console module's shape as the Control UI loads it. Typed here because
+// its source (apps/web/src/gateway/entry.ts) imports Svelte, which the root
+// tsconfig does not compile.
+interface ControlUiModule {
+  id: string;
+  activate(host: {
+    pluginId: string;
+    request: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+    connection: { connected: boolean; canWrite: boolean };
+    ui: {
+      registerPage: (page: { id: string; label: string; mount: unknown }) => () => void;
+      registerNavigation: (item: { id: string; label: string; page: { id: string } }) => () => void;
+    };
+  }): () => void;
+}
 
 describe("checkForbiddenModuleImports", () => {
   test.each(["process.env.FOO", "Bun.env.FOO", "import.meta.dir"])("throws on %s", (snippet) => {

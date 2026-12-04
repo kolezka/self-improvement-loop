@@ -1,4 +1,5 @@
 import { assertWritable } from "./embed.ts";
+import { runtime } from "./runtime.ts";
 
 // Talks to the ops registry over /api/<area>/<verb>. The token lives in the
 // URL fragment (never sent to a server, never logged), mirrored into
@@ -83,7 +84,7 @@ export function dropReloadParam(): void {
 
 async function loadOpsMeta(): Promise<Map<string, OpMeta>> {
   if (opsMeta) return opsMeta;
-  const res = await fetch(apiUrl("api/ops"), {
+  const res = await runtime.fetch(apiUrl("api/ops"), {
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(`could not load /api/ops: HTTP ${res.status}`);
@@ -96,7 +97,7 @@ async function loadOpsMeta(): Promise<Map<string, OpMeta>> {
  * also works below a path prefix (the DeepSeek Harness tab serves it under
  * /self-improvement-loop/). Paths here carry no leading slash. */
 export function apiUrl(path: string): URL {
-  return new URL(path, window.location.href);
+  return new URL(path, runtime.base());
 }
 
 function pathFor(name: string): string {
@@ -122,10 +123,10 @@ export async function call(name: string, payload: Record<string, unknown> = {}):
     for (const [k, v] of Object.entries(payload)) {
       if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
     }
-    res = await fetch(url, { headers });
+    res = await runtime.fetch(url, { headers });
   } else {
     assertWritable("POST");
-    res = await fetch(apiUrl(pathFor(name)), {
+    res = await runtime.fetch(apiUrl(pathFor(name)), {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
       body: JSON.stringify(payload),

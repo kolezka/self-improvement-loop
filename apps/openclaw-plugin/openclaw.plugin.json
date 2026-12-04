@@ -1,7 +1,7 @@
 {
   "id": "self-improvement-loop",
   "name": "Self-improvement loop",
-  "description": "Queues finished sessions, delivers rules and lessons, and reviews staged skills in the Control UI.",
+  "description": "Queues finished sessions, delivers rules and lessons, and serves the sil console in the Control UI.",
   "version": "0.4.0",
   "uiCapabilities": ["page", "navigation"],
   "configSchema": {
@@ -14,7 +14,7 @@
       },
       "world": {
         "type": "string",
-        "description": "sil world that owns the delivery cache, usage events and review queue."
+        "description": "sil world that owns the delivery cache, usage events and console."
       },
       "agents": {
         "type": "array",
@@ -29,7 +29,7 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 65535,
-        "description": "Port of the sil web server on 127.0.0.1, used by the review page."
+        "description": "Port of the sil web server on 127.0.0.1, used by the console page."
       },
       "tokenFile": {
         "type": "string",

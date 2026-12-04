@@ -6,7 +6,8 @@
 // commits it on the release tag and the release branch. Locally, `make build`.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 
 export const ROOT = join(import.meta.dir, "..");
@@ -142,8 +143,9 @@ export async function buildOpenclawPlugin(root: string = ROOT, outDir: string = 
   const entry = await buildOne(join(src, "src/index.ts"), "node", "openclaw plugin entry");
   // The gateway runs Node: a Bun global would throw at load.
   if (entry.includes("Bun.")) throw new Error("openclaw plugin entry contains Bun globals");
-  const ui = await buildOne(join(src, "src/control-ui.ts"), "browser", "openclaw control ui");
+  const ui = buildConsoleModule(root);
   checkForbiddenModuleImports(ui, "openclaw control ui");
+  // The console's own styles live in its shadow root; this sheet only sizes the host.
   const css = readFileSync(join(src, "src/control-ui.css"), "utf8");
   const hash = createHash("sha256").update(ui).update("\0").update(css).digest("hex");
   // validate wants both under dist/, the UI in its own subdirectory.
@@ -160,6 +162,26 @@ export async function buildOpenclawPlugin(root: string = ROOT, outDir: string = 
   const pkg = { name: "sil-openclaw-plugin", version: manifest.version, private: true, type: "module", openclaw: { extensions: ["./dist/index.js"] } };
   writeFileSync(join(outDir, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
   console.log(`built dist/${OPENCLAW_PLUGIN_OUT}`);
+}
+
+// The whole sil web console as one ES module for the Control UI. Bun cannot
+// compile Svelte, so this is a Vite library build of apps/web/src/gateway.
+function buildConsoleModule(root: string): string {
+  const out = mkdtempSync(join(tmpdir(), "sil-openclaw-console-"));
+  try {
+    const proc = Bun.spawnSync(["bunx", "vite", "build", "--config", "vite.gateway.config.ts", "--logLevel", "warn"], {
+      cwd: join(root, "apps/web"),
+      env: { ...process.env, SIL_GATEWAY_OUT: out },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    if (proc.exitCode !== 0) throw new Error("openclaw console build failed");
+    const files = readdirSync(out);
+    if (files.length !== 1 || files[0] !== "index.js") throw new Error(`openclaw console build: expected only index.js, got ${files.join(", ")}`);
+    return readFileSync(join(out, "index.js"), "utf8");
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
 }
 
 function buildWeb(): void {

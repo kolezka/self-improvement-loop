@@ -7,6 +7,7 @@
   import { readOnly } from "../lib/embed.ts";
   import { uuid } from "../lib/uuid.ts";
   import { appState, leaveGuards, toast } from "../lib/state.svelte.ts";
+  import { runtime } from "../lib/runtime.ts";
   import * as cl from "../lib/curated-lessons.ts";
   import { CuratedSession, errorText, sameKey, sameProject, type SessionView } from "../lib/curated-session.ts";
 
@@ -14,9 +15,9 @@
   const world = appState.world;
   const session = new CuratedSession({
     world,
-    fetch: ((input, init) => window.fetch(input, init)) as typeof fetch,
+    fetch: ((input, init) => runtime.fetch(input, init)) as typeof fetch,
     headers: authHeaders,
-    base: window.location.href,
+    base: runtime.base(),
     storage: () => window.sessionStorage,
     hash: () => window.location.hash,
     replaceHash: (hash) => history.replaceState(null, "", hash),

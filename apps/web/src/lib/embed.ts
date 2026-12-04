@@ -16,10 +16,18 @@ export class ReadOnlyError extends Error {
 }
 
 export function assertWritable(method: string, win?: Window): void {
-  if (method !== "GET" && method !== "HEAD" && isEmbedded(win)) throw new ReadOnlyError();
+  if (method !== "GET" && method !== "HEAD" && (forced || isEmbedded(win))) throw new ReadOnlyError();
 }
 
-export const readOnly = isEmbedded();
+/** True in an iframe, or when the host says this viewer cannot write (an
+ * OpenClaw operator without operator.write). Set before the app mounts. */
+export let readOnly = isEmbedded();
+let forced = false;
+
+export function setReadOnly(value: boolean): void {
+  forced = value;
+  readOnly = value || isEmbedded();
+}
 
 export function reviewHref(loc: Location): string {
   return loc.origin + loc.pathname + "#/review";

@@ -1,6 +1,8 @@
 // Theme choice: light, dark or system. index.html paints the stored choice
 // before the bundle loads; these helpers keep it in step afterwards.
 
+import { runtime } from "./runtime.ts";
+
 export type ThemeMode = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
 
@@ -28,9 +30,10 @@ export function loadThemeMode(): ThemeMode {
   }
 }
 
-/** Puts the resolved theme on <html data-theme>, which app.css keys off. */
+/** Puts the resolved theme on the theme root (<html> in a tab, the shadow
+ * host in the gateway), which app.css keys off. */
 export function applyTheme(mode: ThemeMode): void {
-  document.documentElement.dataset.theme = resolveTheme(mode, matchMedia(SYSTEM_DARK).matches);
+  runtime.themeRoot().dataset.theme = resolveTheme(mode, matchMedia(SYSTEM_DARK).matches);
 }
 
 export function saveThemeMode(mode: ThemeMode): void {

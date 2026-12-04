@@ -69,11 +69,12 @@ export function recordPayloadSample(payload: Record<string, unknown>, worldName:
 // `<!--rule:evidence-level-overclaim-->`.
 const RULE_TAG_RE = /<!--\s*rule:([A-Za-z0-9._-]+)\s*-->/g;
 
-/** One usage event per rule the injected block carried.
+/** One usage event per rule the injected block carried, tagged
+ * `detail.via: "injection"`.
  *
- * A rule is served by putting its text in the context, so the injection is
- * the use: without this, every rule sits at uses_30d 0 forever and the
- * scorecard proposes retiring an artifact that ships in every session.
+ * The scorecard reads it as injected_30d, not as a use: a rule in the context
+ * is served, which says nothing about whether it helped. Only fires, critic
+ * verdicts and human votes keep a rule off the retire list.
  *
  * Claimed once per session because SessionStart runs again on resume and on
  * compact, and the same rule in one session is still one use. Untagged
@@ -88,7 +89,8 @@ function recordRuleUses(rulesText: string, worldName: string, sessionId: string)
       world: worldName,
       kind: "rule",
       ref: artifactRef("rule", match),
-      detail: {},
+      // An injection, not a use: the scorecard counts it as injected_30d.
+      detail: { via: "injection" },
     });
   }
 }

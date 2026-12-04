@@ -41,9 +41,10 @@ export async function rulesBlock($: EngineInterface, state: SessionState): Promi
   return rulesBlockFrom(text);
 }
 
-/** One usage event per rule the injected block carried. The injection is the
- * use: without this every rule sits at uses_30d 0 forever. Claimed once per
- * session because SessionStart runs again on resume and on compact.
+/** One usage event per rule the injected block carried, tagged
+ * `detail.via: "injection"`: the scorecard counts it as injected_30d, never as
+ * a use. Claimed once per session because SessionStart runs again on resume
+ * and on compact.
  *
  * The markers are written here, not left for the next dispatch: a resume runs
  * in a new process, and a claim that never reached disk counts every rule a
@@ -63,7 +64,7 @@ export async function recordRuleUses($: EngineInterface, state: SessionState, ru
         world: state.worldName,
         kind: "rule",
         ref: `rule:${slug}`,
-        detail: {},
+        detail: { via: "injection" },
       }),
     );
   }

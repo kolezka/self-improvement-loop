@@ -389,6 +389,7 @@ describe("classic.SessionStart", () => {
     expect(rules.map((line) => line["ref"]).sort()).toEqual(["rule:alpha", "rule:beta"]);
     expect(rules[0]?.["session_id"]).toBe(SESSION);
     expect(rules[0]?.["world"]).toBe("default");
+    expect(rules.map((line) => (line["detail"] as Record<string, unknown>)["via"])).toEqual(["injection", "injection"]);
     cleanup();
   });
 

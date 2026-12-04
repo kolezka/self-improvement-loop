@@ -20,6 +20,7 @@ import {
   type ArtifactType,
   type Config,
   declaredType,
+  ESCALATION_OPTIONS,
   fsx,
   GitError,
   paths,
@@ -214,6 +215,7 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
     routed: {},
     gated_out: {},
     dropped: {},
+    escalations: [],
     started: fsx.nowIso(),
     finished: null,
     error: null,
@@ -233,7 +235,10 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
   for (const action of planned.actions) {
     if (action.action === "below-threshold") report.dropped[action.pattern] = action.count;
     else if (action.action === "promote" || action.action === "refine") actionable.push(action);
-    // `done` is silent; `retire-candidate`, `observing` and `escalate` are
+    // Never executed, but reported: an escalation has spent its redraft budget
+    // and only a human can move it, so a report without it hides the work.
+    else if (action.action === "escalate") report.escalations.push({ pattern: action.pattern, reason: action.reason, options: [...ESCALATION_OPTIONS] });
+    // `done` is silent; `retire-candidate` and `observing` are
     // proposals for a human that this function deliberately never executes.
   }
 

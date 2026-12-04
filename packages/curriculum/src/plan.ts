@@ -459,7 +459,9 @@ function inlineReason(entry: PromotionEntry, card: Scorecard | undefined): strin
  *   below-threshold  not enough evidence yet, and never promoted
  *   done             in the ledger, no new evidence since its watermark, or an
  *                    inline artifact, which is edited by hand
- *   retire-candidate promoted and unused; surfaced for a human, never executed */
+ *   retire-candidate promoted and never served, or measured recurring at least
+ *                    as often as before past the retire window; surfaced for
+ *                    a human, never executed */
 export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanReport {
   const threshold = cfg.promotion.threshold;
   const cap = cfg.promotion.per_run_cap;

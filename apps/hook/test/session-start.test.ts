@@ -96,6 +96,8 @@ describe("SessionStart", () => {
     const first = readRecords("usage_events", "strict").records.filter((e) => e["kind"] === "rule");
     expect(first.map((e) => e["ref"]).sort()).toEqual(["rule:alpha-rule", "rule:beta-rule"]);
     expect(first[0]!["world"]).toBe("default");
+    // Tagged as an injection: the scorecard counts it as injected_30d, not a use.
+    expect(first.map((e) => (e["detail"] as Record<string, unknown>)["via"])).toEqual(["injection", "injection"]);
 
     // Resume and compact fire SessionStart again; the rule is still one use.
     runHook(MAIN_TS, hookEnv, payload);

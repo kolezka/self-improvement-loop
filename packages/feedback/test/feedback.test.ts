@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { AliasSemanticConfig, fsx, ledgerPath, paths, Scorecard, type Config, type Ledger, type UsageEvent, type World } from "@sil/core";
 import { closeState, readRecords } from "@sil/statedb";
 import { saveAliases, saveLedger, writeReflection } from "@sil/store";
-import { appendUsage, complaints, compactUsageEvents, listHuman, load, rebuild, recordHuman, REFINE_COOLDOWN_DAYS, scorecardDiagnostics, scorecards } from "../src/index.ts";
+import { appendUsage, complaints, compactUsageEvents, INEFFECTIVE_MIN_SESSIONS, listHuman, load, rebuild, recordHuman, REFINE_COOLDOWN_DAYS, scorecardDiagnostics, scorecards } from "../src/index.ts";
 import { setSilDirs, restoreEnv } from "../../transcript/test/fixture.ts";
 
 let tmpDir: string;
@@ -142,13 +142,19 @@ describe("scorecards proposals", () => {
     expect(cards.get("hook:flaky-thing")!.uses_30d).toBe(1);
   });
 
-  test("a rule injection counts as a use", () => {
+  // An injection is counted, but as injected_30d: a rule in the context was
+  // served, not used. Both the old shape (no detail.via, the hook was the only
+  // writer) and the tagged one read as injections.
+  test("a rule injection counts as injected, not as a use", () => {
     const { w, c } = buildWorldAndLedger();
     seedSignals();
     fsx.appendJsonl(paths.usageEventsFile(), { ts: iso(daysAgo(2)), session_id: "s5", world: "default", kind: "rule", ref: "rule:steady-thing" });
+    fsx.appendJsonl(paths.usageEventsFile(), { ts: iso(daysAgo(3)), session_id: "s7", world: "default", kind: "rule", ref: "rule:steady-thing", detail: { via: "injection" } });
     fsx.appendJsonl(paths.usageEventsFile(), { ts: iso(daysAgo(40)), session_id: "s6", world: "default", kind: "rule", ref: "rule:steady-thing" });
-    const cards = new Map(scorecards(w, c, { now: NOW }).map((s) => [s.ref, s]));
-    expect(cards.get("rule:steady-thing")!.uses_30d).toBe(1);
+    const card = new Map(scorecards(w, c, { now: NOW }).map((s) => [s.ref, s])).get("rule:steady-thing")!;
+    expect(card.injected_30d).toBe(2);
+    expect(card.uses_30d).toBe(0);
+    expect(card.last_used).toBeNull();
   });
 
   test("agent_stop and hook_run are diagnostics, not uses", () => {
@@ -714,4 +720,140 @@ describe("alias lookup is by own key", () => {
       expect(card(cards, "constructor")).toBe(0);
     });
   }
+});
+
+describe("measured retire: injection is not use, and the measured proposal", () => {
+  const PATTERN = "measured";
+  function promotedRule(promotedDaysAgo: number): void {
+    const ledger: Ledger = {
+      version: 1,
+      entries: {
+        [PATTERN]: { pattern: PATTERN, promoted_at_count: 3, rejected_at_count: 0, status: "promoted", artifact_type: "rule", served_by: null, last_updated: iso(daysAgo(promotedDaysAgo)), promoted_at: iso(daysAgo(promotedDaysAgo)), revised_at: null, revisions: 0, commit: null, feedback: null },
+      },
+    };
+    saveLedger(ledgerPath(world()), ledger);
+  }
+  const inject = (day: number, sid: string, tagged = false) =>
+    fsx.appendJsonl(paths.usageEventsFile(), { ts: iso(daysAgo(day)), session_id: sid, world: "default", kind: "rule", ref: `rule:${PATTERN}`, ...(tagged ? { detail: { via: "injection" } } : {}) });
+  const cardOf = () => new Map(scorecards(world(), cfg(world()), { now: NOW }).map((s) => [s.ref, s])).get(`rule:${PATTERN}`)!;
+
+  // One reflected session per entry of `days`; the first `hits` reflect PATTERN.
+  let seq = 0;
+  function sessions(days: number[], hits: number): void {
+    days.forEach((day, i) => {
+      const sid = `sess-${seq++}`;
+      fsx.appendJsonl(paths.reflectRunsFile(), { ts: iso(daysAgo(day)), world: "default", session_id: sid, recorded: i < hits, pattern: i < hits ? PATTERN : null });
+      if (i < hits) writeReflection("default", { id: `r-${sid}`, created: iso(daysAgo(day)).slice(0, 10), session_id: sid }, `Pattern: ${PATTERN}\n\n## Reusable lesson\nx\n`);
+    });
+  }
+  // n days spread from `from` days ago down to (not including) `to`.
+  const span = (n: number, from: number, to: number): number[] => Array.from({ length: n }, (_, i) => from - Math.floor((i * (from - to)) / n));
+  // A helpful verdict keeps the rule off the zero-use retire path, so only the
+  // measured rate can move it.
+  const helpful = () =>
+    fsx.appendJsonl(paths.criticFeedbackFile(), { ref: `rule:${PATTERN}`, verdict: "helpful", reflection_id: "rh", ts: iso(daysAgo(3)), world: "default" });
+
+  // Policy (user, 2026-12-04): old and working is kept; very bad for long is
+  // retired; bad for a while, or new and bad, is refined.
+  test("an old injected rule with no complaints is kept, not a retire candidate", () => {
+    promotedRule(60);
+    inject(2, "s1");
+    inject(3, "s2", true);
+    const card = cardOf();
+    expect(card.injected_30d).toBe(2);
+    expect(card.uses_30d).toBe(0);
+    expect(card.proposal).toBe("keep");
+  });
+
+  const misfire = (n: number) => {
+    for (let i = 0; i < n; i++) {
+      fsx.appendJsonl(paths.criticFeedbackFile(), { ref: `rule:${PATTERN}`, verdict: "misfired", reflection_id: `rm${i}`, ts: iso(daysAgo(1)), world: "default" });
+    }
+  };
+
+  test("an old injected rule with misfire complaints is refined", () => {
+    promotedRule(60);
+    inject(2, "s1", true);
+    inject(3, "s2", true);
+    inject(4, "s3");
+    misfire(3);
+    expect(cardOf().proposal).toBe("refine");
+  });
+
+  test("a new rule with misfire complaints is refined, not left as new", () => {
+    promotedRule(3);
+    inject(1, "s1", true);
+    misfire(3);
+    expect(cardOf().proposal).toBe("refine");
+  });
+
+  test("a rule measured as not working, promoted under the retire window, is refined", () => {
+    promotedRule(30);
+    helpful();
+    sessions(span(100, 120, 31), 2);
+    sessions(span(INEFFECTIVE_MIN_SESSIONS + 10, 29, 1), 6);
+    const card = cardOf();
+    expect(card.proposal).toBe("refine");
+    expect(card.reason).toContain("per 1000 reflected sessions since promotion");
+  });
+
+  test("an injected rule with a helpful critic verdict is not a retire candidate", () => {
+    promotedRule(60);
+    inject(2, "s1", true);
+    helpful();
+    expect(cardOf().proposal).not.toBe("retire-candidate");
+  });
+
+  test("an injected rule a human rated good is not a retire candidate", () => {
+    promotedRule(60);
+    inject(2, "s1", true);
+    fsx.appendJsonl(paths.humanFeedbackFile(), { ts: iso(daysAgo(1)), world: "default", ref: `rule:${PATTERN}`, vote: "good", note: "", session_id: null });
+    expect(cardOf().proposal).not.toBe("retire-candidate");
+  });
+
+  test("retire candidate when, past the retire window, the rate since promotion is no lower than the baseline", () => {
+    promotedRule(90);
+    helpful();
+    sessions(span(100, 120, 91), 2); // 20 per 1000 before
+    sessions(span(INEFFECTIVE_MIN_SESSIONS + 10, 80, 10), 6); // 100 per 1000 after
+    const card = cardOf();
+    expect(card.rate_since_promotion).toEqual({ sessions: 60, hits: 6, rate: 0.1 });
+    expect(card.proposal).toBe("retire-candidate");
+    expect(card.reason).toBe("recurs in 100 per 1000 reflected sessions since promotion (6/60), against 20 per 1000 before it (2/100), promoted over 45d ago");
+  });
+
+  test("no measured verdict below the minimum sample since promotion", () => {
+    promotedRule(90);
+    helpful();
+    sessions(span(100, 120, 91), 2);
+    sessions(span(INEFFECTIVE_MIN_SESSIONS - 1, 80, 10), 10);
+    const card = cardOf();
+    expect(card.rate_since_promotion!.sessions).toBe(INEFFECTIVE_MIN_SESSIONS - 1);
+    expect(card.proposal).toBe("keep");
+  });
+
+  test("no measured verdict when the rule cut the rate", () => {
+    promotedRule(90);
+    helpful();
+    sessions(span(100, 120, 91), 20); // 200 per 1000 before
+    sessions(span(60, 80, 10), 3); // 50 per 1000 after
+    expect(cardOf().proposal).toBe("keep");
+  });
+
+  test("no measured verdict when nothing recurred since promotion, even on a zero baseline", () => {
+    promotedRule(90);
+    helpful();
+    sessions(span(100, 120, 91), 0);
+    sessions(span(60, 80, 10), 0);
+    expect(cardOf().proposal).toBe("keep");
+  });
+
+  test("a snapshot written before injected_30d existed loads with injected_30d 0", () => {
+    const w = world();
+    const legacy = { ref: "rule:old", type: "rule", name: "old", uses_30d: 4, fires_30d: 0, helpful: 0, misfired: 0, human_good: 0, human_bad: 0, recurrence_30d: 0, last_used: null, proposal: "keep", reason: "", snapshot_at: null };
+    fsx.writeJson(paths.scorecardsFile(w.name), [legacy]);
+    const [card] = load(w, cfg(w));
+    expect(card!.uses_30d).toBe(4);
+    expect(card!.injected_30d).toBe(0);
+  });
 });

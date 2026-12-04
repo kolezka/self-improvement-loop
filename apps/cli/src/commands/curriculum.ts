@@ -75,6 +75,12 @@ export async function cmdCurriculumRun(opts: CurriculumRunOptions, deps: Deps = 
     console.log("gated out:");
     for (const [pattern, reason] of gatedOut) console.log(`  ${pattern}: ${reason}`);
   }
+  // Old reports parsed without the field still default to [].
+  const escalations = report.escalations ?? [];
+  if (escalations.length > 0) {
+    console.log("escalated (needs a human):");
+    for (const e of escalations) console.log(`  ${e.pattern}: ${e.reason}; options: ${e.options.join(", ")}`);
+  }
   if (report.error) console.error(`error: ${report.error}`);
   return 0;
 }

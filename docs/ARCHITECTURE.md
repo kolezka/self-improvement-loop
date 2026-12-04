@@ -521,6 +521,23 @@ New: the planner reads scorecards and adds
 `refine` (misfires outnumber helpful votes) and `retire-candidate` (no use in
 `retire_after_days`) proposals. Both are surfaced, never executed automatically.
 
+A rule injection is not a use. The hook tags each one `detail.via: "injection"`
+(older untagged `kind: "rule"` events read the same) and the scorecard counts it
+as `injected_30d`, apart from `uses_30d`, and never as `last_used`.
+
+Policy: a rule that works is kept however old it is. An injected rule with no
+complaint is not a retire candidate; zero-use retirement applies only to an
+artifact that was never used, fired or injected in the window. Complaints
+(misfires plus bad votes past the last snapshot, outnumbering helpful and good)
+propose `refine`, also inside the 7 day `new` window.
+
+The measured verdict needs at least `INEFFECTIVE_MIN_SESSIONS` (50) reflected
+sessions since promotion, at least one hit, and `rate_since_promotion >=
+rate_baseline`. Promoted longer ago than `retire_after_days` it proposes
+`retire-candidate` (bad for a long time); sooner it proposes `refine`. The
+reason names both rates. It is checked last, and like the others it is only a
+proposal.
+
 ### Redraft policy: observing and escalate
 
 Nothing judged whether a redraft actually worked: new evidence past the
@@ -607,7 +624,9 @@ already-promoted pattern with new evidence past the watermark,
 
 Both are proposals, exactly like `retire-candidate`: `run()` never executes
 them (no draft, no cap spent), and the run report does not count them as
-failures. `sil curriculum plan` and the web Loop pane show them alongside the
+failures. Escalations are listed in the run report's `escalations`, each with
+its reason and the options a human has (`split`, `convert-to-hook`, `retire`);
+`sil curriculum run` prints them and the web worker status shows a count. `sil curriculum plan` and the web Loop pane show them alongside the
 other plan actions.
 
 ### What the drafter sees (`context.ts`)
@@ -857,8 +876,8 @@ world never silently loses its rules. Inline skills, agents
 and nudges are counted like loop ones, which is why their names must equal the
 pattern slug.
 
-Scorecard fields: `uses_30d`, `fires_30d`, `helpful`, `misfired`, `human_good`,
-`human_bad`, `recurrence_30d`, `last_used`, `proposal` (`keep | refine | retire-candidate`),
+Scorecard fields: `uses_30d`, `injected_30d`, `fires_30d`, `helpful`, `misfired`, `human_good`,
+`human_bad`, `recurrence_30d`, `last_used`, `proposal` (`keep | refine | retire-candidate | new`),
 `rate_baseline`, `rate_since_promotion`, `rate_since_revision` (see "Redraft
 policy: observing and escalate" above; `recurrence_30d` is a rolling 30 day
 count, the rate windows describe the artifact's whole life since promotion).

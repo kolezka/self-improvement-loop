@@ -264,6 +264,9 @@ export const Scorecard = z.object({
   type: z.string(),
   name: z.string(),
   uses_30d: z.number().int().default(0),
+  // Sessions that carried a rule in their injected context. Served, not used:
+  // kept apart from uses_30d so injection alone never reads as evidence of use.
+  injected_30d: z.number().int().default(0),
   fires_30d: z.number().int().default(0),
   helpful: z.number().int().default(0),
   misfired: z.number().int().default(0),
@@ -469,6 +472,16 @@ export const RouteRecord = z.object({
 });
 export type RouteRecord = z.infer<typeof RouteRecord>;
 
+/** What a human can do about an escalated pattern; the run never does any of them. */
+export const ESCALATION_OPTIONS = ["split", "convert-to-hook", "retire"] as const;
+
+export const Escalation = z.object({
+  pattern: slug,
+  reason: z.string(),
+  options: z.array(z.enum(ESCALATION_OPTIONS)).default([...ESCALATION_OPTIONS]),
+});
+export type Escalation = z.infer<typeof Escalation>;
+
 export const RunReport = z.object({
   world: z.string(),
   dry_run: z.boolean().default(true),
@@ -477,6 +490,9 @@ export const RunReport = z.object({
   routed: z.record(z.string(), RouteRecord).default({}),
   gated_out: z.record(z.string(), z.string()).default({}),
   dropped: z.record(z.string(), z.number().int()).default({}),
+  // Patterns the planner escalated: redraft budget spent, still recurring.
+  // Never executed here; listed so a human sees them. Absent on old reports.
+  escalations: z.array(Escalation).default([]),
   started: isoTs,
   finished: isoTs.nullable().default(null),
   error: z.string().nullable().default(null),

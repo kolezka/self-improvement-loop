@@ -37,6 +37,20 @@ describe("gateway fetch", () => {
     ]);
   });
 
+  test("installation-wide ops go through the admin actions", async () => {
+    const g = gateway(() => ok(200, {}));
+    await g.fetch("api/health/report");
+    await g.fetch("api/logs/tail?name=worker");
+    await g.fetch("api/queue/clear", { method: "POST", body: JSON.stringify({ bucket: "done" }) });
+    await g.fetch("api/queue/list");
+    expect(g.calls.map((c) => [c.params["actionId"], (c.params["payload"] as { path: string }).path])).toEqual([
+      ["sil.adminGet", "api/health/report"],
+      ["sil.adminGet", "api/logs/tail"],
+      ["sil.admin", "api/queue/clear"],
+      ["sil.get", "api/queue/list"],
+    ]);
+  });
+
   test("sil web's own status and detail reach the caller unchanged", async () => {
     const g = gateway(() => ok(409, { detail: "proposal changed" }));
     const res = await g.fetch("api/skill/accept", { method: "POST", body: "{}" });
@@ -104,8 +118,36 @@ describe("log stream over tail polls", () => {
       "event: reset\ndata: {}",
       'event: line\ndata: {"line":"z"}',
     ]);
-    expect(g.calls[0]!.params["payload"]).toEqual({ path: "api/logs/tail", query: { name: "worker", lines: "200" } });
+    expect(g.calls[0]!.params["actionId"]).toBe("sil.adminGet");
+    expect(g.calls[0]!.params["payload"]).toEqual({ path: "api/logs/tail", query: { name: "worker", lines: "2000" } });
     expect(g.calls[1]!.params["payload"]).toEqual({ path: "api/logs/tail", query: { name: "worker", lines: "2000" } });
+  });
+
+  test("a 300-line log plus one appended line emits the last 200 lines, then the new one, in order", async () => {
+    const file = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`);
+    let polls = 0;
+    const g = gateway((call) => {
+      polls++;
+      if (polls === 2) file.push("line 301");
+      const want = Number((call.params["payload"] as { query: { lines: string } }).query.lines);
+      const lines = file.slice(-want);
+      return ok(200, { exists: true, size: file.join("\n").length, lines });
+    });
+    const reader = (await g.fetch("api/logs/stream?name=worker")).body!.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    const deadline = Date.now() + 1000;
+    while (polls < 5 && Date.now() < deadline) {
+      const next = await Promise.race([reader.read(), new Promise<null>((resolve) => setTimeout(() => resolve(null), 50))]);
+      if (next === null) continue;
+      if (next.done) break;
+      text += decoder.decode(next.value);
+    }
+    await reader.cancel();
+    const lines = text.split("\n\n").filter(Boolean).map((event) => (JSON.parse(event.split("data: ")[1]!) as { line: string }).line);
+    expect(polls).toBeGreaterThanOrEqual(5);
+    expect(lines.length).toBe(201);
+    expect(lines).toEqual(Array.from({ length: 201 }, (_, i) => `line ${i + 101}`));
   });
 
   test("reports a missing log once and a refusal as an error event", async () => {

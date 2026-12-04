@@ -52,7 +52,7 @@ describe.skipIf(!built)("dist/", () => {
       session: { controls: { registerSessionAction: ({ id }) => { actions.push(id); } } },
     });
     expect(hooks.sort()).toEqual(["after_tool_call", "before_prompt_build", "session_end"]);
-    expect(actions.sort()).toEqual(["sil.admin", "sil.get", "sil.post"]);
+    expect(actions.sort()).toEqual(["sil.admin", "sil.adminGet", "sil.get", "sil.post"]);
     const pages: { id: string; label: string }[] = [];
     const navs: { page: { id: string }; label: string }[] = [];
     const dispose = ui.activate({

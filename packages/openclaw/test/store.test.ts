@@ -70,6 +70,17 @@ describe("store reader", () => {
     expect([...readSessionEvents(open(), "s1")].map((e) => e["n"])).toEqual([0, 1, 3]);
   });
 
+  test("keeps the session header when the active branch leaves it out", () => {
+    // OpenClaw 2026.11.5 starts the active branch at seq 1; the header at seq 0
+    // is not listed, and it is the only event that carries the cwd.
+    const header = { type: "session", version: 4, id: "s1", cwd: "/work" };
+    const events = [header, ...[1, 2, 3].map((n) => ({ type: "message", n, message: { role: "user", content: `m${n}` } }))];
+    buildStore(file, [session({ events, active: [1, 3] })]);
+    const read = [...readSessionEvents(open(), "s1")];
+    expect(read[0]).toEqual(header);
+    expect(read.slice(1).map((e) => e["n"])).toEqual([1, 3]);
+  });
+
   test("reports a session with events", () => {
     buildStore(file, [session()]);
     expect(sessionSource(open(), "s1")).toEqual({ kind: "events" });

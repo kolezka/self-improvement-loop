@@ -149,5 +149,18 @@ export function* readSessionEvents(db: Database, sessionId: string): Generator<R
        JOIN transcript_events e ON e.session_id = a.session_id AND e.seq = a.event_seq
        WHERE a.session_id = ? ORDER BY a.active_position`
     : "SELECT seq, event_json, event_zstd FROM transcript_events WHERE session_id = ? ORDER BY seq";
+  if (hasActive) {
+    // OpenClaw 2026.11.5 leaves the session header (seq 0, the only event with
+    // the cwd) off the active branch, so read it separately.
+    const first = db
+      .query(`SELECT seq, event_json, event_zstd FROM transcript_events WHERE session_id = ?
+              AND seq NOT IN (SELECT event_seq FROM session_transcript_active_events WHERE session_id = ?)
+              ORDER BY seq LIMIT 1`)
+      .get(sessionId, sessionId) as EventRow | null;
+    if (first !== null && first.seq === 0) {
+      const header = decode(sessionId, first);
+      if (header["type"] === "session") yield header;
+    }
+  }
   for (const row of db.query(sql).iterate(sessionId) as IterableIterator<EventRow>) yield decode(sessionId, row);
 }

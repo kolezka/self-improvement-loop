@@ -164,32 +164,56 @@ its styles and the Control UI's styles do not mix.
 
 Every console request goes through `plugins.sessionAction` on the gateway,
 which checks the caller's scopes before the plugin forwards it to `sil web`.
-The plugin registers three actions:
+The plugin registers four actions:
 
 | Session action | Required scope | Carries |
 | --- | --- | --- |
 | `sil.get` | `operator.read` | ops whose tier is `read`, as GET with a query |
-| `sil.post` | `operator.write` | every other op except the three below, as POST JSON |
-| `sil.admin` | `operator.admin` | `config.set`, `llm.set`, `llm.use` |
+| `sil.post` | `operator.write` | every other op that is not installation-wide, as POST JSON |
+| `sil.adminGet` | `operator.admin` | installation-wide reads, as GET with a query |
+| `sil.admin` | `operator.admin` | installation-wide writes, as POST JSON |
 
 The plugin reads the tier of each op from `/api/ops` and refuses an op sent
 through the wrong action, so a read-only caller cannot reach a write by
-picking a different action. It also refuses any request whose `world` field,
-at any depth, names a world other than the plugin's `world`, and
-`worlds.list` returns only that world. A refused request never reaches
-`sil web`.
+picking a different action.
+
+Every op also has an entry in a world policy table (`OP_POLICY` in
+`apps/openclaw-plugin/src/contract.ts`); an op without one is refused:
+
+| Policy | Ops | Rule |
+| --- | --- | --- |
+| world | review, router, reflections, aliases, artifacts, curriculum, lessons browse/list/projects/context, console pages, `loop.run`, `llm.status`, `history.series`, `feedback.add` | `world` must be present and equal the plugin's `world` |
+| filtered | `worlds.list`, `config.get`, `queue.list` | forwarded, then the reply keeps only the plugin's world |
+| session | `queue.detail`, `queue.skip` | the session's queue entry must belong to the plugin's world; `queue.skip` checks it with `queue.detail` first |
+| lessonKey | `lessons.get`, `lessons.locate`, `lessons.history`, `lessons.receipt` | the world inside the encoded lesson key must match |
+| mutation | `lessons.capture`, `lessons.edit`, `lessons.setImportant`, `lessons.acknowledgeSource`, `lessons.purge` | the envelope's key and scope world must match |
+| installation | `health.*`, `logs.tail`, `worker.status`, `queue.clear`, `queue.unclear`, `config.set`, `llm.*` except `llm.status`, `lessons.store`, `console.bootstrap` | `operator.admin` only |
+
+Any `world` field, at any depth, that names another world is refused, and so
+are arguments nested more than 32 levels deep. A refused request never
+reaches `sil web`.
+
+Without `operator.admin` the console shows a gateway error where it needs an
+installation-wide op: the overview's health, the worker status, the live log,
+the models and worlds editors, clearing the queue and the curated lessons
+store.
+
+A write that times out after 180 seconds reports that sil web did not answer
+and that the write may have been applied. Check the state before retrying.
 
 With read access only, the console runs read-only and disables its write
 buttons. Accept still carries the reviewed state digest, so a proposal that
 changed since it was opened must be reviewed again.
 
 The live log tail polls `logs.tail` every two seconds instead of holding a
-stream open, because a session action returns one reply.
+stream open, because a session action returns one reply. Every poll asks for
+the same 2000 lines, so each tail overlaps the last; the first shows the last
+200.
 
-`config.get` returns the whole `config.yaml`, which lists every world on the
-host, to anyone with `operator.read`. It holds paths and settings, not keys
-(`llm.yaml` stores only the name of the environment variable that holds a
-key). Editing it needs `operator.admin`.
+`config.get` returns `config.yaml` to anyone with `operator.read`, with its
+`worlds` list cut down to the plugin's world. The other settings are
+installation-wide paths and settings, not keys. Editing it needs
+`operator.admin`.
 
 Screenshots of the console mounted in a Control UI stand-in, on a real local
 `sil web`:

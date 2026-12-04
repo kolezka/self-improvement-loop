@@ -7,11 +7,88 @@ export const PLUGIN_ID = "self-improvement-loop";
 export const API_PATH = "^api/[A-Za-z]+(?:/[A-Za-z]+)*$";
 const API_PATH_RE = new RegExp(API_PATH);
 
-/** Ops that rewrite installation-wide settings (config.yaml, llm.yaml). */
-export const ADMIN_OPS: ReadonlySet<string> = new Set(["config.set", "llm.set", "llm.use"]);
+/**
+ * How the gateway holds each op to its one world:
+ * - world: the arguments name `world`, and it must be the gateway's world.
+ * - filtered: a host-wide read whose reply is cut down to the gateway's world.
+ * - session: names a queue session, whose entry must belong to the gateway's world.
+ * - lessonKey: names a curated lesson by encoded key; the key's world must match.
+ * - mutation: a curation mutation envelope; its key and scope world must match.
+ * - installation: host-wide state or settings, operator.admin only.
+ * - meta: the op list itself.
+ */
+export type OpPolicy = "world" | "filtered" | "session" | "lessonKey" | "mutation" | "installation" | "meta";
+
+// Every op registered in packages/ops/src/index.ts. An op missing here is refused.
+export const OP_POLICY: Readonly<Record<string, OpPolicy>> = Object.freeze({
+  "ops": "meta",
+  "health.report": "installation",
+  "health.build": "installation",
+  "worlds.list": "filtered",
+  "config.get": "filtered",
+  "config.set": "installation",
+  "llm.get": "installation",
+  "llm.set": "installation",
+  "llm.status": "world",
+  "llm.use": "installation",
+  "queue.list": "filtered",
+  "queue.skip": "session",
+  "queue.clear": "installation",
+  "queue.unclear": "installation",
+  "history.series": "world",
+  "queue.detail": "session",
+  "worker.status": "installation",
+  "loop.run": "world",
+  "curriculum.plan": "world",
+  "curriculum.run": "world",
+  "reflections.list": "world",
+  "reflections.get": "world",
+  "reflections.count": "world",
+  "aliases.get": "world",
+  "aliases.set": "world",
+  "aliases.suggest": "world",
+  "review.queue": "world",
+  "review.detail": "world",
+  "review.diff": "world",
+  "skill.accept": "world",
+  "skill.reject": "world",
+  "router.rehome": "world",
+  "router.retire": "world",
+  "router.delete": "world",
+  "router.inventory": "world",
+  "artifacts.scorecards": "world",
+  "artifacts.rebuild": "world",
+  "feedback.add": "world",
+  "lessons.list": "world",
+  "logs.tail": "installation",
+  "review.revise": "world",
+  "artifacts.preview": "world",
+  "artifacts.verify": "world",
+  "artifacts.refine": "world",
+  "lessons.projects": "world",
+  "lessons.context": "world",
+  "lessons.browse": "world",
+  "lessons.get": "lessonKey",
+  "lessons.locate": "lessonKey",
+  "lessons.history": "lessonKey",
+  "lessons.receipt": "lessonKey",
+  "lessons.store": "installation",
+  "lessons.capture": "mutation",
+  "lessons.edit": "mutation",
+  "lessons.setImportant": "mutation",
+  "lessons.acknowledgeSource": "mutation",
+  "lessons.purge": "mutation",
+  "console.bootstrap": "installation",
+  "console.page": "world",
+  "console.proposalPage": "world",
+});
+
+export function policyFor(op: string): OpPolicy | undefined {
+  return Object.hasOwn(OP_POLICY, op) ? OP_POLICY[op] : undefined;
+}
 
 export type OpTier = "read" | "local" | "remote";
-export type ActionId = "sil.get" | "sil.post" | "sil.admin";
+export type ActionId = "sil.get" | "sil.post" | "sil.admin" | "sil.adminGet";
 export type Scope = "operator.read" | "operator.write" | "operator.admin";
 
 const path = { type: "string", pattern: API_PATH, maxLength: 128 };
@@ -31,8 +108,13 @@ export const ACTIONS: Record<ActionId, { scope: Scope; description: string; sche
   },
   "sil.admin": {
     scope: "operator.admin",
-    description: "Change sil's config.yaml or model settings.",
+    description: "Run one installation-wide sil web write op, such as config.yaml or model settings.",
     schema: { type: "object", additionalProperties: false, required: ["path", "body"], properties: { path, body } },
+  },
+  "sil.adminGet": {
+    scope: "operator.admin",
+    description: "Read one installation-wide sil web op, such as logs or health.",
+    schema: { type: "object", additionalProperties: false, required: ["path"], properties: { path, query } },
   },
 };
 
@@ -45,10 +127,17 @@ export function opForPath(apiPath: string): string {
   return apiPath.slice("api/".length).split("/").join(".");
 }
 
-/** The one action allowed to carry an op of this tier. */
+/** The one action allowed to carry an op of this tier. Installation-wide ops
+ * need operator.admin for reads and writes alike. */
 export function actionFor(op: string, tier: OpTier): ActionId {
-  if (tier === "read") return "sil.get";
-  return ADMIN_OPS.has(op) ? "sil.admin" : "sil.post";
+  const admin = policyFor(op) === "installation";
+  if (tier === "read") return admin ? "sil.adminGet" : "sil.get";
+  return admin ? "sil.admin" : "sil.post";
+}
+
+/** Whether an action sends its arguments as a GET query rather than a POST body. */
+export function isReadAction(id: ActionId): boolean {
+  return id === "sil.get" || id === "sil.adminGet";
 }
 
 /** What a proxied call returns: sil web's own status and raw body. */

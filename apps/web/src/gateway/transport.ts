@@ -3,7 +3,7 @@
 // which forwards it to sil web on the gateway host. The log stream has no
 // session-action equivalent, so it is rebuilt from `logs.tail` polls.
 
-import { ADMIN_OPS, type ActionId, isApiPath, opForPath, PLUGIN_ID, type ProxyReply } from "../../../openclaw-plugin/src/contract.ts";
+import { type ActionId, actionFor, isApiPath, opForPath, PLUGIN_ID, type ProxyReply } from "../../../openclaw-plugin/src/contract.ts";
 
 /** Resolves the console's relative API paths; never fetched. */
 export const GATEWAY_BASE = "http://sil.gateway.invalid/";
@@ -11,6 +11,8 @@ export const GATEWAY_BASE = "http://sil.gateway.invalid/";
 export type GatewayRequest = (method: string, params: Record<string, unknown>) => Promise<unknown>;
 
 const LOG_POLL_MS = 2000;
+// Every poll asks for the same window, so consecutive tails overlap and
+// newLines can find where the last one ended. Only the first shows fewer.
 const LOG_LINES = 2000;
 const INITIAL_LINES = 200;
 
@@ -96,8 +98,8 @@ function logStream(request: GatewayRequest, name: string, signal: AbortSignal | 
       let size = -1;
       let missingSent = false;
       let errorSent = false;
-      const poll = async (first: boolean) => {
-        const res = await invoke(request, "sil.get", { path: "api/logs/tail", query: { name, lines: String(first ? INITIAL_LINES : LOG_LINES) } });
+      const poll = async () => {
+        const res = await invoke(request, actionFor("logs.tail", "read"), { path: "api/logs/tail", query: { name, lines: String(LOG_LINES) } });
         if (closed) return;
         const text = await res.text();
         if (!res.ok) {
@@ -117,7 +119,7 @@ function logStream(request: GatewayRequest, name: string, signal: AbortSignal | 
         }
         missingSent = false;
         if (prev === null) {
-          for (const line of tail.lines) send("line", { line });
+          for (const line of tail.lines.slice(-INITIAL_LINES)) send("line", { line });
         } else if (tail.size < size) {
           send("reset", {});
           for (const line of tail.lines) send("line", { line });
@@ -127,16 +129,16 @@ function logStream(request: GatewayRequest, name: string, signal: AbortSignal | 
         prev = tail.lines;
         size = tail.size;
       };
-      const loop = async (first: boolean) => {
+      const loop = async () => {
         try {
-          await poll(first);
+          await poll();
         } catch (err) {
           if (!errorSent) send("error", { detail: err instanceof Error ? err.message : String(err) });
           errorSent = true;
         }
-        if (!closed) timer = setTimeout(() => void loop(false), pollMs);
+        if (!closed) timer = setTimeout(() => void loop(), pollMs);
       };
-      void loop(true);
+      void loop();
     },
     cancel() {
       closed = true;
@@ -155,8 +157,9 @@ export function createGatewayFetch(request: GatewayRequest, opts: { logPollMs?: 
       if (method !== "GET") return json(405, { detail: "method not allowed" });
       return logStream(request, url.searchParams.get("name") ?? "", signal, opts.logPollMs ?? LOG_POLL_MS);
     }
+    const op = opForPath(path);
     if (method === "GET" || method === "HEAD") {
-      return invoke(request, "sil.get", { path, query: Object.fromEntries(url.searchParams) }, signal);
+      return invoke(request, actionFor(op, "read"), { path, query: Object.fromEntries(url.searchParams) }, signal);
     }
     if (method !== "POST") return json(405, { detail: "method not allowed" });
     let parsed: unknown;
@@ -165,8 +168,7 @@ export function createGatewayFetch(request: GatewayRequest, opts: { logPollMs?: 
     } catch {
       return json(400, { detail: "request body is not JSON" });
     }
-    const op = opForPath(path);
-    return invoke(request, ADMIN_OPS.has(op) ? "sil.admin" : "sil.post", { path, body: parsed }, signal);
+    return invoke(request, actionFor(op, "local"), { path, body: parsed }, signal);
   };
   return gatewayFetch as typeof fetch;
 }

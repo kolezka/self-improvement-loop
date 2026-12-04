@@ -20,7 +20,8 @@ let opsMeta: Map<string, OpMeta> | null = null;
 /** Headers every /api request needs; the server guard refuses anything else. */
 export function authHeaders(): Record<string, string> {
   // A pane's onMount can run before App's, which is where captureToken lives.
-  if (!token) captureToken();
+  // In the gateway the plugin holds the token; the page is the host's.
+  if (!token && !runtime.gateway) captureToken();
   return { "X-SIL-Local": "1", "X-SIL-Token": token };
 }
 
@@ -38,8 +39,10 @@ export function tokenFromFragment(fragment: string): string {
 
 /** Reads the token from the URL fragment on first load, or from
  * sessionStorage on a reload. Strips the fragment from the visible URL so
- * the token never lingers in browser history. */
+ * the token never lingers in browser history. Inside the gateway the URL,
+ * storage and history are the Control UI's, so it touches none of them. */
 export function captureToken(): string {
+  if (runtime.gateway) return "";
   const fromHash = tokenFromFragment(window.location.hash);
   if (fromHash) {
     token = fromHash;
@@ -76,6 +79,7 @@ export function reloadForBuild(build: string | null): void {
 /** Take the cache-busting param back out of the visible URL, so a copied link
  * is the plain one again. */
 export function dropReloadParam(): void {
+  if (runtime.gateway) return;
   const url = new URL(window.location.href);
   if (!url.searchParams.has(RELOAD_PARAM)) return;
   url.searchParams.delete(RELOAD_PARAM);

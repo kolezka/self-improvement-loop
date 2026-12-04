@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { listOps } from "@sil/ops";
+import * as contract from "../src/contract.ts";
 import { createPlugin, type PluginApi } from "../src/index.ts";
 
 type SessionAction = Parameters<NonNullable<PluginApi["registerSessionAction"]>>[0];
@@ -18,10 +20,10 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function register(webPort: number, version: "nested" | "top-level" = "nested", file: string | null = tokenFile) {
+function register(webPort: number, version: "nested" | "top-level" = "nested", file: string | null = tokenFile, fetchImpl?: typeof fetch) {
   const actions = new Map<string, SessionAction>();
   const registerSessionAction = (action: SessionAction) => { actions.set(action.id, action); };
-  createPlugin({ configFile: join(dir, "sil-config.json") }).register({
+  createPlugin({ configFile: join(dir, "sil-config.json"), ...(fetchImpl ? { fetch: fetchImpl } : {}) }).register({
     pluginConfig: { world: "demo", webPort, ...(file === null ? {} : { tokenFile: file }) },
     on() {},
     ...(version === "nested" ? { session: { controls: { registerSessionAction } } } : { registerSessionAction }),
@@ -35,6 +37,16 @@ const OPS = [
   { name: "skill.accept", tier: "remote" },
   { name: "router.retire", tier: "local" },
   { name: "llm.use", tier: "local" },
+  { name: "queue.list", tier: "read" },
+  { name: "queue.detail", tier: "read" },
+  { name: "queue.skip", tier: "local" },
+  { name: "queue.clear", tier: "local" },
+  { name: "logs.tail", tier: "read" },
+  { name: "health.report", tier: "read" },
+  { name: "config.get", tier: "read" },
+  { name: "lessons.get", tier: "read" },
+  { name: "lessons.capture", tier: "local" },
+  { name: "mystery.op", tier: "read" },
 ];
 
 interface Seen { method: string; path: string; query: Record<string, string>; local: string | null; token: string | null; contentType: string | null; body: unknown }
@@ -63,19 +75,21 @@ function upstream(reply?: (seen: Seen) => Response) {
 }
 
 async function call(actions: Map<string, SessionAction>, id: string, payload: unknown) {
+  expect(actions.has(id)).toBe(true);
   return actions.get(id)!.handler({ payload }) as Promise<{ ok: boolean; result?: { status: number; body: string }; error?: string }>;
 }
 
-test("registers three proxy actions with read, write and admin scopes", () => {
+test("registers four proxy actions with read, write and admin scopes", () => {
   const actions = register(8768);
-  expect([...actions.keys()].sort()).toEqual(["sil.admin", "sil.get", "sil.post"]);
+  expect([...actions.keys()].sort()).toEqual(["sil.admin", "sil.adminGet", "sil.get", "sil.post"]);
+  expect(actions.get("sil.adminGet")!.requiredScopes).toEqual(["operator.admin"]);
   expect(actions.get("sil.get")!.requiredScopes).toEqual(["operator.read"]);
   expect(actions.get("sil.post")!.requiredScopes).toEqual(["operator.write"]);
   expect(actions.get("sil.admin")!.requiredScopes).toEqual(["operator.admin"]);
 });
 
 test("registers the same actions on the older top-level API", () => {
-  expect([...register(8768, "top-level").keys()].sort()).toEqual(["sil.admin", "sil.get", "sil.post"]);
+  expect([...register(8768, "top-level").keys()].sort()).toEqual(["sil.admin", "sil.adminGet", "sil.get", "sil.post"]);
 });
 
 test("sil.get forwards a read op as GET with the query and the local token", async () => {
@@ -149,10 +163,148 @@ test.each([
     return Response.json(OPS);
   } });
   try {
-    const result = await call(register(server.port!, "nested", file()), "sil.get", { path: "api/review/queue", query: {} });
+    const result = await call(register(server.port!, "nested", file()), "sil.get", { path: "api/review/queue", query: { world: "demo" } });
     expect(requests).toBe(0);
     expect(result).toEqual({ ok: false, error });
   } finally {
     await server.stop(true);
   }
+});
+
+// World boundary: every op is held to the gateway's one world, or to operator.admin.
+
+const lessonKey = (world: string) => Buffer.from(JSON.stringify([world, "capture", "lesson-1"])).toString("base64url");
+
+function deep(levels: number, leaf: Record<string, unknown>): Record<string, unknown> {
+  let value = leaf;
+  for (let i = 0; i < levels; i++) value = { inner: value };
+  return value;
+}
+
+function envelope(keyWorld: string | null, scopeWorld: string | null) {
+  const mutation: Record<string, unknown> = { requestId: "r1", change: { kind: "capture" } };
+  if (keyWorld !== null) mutation["key"] = { world: keyWorld, kind: "capture", id: "lesson-1" };
+  if (scopeWorld !== null) mutation["scope"] = { world: scopeWorld, project: { kind: "world" } };
+  return { version: 1, requestId: "r1", mutation: { op: "lessons.capture", args: { v: 1, mutation, precondition: {}, projectRoot: null }, confirmed: false } };
+}
+
+test("every op in the real registry has a world policy", () => {
+  const policy = ((contract as Record<string, unknown>)["OP_POLICY"] ?? {}) as Record<string, unknown>;
+  const missing = [...listOps().map((op) => op.name), "ops"].filter((name) => !Object.hasOwn(policy, name));
+  expect(missing).toEqual([]);
+});
+
+test.each([
+  ["a world op without a world", "sil.get", { path: "api/review/queue", query: {} }, 'review.queue must name world "demo"'],
+  ["a world write without a world", "sil.post", { path: "api/router/retire", body: { pattern: "p" } }, 'router.retire must name world "demo"'],
+  ["an op the policy table does not list", "sil.get", { path: "api/mystery/op", query: {} }, "mystery.op has no world policy in this gateway"],
+  ["a world key nested past the depth limit", "sil.post", { path: "api/router/retire", body: { world: "demo", pattern: "p", deep: deep(40, { world: "other" }) } }, "arguments are nested too deeply"],
+  ["logs.tail through sil.get", "sil.get", { path: "api/logs/tail", query: { name: "worker" } }, "logs.tail must go through sil.adminGet, not sil.get"],
+  ["health.report through sil.get", "sil.get", { path: "api/health/report", query: {} }, "health.report must go through sil.adminGet, not sil.get"],
+  ["queue.clear through sil.post", "sil.post", { path: "api/queue/clear", body: { bucket: "done" } }, "queue.clear must go through sil.admin, not sil.post"],
+  ["a lesson key from another world", "sil.get", { path: "api/lessons/get", query: { key: lessonKey("other"), project: "world", binding: "x" } }, 'this gateway serves world "demo", not the lesson key\'s world'],
+  ["a malformed lesson key", "sil.get", { path: "api/lessons/get", query: { key: "not-a-key", project: "world", binding: "x" } }, "lessons.get needs a valid lesson key"],
+  ["a curation mutation without its world", "sil.post", { path: "api/lessons/capture", body: envelope(null, null) }, 'lessons.capture must name world "demo" in its key and scope'],
+])("refuses %s without forwarding it", async (_scenario, id, payload, error) => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream();
+  try {
+    expect(await call(register(up.port), id, payload)).toEqual({ ok: false, error });
+    expect(up.seen).toEqual([]);
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test("installation reads go through sil.adminGet as GET", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream(() => Response.json({ exists: true, size: 1, lines: ["x"] }));
+  try {
+    const actions = register(up.port);
+    expect(actions.get("sil.adminGet")?.requiredScopes).toEqual(["operator.admin"]);
+    const result = await call(actions, "sil.adminGet", { path: "api/logs/tail", query: { name: "worker", lines: "200" } });
+    expect(result.ok).toBe(true);
+    expect(up.seen.map((s) => [s.method, s.path, s.query])).toEqual([["GET", "/api/logs/tail", { name: "worker", lines: "200" }]]);
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test("own-world lesson keys and curation mutations are forwarded", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream(() => Response.json({}));
+  try {
+    const actions = register(up.port);
+    expect((await call(actions, "sil.get", { path: "api/lessons/get", query: { key: lessonKey("demo"), project: "world", binding: "x" } })).ok).toBe(true);
+    expect((await call(actions, "sil.post", { path: "api/lessons/capture", body: envelope("demo", "demo") })).ok).toBe(true);
+    expect(up.seen.map((s) => s.path)).toEqual(["/api/lessons/get", "/api/lessons/capture"]);
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test("queue.list and config.get show only this gateway's world", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream((seen) => seen.path === "/api/queue/list"
+    ? Response.json({
+        pending: [{ session_id: "a", world: "demo" }, { session_id: "b", world: "other" }],
+        done: [{ session_id: "c", world: "other" }],
+        failed: [{ session_id: "d", world: "demo" }],
+        hidden: { done: 0, failed: 0 },
+        cleared: { done: null, failed: null },
+      })
+    : Response.json({ hook: {}, worlds: [{ name: "other" }, { name: "demo" }] }));
+  try {
+    const actions = register(up.port);
+    const queue = JSON.parse((await call(actions, "sil.get", { path: "api/queue/list", query: {} })).result!.body);
+    expect(queue.pending).toEqual([{ session_id: "a", world: "demo" }]);
+    expect(queue.done).toEqual([]);
+    expect(queue.failed).toEqual([{ session_id: "d", world: "demo" }]);
+    const config = JSON.parse((await call(actions, "sil.get", { path: "api/config/get", query: {} })).result!.body);
+    expect(config).toEqual({ hook: {}, worlds: [{ name: "demo" }] });
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test("queue.detail refuses a session from another world", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream((seen) => Response.json({ bucket: "pending", entry: { session_id: seen.query["session_id"], world: seen.query["session_id"] === "mine" ? "demo" : "other" } }));
+  try {
+    const actions = register(up.port);
+    expect(await call(actions, "sil.get", { path: "api/queue/detail", query: { session_id: "theirs" } })).toEqual({ ok: false, error: 'session "theirs" belongs to another world' });
+    const own = await call(actions, "sil.get", { path: "api/queue/detail", query: { session_id: "mine" } });
+    expect(JSON.parse(own.result!.body).entry.world).toBe("demo");
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test("queue.skip checks the session's world before skipping it", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream((seen) => seen.path === "/api/queue/detail"
+    ? Response.json({ bucket: "pending", entry: { session_id: seen.query["session_id"], world: seen.query["session_id"] === "mine" ? "demo" : "other" } })
+    : Response.json({ skipped: true }));
+  try {
+    const actions = register(up.port);
+    expect(await call(actions, "sil.post", { path: "api/queue/skip", body: { session_id: "theirs" } })).toEqual({ ok: false, error: 'session "theirs" belongs to another world' });
+    expect(up.seen.map((s) => [s.method, s.path])).toEqual([["GET", "/api/queue/detail"]]);
+    expect((await call(actions, "sil.post", { path: "api/queue/skip", body: { session_id: "mine" } })).ok).toBe(true);
+    expect(up.seen.map((s) => [s.method, s.path])).toEqual([["GET", "/api/queue/detail"], ["GET", "/api/queue/detail"], ["POST", "/api/queue/skip"]]);
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test("a write that times out reports an unknown outcome, not an unreachable server", async () => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const fetchImpl = (async (input: URL | RequestInfo) => {
+    if (new URL(String(input)).pathname === "/api/ops") return Response.json(OPS);
+    throw new DOMException("The operation timed out.", "TimeoutError");
+  }) as typeof fetch;
+  const result = await call(register(8768, "nested", tokenFile, fetchImpl), "sil.post", { path: "api/router/retire", body: { world: "demo", pattern: "p", confirm: true } });
+  expect(result.ok).toBe(false);
+  expect(result.error).toContain("did not answer");
+  expect(result.error).toContain("may have been applied");
+  expect(result.error).not.toContain("unreachable");
 });

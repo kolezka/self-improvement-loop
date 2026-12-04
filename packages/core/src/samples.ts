@@ -12,6 +12,8 @@
 // at times (`curl -H "Authorization: Bearer ..."`, `export GH_TOKEN=...`);
 // the feature does not exist without it, so it is kept and the usual
 // credential shapes are blanked before the write.
+import { redactSecrets } from "./redact.ts";
+
 export const SAMPLED_INPUT_KEYS = ["command", "file_path"] as const;
 export const SAMPLE_VALUE_MAX_CHARS = 500;
 export const SAMPLES_KEEP_LINES = 2000;
@@ -25,7 +27,7 @@ const CREDENTIAL_RE =
   /((?:authorization:\s*(?:(?:bearer|basic|token)\s+)?|bearer\s+|(?:token|api[_-]?key|password|passwd|secret)=)['"]?)[^\s'"]+/gi;
 
 export function redactCredentials(text: string): string {
-  return text.replace(CREDENTIAL_RE, "$1<redacted>");
+  return redactSecrets(text.replace(CREDENTIAL_RE, "$1<redacted>"));
 }
 
 export interface PayloadSample {

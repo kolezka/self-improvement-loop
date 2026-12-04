@@ -1,6 +1,6 @@
 {
   "name": "@sil/core",
-  "version": "1.7.5",
+  "version": "1.7.6",
   "private": true,
   "type": "module",
   "exports": {
@@ -25,6 +25,7 @@
     "./curation-client": "./src/curation-client.ts",
     "./repo-root": "./src/repo-root.ts",
     "./sensitive-text": "./src/sensitive-text.ts",
+    "./redact": "./src/redact.ts",
     "./control-protocol": "./src/control-protocol.ts",
     "./control-mutation": "./src/control-mutation.ts",
     "./lesson-curation-wire": "./src/lesson-curation-wire.ts"

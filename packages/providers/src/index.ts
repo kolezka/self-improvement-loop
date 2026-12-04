@@ -5,6 +5,7 @@
 
 import { activeEndpoint, apiKey, endpointFor, loadLlm, ProviderError, ProviderTimeout, resolveRole, ROLES } from "@sil/core";
 import type { Endpoint, LlmConfig, Role, World } from "@sil/core";
+import { redactSecrets, redactSecretsDeep } from "@sil/core/redact";
 
 export interface ChatMessage { role: "system" | "user" | "assistant"; content: string }
 export interface ChatOptions { world: World; llm?: LlmConfig; jsonMode?: boolean; maxTokens?: number }
@@ -40,7 +41,14 @@ export const spawnSyncImpl: { run: SpawnSyncFn } = {
   run: (cmd, opts) => Bun.spawnSync(cmd, { ...opts, stdout: "pipe", stderr: "pipe" }),
 };
 
-export const chat: ChatFn = async (role, messages, opts) => {
+// Every prompt leaves the machine through `chat`, `decide` or `decideChoice`,
+// so credentials in evidence are blanked here and no builder can skip it.
+function redactMessages(messages: ChatMessage[]): ChatMessage[] {
+  return messages.map((m) => ({ ...m, content: redactSecrets(m.content) }));
+}
+
+export const chat: ChatFn = async (role, rawMessages, opts) => {
+  const messages = redactMessages(rawMessages);
   const llm = opts.llm ?? loadLlm(opts.world);
   // Resolved per call, so the critic can sit on claude-cli while the drafter
   // and judge stay on LiteLLM. Enforces locality, raises on misconfig.
@@ -119,7 +127,9 @@ export function systemOneEndpoint(role: Role, world: World, llm?: LlmConfig): En
 /** P(true) per question, in one call. Questions share the state and are
  * answered independently, so a question that depends on another's answer needs
  * a second call. Every requested key is present in the reply or this raises. */
-export const decide: DecideFn = async (role, state, questions, opts) => {
+export const decide: DecideFn = async (role, rawState, rawQuestions, opts) => {
+  const state = redactSecrets(rawState);
+  const questions = redactSecretsDeep(rawQuestions);
   const llm = opts.llm ?? loadLlm(opts.world);
   const { endpoint, model } = resolveRole(llm, role, opts.world);
   if (endpoint.kind !== "system-one") {
@@ -138,7 +148,9 @@ export const decide: DecideFn = async (role, state, questions, opts) => {
  * `decide`: the role must resolve to a system-one endpoint, and locality is
  * enforced by `resolveRole`. Every requested key is present in the reply or
  * this raises, and a pick outside the question's own options raises too. */
-export const decideChoice: DecideChoiceFn = async (role, state, questions, opts) => {
+export const decideChoice: DecideChoiceFn = async (role, rawState, rawQuestions, opts) => {
+  const state = redactSecretsDeep(rawState);
+  const questions = redactSecretsDeep(rawQuestions);
   const llm = opts.llm ?? loadLlm(opts.world);
   const { endpoint, model } = resolveRole(llm, role, opts.world);
   if (endpoint.kind !== "system-one") {

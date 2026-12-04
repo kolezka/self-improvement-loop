@@ -75,8 +75,10 @@ export function appendUsage(event: UsageEvent): void {
 }
 
 /** One line per critic run that finished, recorded or not. The worker calls
- * this exactly once, where a critic outcome is finalised, and never for a
- * session skipped before the critic ran: see worker/src/index.ts. */
+ * this once per run, where a critic outcome is finalised, or later for a run
+ * whose reflection was written but whose record was lost to a crash
+ * (completeInterruptedReflection), and never for a session skipped before the
+ * critic ran: see worker/src/index.ts. */
 export function recordReflectRun(event: ReflectRunEvent): void {
   appendRecord("reflect_runs", event);
 }

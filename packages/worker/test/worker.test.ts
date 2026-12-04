@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { AliasSemanticConfig, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
 import { closeState, openState, readRecords } from "@sil/statedb";
-import { listQueue, loadEntry, writeEntry } from "@sil/store";
+import { entryPath, listQueue, loadEntry, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
 import {
   ABANDONED_AFTER_DAYS,
@@ -276,6 +276,64 @@ describe("runOnce entry whose session already has a reflection", () => {
     expect(summary.skipped).toEqual(["sess-twice"]);
     expect(loadEntry("pending", "sess-twice")).toBeNull();
     expect(loadEntry("done", "sess-twice")!.result).toContain("already");
+  });
+
+  // Regression: the reflection file is written before its feedback lines, its
+  // inbox lesson and the reflect run. A crash in between used to end as "done"
+  // on the next pass with all three lost for good.
+  test("completes an interrupted reflection once, and a finished duplicate adds nothing", async () => {
+    prepareEnv();
+    const richChat = async (): Promise<string> =>
+      JSON.stringify({
+        ...JSON.parse(goodAnswer()),
+        lesson_short: "check the thing first",
+        artifacts_used: ["skill:foo", "skill:bar"],
+        artifacts_helpful: ["skill:foo"],
+        artifacts_misfired: [{ ref: "skill:bar", reason: "fired on the wrong file" }],
+        rules_relevant: ["verify-first"],
+      });
+    const entry = writePending("sess-cut", { ended: true });
+    await runOnce(cfg(), { reflect: true, curriculum: false, chat: richChat });
+
+    const strip = (rows: Record<string, unknown>[]) => rows.map(({ ts: _ts, ...rest }) => rest);
+    const snapshot = () => ({
+      critic: strip(readRecords("critic", "tolerant").records),
+      runs: strip(readRecords("reflect_runs", "tolerant").records),
+      inbox: readdirSync(paths.inboxDir("default")).filter((n) => n.endsWith(".json")),
+      reflections: readdirSync(paths.reflectionsDir("default")).filter((n) => n.endsWith(".md")),
+    });
+    const normal = snapshot();
+    expect(normal.critic).toHaveLength(5);
+    expect(normal.runs).toHaveLength(1);
+    expect(normal.inbox).toHaveLength(1);
+    expect(normal.reflections).toHaveLength(1);
+
+    // The crash: the reflection is on disk, nothing written after it is.
+    closeState();
+    const db = openState();
+    db.run("DELETE FROM log_records WHERE stream IN ('critic', 'reflect_runs')");
+    closeState();
+    rmSync(join(paths.inboxDir("default"), normal.inbox[0]!));
+    rmSync(entryPath("done", "sess-cut"), { force: true });
+    writeEntry("pending", entry);
+
+    let chatCalls = 0;
+    const countingChat = async (): Promise<string> => {
+      chatCalls += 1;
+      return richChat();
+    };
+    const completed = await runOnce(cfg(), { reflect: true, curriculum: false, chat: countingChat });
+    expect(chatCalls).toBe(0);
+    expect(completed.skipped).toEqual(["sess-cut"]);
+    expect(snapshot()).toEqual(normal);
+    expect(loadEntry("done", "sess-cut")!.result).toContain("replayed 5 feedback line(s)");
+
+    // A finished duplicate: everything is on record, nothing is written again.
+    writeEntry("pending", entry);
+    await runOnce(cfg(), { reflect: true, curriculum: false, chat: countingChat });
+    expect(chatCalls).toBe(0);
+    expect(snapshot()).toEqual(normal);
+    expect(loadEntry("done", "sess-cut")!.result).toBe("done: a reflection for this session already exists");
   });
 
   // `claude --resume` keeps the session id and appends to the same transcript,

@@ -2,6 +2,7 @@
 // pack for the critic. Pure apart from the git subprocess calls in evidencePack.
 
 import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { redactSecrets, redactSecretsDeep } from "@sil/core/redact";
 import { adaptOpenclawRecords, isOpenclawRecord } from "./openclaw.ts";
 
 export { adaptOpenclawRecords, isOpenclawRecord } from "./openclaw.ts";
@@ -259,7 +260,11 @@ export function evidencePack(transcriptPath: string, cwd: string, opts: Evidence
   const errors: string[] = [];
   const counts = { tool_uses: 0, turns: 0, user_prompts: 0, attachments: 0 };
 
-  for (const rec of iterEvidenceRecords(transcriptPath)) {
+  for (const raw of iterEvidenceRecords(transcriptPath)) {
+    // Blank credentials before any field is cut to length below: a cut through
+    // a token leaves a prefix the shape matchers in providers.chat no longer
+    // recognise, and that prefix would reach the model.
+    const rec = redactSecretsDeep(raw);
     const rtype = rec["type"];
     if (typeof rtype === "string" && NOISE_TYPES.has(rtype)) continue;
     if (sessionId === null && rec["sessionId"]) sessionId = String(rec["sessionId"]);
@@ -372,7 +377,7 @@ function gitInfo(cwd: string, headAtStart: string | null): EvidencePack["git"] {
     if (line.trim()) names.add(line.trim());
   }
 
-  info.diff_excerpt = diffs.filter((d) => d).join("\n").slice(0, 6000);
+  info.diff_excerpt = redactSecrets(diffs.filter((d) => d).join("\n")).slice(0, 6000);
   info.diff_stat = stats.filter((s) => s).join("\n").trim();
   info.files_changed = [...names].sort();
   return info;

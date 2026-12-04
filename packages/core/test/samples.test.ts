@@ -4,6 +4,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { SAMPLE_VALUE_MAX_CHARS, redactCredentials, sampleRecord } from "../src/samples.ts";
+import { FAKE } from "./secret-fixtures.ts";
 
 describe("sampleRecord", () => {
   test("returns null when tool_name is missing or empty", () => {
@@ -81,6 +82,12 @@ describe("redactCredentials", () => {
     // The scheme word is still optional, with or without a space after the colon.
     expect(redactCredentials("Authorization:Bearer abc")).toBe("Authorization:Bearer <redacted>");
     expect(redactCredentials("Authorization: abc")).toBe("Authorization: <redacted>");
+  });
+
+  test("blanks vendor tokens and PEM blocks a command can carry", () => {
+    const text = `gh api -H "x: ${FAKE.ghp}" && echo ${FAKE.akia} && aws_secret_access_key=${FAKE.awsSecret}`;
+    const out = redactCredentials(text);
+    for (const v of [FAKE.ghp, FAKE.akia, FAKE.awsSecret]) expect(out).not.toContain(v);
   });
 
   test("is stable across calls despite the global regex flag", () => {

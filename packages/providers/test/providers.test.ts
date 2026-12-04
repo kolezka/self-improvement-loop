@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { ConfigError, LocalityViolation, ModelNotConfigured, ProviderError, ProviderTimeout } from "@sil/core";
 import type { Endpoint, LlmConfig, World } from "@sil/core";
+import { ALL_FAKE_VALUES, FAKE, SECRET_BLOB } from "../../core/test/secret-fixtures.ts";
 import { chat, decide, decideChoice, spawnSyncImpl, status, systemOneEndpoint, type ChoiceQuestion, type NoulQuestion, type SpawnSyncResult } from "../src/index.ts";
 
 const originalFetch = globalThis.fetch;
@@ -1004,5 +1005,74 @@ describe("system-one kind", () => {
 
       await expect(runChoice()).rejects.toBeInstanceOf(ProviderTimeout);
     });
+  });
+});
+
+// --- credential redaction at the transport ------------------------------------
+
+describe("every transport blanks credentials before they leave", () => {
+  const originalRun = spawnSyncImpl.run;
+  afterEach(() => {
+    spawnSyncImpl.run = originalRun;
+  });
+
+  const messages = [
+    { role: "system" as const, content: "sys" },
+    { role: "user" as const, content: `evidence:\n${SECRET_BLOB}` },
+  ];
+
+  test("openai chat request body", async () => {
+    const bodies: string[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return fakeResponse({ choices: [{ message: { content: "ok" } }] });
+    }) as typeof fetch;
+    const llm = llmConfig({ endpoints: [endpoint({ base_url: "http://llm.invalid" })], active: "e1", models: { critic: "m" } });
+
+    await chat("critic", messages, { world: world(), llm });
+
+    for (const v of ALL_FAKE_VALUES) expect(bodies[0]!).not.toContain(v);
+    expect(bodies[0]!).toContain("LITELLM_API_KEY=<redacted>");
+    // The caller's array is not mutated.
+    expect(messages[1]!.content).toContain(FAKE.litellm);
+  });
+
+  test("claude-cli stdin", async () => {
+    const stdins: string[] = [];
+    spawnSyncImpl.run = (_cmd, opts) => {
+      stdins.push(opts.stdin ? opts.stdin.toString("utf8") : "");
+      return { success: true, exitCode: 0, stdout: Buffer.from(JSON.stringify({ result: "ok" })), stderr: Buffer.from("") };
+    };
+    const llm = llmConfig({ endpoints: [endpoint({ name: "cli", kind: "claude-cli" })], active: "cli", models: { critic: "opus" } });
+
+    await chat("critic", messages, { world: world(), llm });
+
+    expect(stdins.length).toBe(1);
+    for (const v of ALL_FAKE_VALUES) expect(stdins[0]!).not.toContain(v);
+  });
+
+  test("system-one decide and decideChoice request bodies", async () => {
+    const bodies: string[] = [];
+    let reply: unknown = { answers: { q1: { type: "noul", noul: 0.5 } } };
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return fakeResponse(reply);
+    }) as typeof fetch;
+    const ep = endpoint({ name: "jev", kind: "system-one", base_url: "http://localhost:5000", models: { judge: "jev-1" } });
+    const llm = llmConfig({ endpoints: [ep], active: "jev" });
+
+    await decide("judge", `state ${SECRET_BLOB}`, { q1: { instructions: `is ${FAKE.ghp} live?` } }, { world: world(), llm });
+    reply = { answers: { q1: { type: "choice", choice: "a" } } };
+    await decideChoice(
+      "judge",
+      { reflections: [SECRET_BLOB] },
+      { q1: { instructions: `pick ${FAKE.jwt}`, criteria: { a: `has ${FAKE.akia}`, b: "none" } } },
+      { world: world(), llm },
+    );
+
+    expect(bodies.length).toBe(2);
+    for (const body of bodies) for (const v of ALL_FAKE_VALUES) expect(body).not.toContain(v);
+    // Option keys are not touched, so the answer still validates.
+    expect(JSON.parse(bodies[1]!).questions.q1.criteria.b).toBe("none");
   });
 });

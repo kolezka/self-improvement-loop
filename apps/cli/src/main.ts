@@ -24,6 +24,7 @@ import { cmdLlmList, cmdLlmSetModel, cmdLlmUse } from "./commands/llm.ts";
 import { cmdLogs } from "./commands/logs.ts";
 import { cmdOps } from "./commands/ops.ts";
 import { cmdOpenclawEnqueue, cmdOpenclawInstall, cmdOpenclawScan, cmdOpenclawStatus, cmdOpenclawSync } from "./commands/openclaw.ts";
+import { cmdOpenclawDeliver, cmdOpenclawDelivered, cmdOpenclawUsage } from "./commands/openclaw.ts";
 import { cmdQueueRequeue } from "./commands/queue.ts";
 import { cmdReflect } from "./commands/reflect.ts";
 import { cmdReflectionsList, cmdReflectionsShow } from "./commands/reflections.ts";
@@ -314,6 +315,26 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .command("status")
     .option("--json")
     .action(wire((opts) => cmdOpenclawStatus(opts)));
+
+  openclaw
+    .command("deliver")
+    .description("write the plugin's rules and lessons cache")
+    .requiredOption("--world <name>")
+    .action(wire((opts) => cmdOpenclawDeliver(opts)));
+  openclaw
+    .command("delivered")
+    .description("count a plugin delivery once per OpenClaw session")
+    .requiredOption("--world <name>")
+    .requiredOption("--session <id>")
+    .requiredOption("--lessons <a,b>")
+    .action(wire((opts) => cmdOpenclawDelivered(opts)));
+  openclaw
+    .command("usage")
+    .description("record an OpenClaw skill read")
+    .requiredOption("--world <name>")
+    .requiredOption("--session <id>")
+    .requiredOption("--skill <name>")
+    .action(wire((opts) => cmdOpenclawUsage(opts)));
 
   const codex = program.command("codex").description("let a Codex agent operate the loop");
   codex

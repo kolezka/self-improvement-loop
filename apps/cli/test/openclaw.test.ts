@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { closeState, readRecords } from "@sil/statedb";
+import { listLessons, putLesson } from "@sil/store";
 import { run } from "../src/main.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..");
@@ -31,6 +33,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closeState();
   console.log = realLog;
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
@@ -131,7 +134,57 @@ describe("sil openclaw scan and enqueue", () => {
   });
 });
 
+describe("sil openclaw delivery verbs", () => {
+  test("deliver writes a cache without requiring a local OpenClaw install", async () => {
+    expect(await run(["init"])).toBe(0);
+    expect(await run(["openclaw", "deliver", "--world", "default"])).toBe(0);
+    const path = join(tmp, "sil_state_dir", "openclaw", "delivery-default.json");
+    expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ version: 1, world: "default" });
+  });
+
+  test("delivered counts CSV lesson ids once per session", async () => {
+    expect(await run(["init"])).toBe(0);
+    for (const id of ["one", "two"]) {
+      putLesson({ id, world: "default", pattern: "check-output", text: id, created: "2026-10-01T00:00:00Z", deliveries: 0, reflection_id: null, repo: null });
+    }
+    const args = ["openclaw", "delivered", "--world", "default", "--session", "s1", "--lessons", "one,two"];
+    expect(await run(args)).toBe(0);
+    expect(await run(args)).toBe(0);
+    expect(listLessons("default").map(({ deliveries }) => deliveries)).toEqual([1, 1]);
+  });
+
+  test("usage records a skill event through loop state", async () => {
+    expect(await run(["init"])).toBe(0);
+    expect(await run(["openclaw", "usage", "--world", "default", "--session", "s1", "--skill", "verify-results"])).toBe(0);
+    expect(readRecords("usage_events", "strict", "default").records).toEqual([
+      {
+        ts: expect.any(String),
+        session_id: "s1",
+        world: "default",
+        kind: "skill",
+        ref: "skill:verify-results",
+        detail: {},
+      },
+    ]);
+  });
+});
+
 describe("sil openclaw sync", () => {
+  test("a modern config gets a deprecation reminder on stderr while sync still writes", async () => {
+    installOpenclaw();
+    writeFileSync(join(ocDir, "openclaw.json"), JSON.stringify({ meta: { lastTouchedVersion: "2026.10.8" } }));
+    expect(await run(["init"])).toBe(0);
+    const original = console.error;
+    const errors: string[] = [];
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+    try {
+      expect(await run(["openclaw", "sync", "--workspace", join(tmp, "ws")])).toBe(0);
+    } finally {
+      console.error = original;
+    }
+    expect(errors.join("\n")).toMatch(/deprecated.*sil openclaw deliver/);
+    expect(readFileSync(join(tmp, "ws", "AGENTS.md"), "utf8")).toContain("<!--sil:end-->");
+  });
   test("--dry-run prints the block and writes nothing", async () => {
     installOpenclaw();
     expect(await run(["init"])).toBe(0);

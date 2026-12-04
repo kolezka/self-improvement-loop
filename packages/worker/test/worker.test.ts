@@ -750,6 +750,28 @@ describe("pruneQueueBucket", () => {
   });
 });
 
+describe("invalid critic output", () => {
+  test.each(["not json at all", '{"record":"false","pattern":"valid-slug"}'])("retries %s and eventually fails", async (reply) => {
+    prepareEnv();
+    const entryCfg = cfg({ minToolUses: 0 });
+    writePending("s-invalid", { ended: true });
+    const chat = async () => reply;
+
+    for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt++) {
+      const summary = await runOnce(entryCfg, { curriculum: false, chat });
+      expect(summary.reflected).toEqual([]);
+      expect(summary.skipped).toEqual(["s-invalid"]);
+      expect(loadEntry("pending", "s-invalid")?.attempts).toBe(attempt);
+      expect(loadEntry("done", "s-invalid")).toBeNull();
+    }
+    const summary = await runOnce(entryCfg, { curriculum: false, chat });
+    expect(summary.failed).toEqual(["s-invalid"]);
+    expect(loadEntry("pending", "s-invalid")).toBeNull();
+    expect(loadEntry("done", "s-invalid")).toBeNull();
+    expect(loadEntry("failed", "s-invalid")?.result).toContain("InvalidCriticOutput");
+  });
+});
+
 // --- transient provider failure keeps the session queued ----------------------
 
 describe("transient provider failure", () => {

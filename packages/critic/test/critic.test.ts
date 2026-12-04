@@ -129,10 +129,19 @@ describe("parseAnswer", () => {
     expect(answer.reason).toBeTruthy();
   });
 
-  test("rejects non-JSON", () => {
-    const answer = parseAnswer("not json at all");
-    expect(answer.record).toBe(false);
-    expect(answer.pattern).toBeNull();
+  test("treats unparseable replies as invalid output", () => {
+    for (const text of ["not json at all", "{invalid}"]) {
+      expect(() => parseAnswer(text)).toThrow(/critic reply/i);
+    }
+  });
+
+  test("accepts only a JSON boolean for record", () => {
+    for (const value of ["false", "true", 0, 1, null, [], {}]) {
+      expect(() => parseAnswer(JSON.stringify({ record: value, pattern: "valid-slug" }))).toThrow(/record/i);
+    }
+    expect(() => parseAnswer('{}')).toThrow(/record/i);
+    expect(parseAnswer('{"record":false}').record).toBe(false);
+    expect(parseAnswer(goodAnswer()).record).toBe(true);
   });
 
   test("a closed pattern is replaced by the mechanism the critic names", () => {

@@ -22,7 +22,7 @@ export function loadLedger(path: string): LedgerT {
 
 export function parseLedger(text: string, label = "<text>"): LedgerT {
   try {
-    let raw: unknown = JSON.parse(text.trim() === "" ? "{}" : text);
+    let raw: unknown = JSON.parse(text);
     if (Array.isArray(raw)) {
       // V1 shape: a bare list of entries
       raw = { version: 1, entries: byPattern(raw) };
@@ -39,7 +39,7 @@ export function parseLedger(text: string, label = "<text>"): LedgerT {
     if (!parsed.success) throw new Error(parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
     return parsed.data;
   } catch (e) {
-    throw new Error(`unreadable ledger ${label}: ${(e as Error).message}`);
+    throw new StateReadError(`unreadable ledger ${label}: ${(e as Error).message}`);
   }
 }
 

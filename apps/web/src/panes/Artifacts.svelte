@@ -8,6 +8,7 @@
   import { plural } from "../lib/format.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
   import { isCurrentVerifyPattern } from "../lib/verify-guard.ts";
+  import { ARTIFACT_COLUMNS } from "../lib/artifact-columns.ts";
   import {
     canVoteExternal,
     externalSources,
@@ -351,6 +352,42 @@
   onMount(refreshAll);
 </script>
 
+{#snippet columnHeads()}
+  <tr>
+    {#each ARTIFACT_COLUMNS as col (col.label)}
+      <th scope="col" class={col.num ? "num" : undefined}>{col.label}</th>
+    {/each}
+  </tr>
+{/snippet}
+
+<!-- Reflections through Reason: the columns both tables fill the same way. -->
+{#snippet statCells(reflections: number, card: Scorecard | null)}
+  <td class="num">{reflections}</td>
+  {#if card}
+    <td class="num">{card.uses_30d}</td>
+    <td class="num">{card.helpful}</td>
+    <td class="num">{card.misfired}</td>
+    <td>{votesText(card)}</td>
+    <td class="num">{card.recurrence_30d ?? 0}</td>
+    <td class="mono">{formatRate(card.rate_baseline)}</td>
+    <td class="mono">{formatRate(card.rate_since_promotion)}</td>
+    <td class="mono">{formatRate(card.rate_since_revision)}</td>
+    <td>{card.proposal}</td>
+    <td>{card.reason}</td>
+  {:else}
+    <td class="num muted">-</td>
+    <td class="num muted">-</td>
+    <td class="num muted">-</td>
+    <td class="muted">-</td>
+    <td class="num muted">-</td>
+    <td class="muted">-</td>
+    <td class="muted">-</td>
+    <td class="muted">-</td>
+    <td class="muted">-</td>
+    <td class="muted">-</td>
+  {/if}
+{/snippet}
+
 <div class="toolbar">
   <button onclick={refreshAll}>Refresh</button>
   <button onclick={rebuild}>Rebuild scorecards</button>
@@ -375,26 +412,7 @@
     {:else}
       <div class="table-wrap">
         <table>
-          <thead>
-            <tr>
-              <th scope="col">Pattern</th>
-              <th scope="col">Type</th>
-              <th scope="col">Served by</th>
-              <th scope="col">Status</th>
-              <th scope="col" class="num">Reflections</th>
-              <th scope="col" class="num">Uses, 30 days</th>
-              <th scope="col" class="num">Helpful</th>
-              <th scope="col" class="num">Misfired</th>
-              <th scope="col">Human votes</th>
-              <th scope="col" class="num">Recurred, 30 days</th>
-              <th scope="col">Rate, baseline</th>
-              <th scope="col">Rate, since promotion</th>
-              <th scope="col">Rate, since revision</th>
-              <th scope="col">Proposal</th>
-              <th scope="col">Reason</th>
-              <th scope="col">Actions</th>
-            </tr>
-          </thead>
+          <thead>{@render columnHeads()}</thead>
           <tbody>
             {#each rows as row (row.pattern)}
               <tr>
@@ -408,30 +426,7 @@
                   {/if}
                 </td>
                 <td><span class={statusChipClass(row.status)}>{row.status}</span></td>
-                <td class="num">{row.reflections}</td>
-                {#if row.scorecard}
-                  <td class="num">{row.scorecard.uses_30d}</td>
-                  <td class="num">{row.scorecard.helpful}</td>
-                  <td class="num">{row.scorecard.misfired}</td>
-                  <td>{votesText(row.scorecard)}</td>
-                  <td class="num">{row.scorecard.recurrence_30d ?? 0}</td>
-                  <td class="mono">{formatRate(row.scorecard.rate_baseline)}</td>
-                  <td class="mono">{formatRate(row.scorecard.rate_since_promotion)}</td>
-                  <td class="mono">{formatRate(row.scorecard.rate_since_revision)}</td>
-                  <td>{row.scorecard.proposal}</td>
-                  <td>{row.scorecard.reason}</td>
-                {:else}
-                  <td class="num muted">-</td>
-                  <td class="num muted">-</td>
-                  <td class="num muted">-</td>
-                  <td class="muted">-</td>
-                  <td class="num muted">-</td>
-                  <td class="muted">-</td>
-                  <td class="muted">-</td>
-                  <td class="muted">-</td>
-                  <td class="muted">-</td>
-                  <td class="muted">-</td>
-                {/if}
+                {@render statCells(row.reflections, row.scorecard)}
                 <td>
                   <div class="row-actions">
                     <button class="small" onclick={() => openPreview(row.pattern)}>Preview</button>
@@ -497,24 +492,15 @@
       {:else}
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr>
-                <th scope="col">Name</th>
-                <th scope="col">Type</th>
-                <th scope="col">Source</th>
-                <th scope="col" class="num">Uses, 30 days</th>
-                <th scope="col">Path</th>
-                <th scope="col">Actions</th>
-              </tr>
-            </thead>
+            <thead>{@render columnHeads()}</thead>
             <tbody>
               {#each visibleExternal as row (row.ref)}
                 <tr>
                   <td class="mono">{row.name}</td>
                   <td>{row.artifact_type}</td>
-                  <td class="mono">{row.source}</td>
-                  <td class="num">{row.uses_30d ?? "-"}</td>
-                  <td class="mono">{row.path}</td>
+                  <td><span class="mono">{row.served_by}</span> <span class="muted">from {row.source}</span></td>
+                  <td><span class={statusChipClass(row.status)} title={`Not in the ledger; found in ${row.source}`}>{row.status}</span></td>
+                  {@render statCells(row.reflections, row.scorecard)}
                   <td>
                     <div class="row-actions">
                       <button class="small" onclick={() => openExternalPreview(row.ref)}>Preview</button>

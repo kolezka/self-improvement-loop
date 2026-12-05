@@ -9,6 +9,10 @@ const row = (ref: string, source: string, path = `/x/${ref}`): ExternalRow => ({
   source,
   path,
   uses_30d: null,
+  served_by: path,
+  status: "external",
+  reflections: 0,
+  scorecard: null,
 });
 
 describe("canVoteExternal", () => {

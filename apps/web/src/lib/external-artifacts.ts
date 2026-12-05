@@ -1,6 +1,26 @@
 // Rows of artifacts.external: what the host already has that sil did not
 // promote. Pure helpers so the pane's filter and vote rules are testable.
 
+export interface ExternalRateWindow {
+  sessions: number;
+  hits: number;
+  rate: number | null;
+}
+
+export interface ExternalScorecard {
+  uses_30d: number;
+  helpful: number;
+  misfired: number;
+  human_good: number;
+  human_bad: number;
+  recurrence_30d: number;
+  proposal: string;
+  reason: string;
+  rate_baseline: ExternalRateWindow | null;
+  rate_since_promotion: ExternalRateWindow | null;
+  rate_since_revision: ExternalRateWindow | null;
+}
+
 export interface ExternalRow {
   ref: string;
   artifact_type: "skill" | "agent" | "hook" | "rules";
@@ -8,6 +28,11 @@ export interface ExternalRow {
   source: string;
   path: string;
   uses_30d: number | null;
+  // As on a router.inventory row, so both tables render the same columns.
+  served_by: string;
+  status: "external";
+  reflections: number;
+  scorecard: ExternalScorecard | null;
 }
 
 export interface ExternalList {

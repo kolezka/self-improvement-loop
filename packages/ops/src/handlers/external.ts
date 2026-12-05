@@ -9,14 +9,31 @@
 
 import { accessSync, constants, readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { fsx, ledgerPath, paths, servedType, StateReadError, worldClaudeConfigDir, type World } from "@sil/core";
+import { fsx, ledgerPath, paths, servedType, StateReadError, worldClaudeConfigDir, type Config, type Scorecard, type World } from "@sil/core";
+import * as feedback from "@sil/feedback";
 import { paths as ocPaths } from "@sil/openclaw";
-import { readRecords } from "@sil/statedb";
-import { loadLedger } from "@sil/store";
+import { listReflectionHeadsStrict, loadLedger } from "@sil/store";
 import type { ExternalPreviewArgs, WorldArgs } from "../args.ts";
 import { cfgWorld } from "../cfg-world.ts";
 
 export type ExternalType = "skill" | "agent" | "hook" | "rules";
+
+/** The scorecard fields the console's table shows, and no others: up to
+ * EXTERNAL_ROW_CAP rows go through OpenClaw's 262144 byte reply cap. */
+export type ExternalScorecard = Pick<
+  Scorecard,
+  | "uses_30d"
+  | "helpful"
+  | "misfired"
+  | "human_good"
+  | "human_bad"
+  | "recurrence_30d"
+  | "proposal"
+  | "reason"
+  | "rate_baseline"
+  | "rate_since_promotion"
+  | "rate_since_revision"
+>;
 
 export interface ExternalRow {
   ref: string;
@@ -25,6 +42,11 @@ export interface ExternalRow {
   source: string;
   path: string;
   uses_30d: number | null;
+  // The rest mirror a router.inventory row, so the console shows both alike.
+  served_by: string;
+  status: "external";
+  reflections: number;
+  scorecard: ExternalScorecard | null;
 }
 
 export interface ExternalList {
@@ -36,7 +58,6 @@ export interface ExternalList {
 export const EXTERNAL_ROW_CAP = 2000;
 /** Preview bodies are cut here, on a character boundary. */
 export const EXTERNAL_PREVIEW_MAX_CHARS = 256 * 1024;
-const USES_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 // A hook command naming sil's plugin is sil's own and not listed.
 const SIL_HOOK_MARKERS = ["self-improvement-loop", "SIL_HOOK_MODULE"];
 
@@ -66,7 +87,10 @@ class Collector {
       return;
     }
     this.refs.add(ref);
-    this.found.push({ row: { ref, artifact_type: type, name, source, path, uses_30d: null }, inline });
+    this.found.push({
+      row: { ref, artifact_type: type, name, source, path, uses_30d: null, served_by: path, status: "external", reflections: 0, scorecard: null },
+      inline,
+    });
   }
 }
 
@@ -263,21 +287,47 @@ function ledgerRefs(world: World): Set<string> {
   return out;
 }
 
-/** Skill and agent uses in the last 30 days, from the usage log the hooks and
- * `sil openclaw usage` write. Hooks and rules files have no such record. */
-function fillUses(world: World, rows: ExternalRow[], now: Date): void {
-  const counts = new Map<string, number>();
-  const start = now.getTime() - USES_WINDOW_MS;
-  for (const ev of readRecords("usage_events", "strict").records) {
-    if (ev["world"] !== world.name) continue;
-    if (ev["kind"] !== "skill" && ev["kind"] !== "agent") continue;
-    const t = Date.parse(String(ev["ts"] ?? ""));
-    if (!Number.isFinite(t) || t < start || t > now.getTime()) continue;
-    const ref = String(ev["ref"] ?? "");
-    counts.set(ref, (counts.get(ref) ?? 0) + 1);
+function compactCard(card: Scorecard): ExternalScorecard {
+  return {
+    uses_30d: card.uses_30d,
+    helpful: card.helpful,
+    misfired: card.misfired,
+    human_good: card.human_good,
+    human_bad: card.human_bad,
+    recurrence_30d: card.recurrence_30d,
+    proposal: card.proposal,
+    reason: card.reason,
+    rate_baseline: card.rate_baseline,
+    rate_since_promotion: card.rate_since_promotion,
+    rate_since_revision: card.rate_since_revision,
+  };
+}
+
+/** Scorecard, reflection count and uses_30d for each row, read strictly as
+ * router.inventory reads them: an input that is there but unreadable raises.
+ *
+ * uses_30d comes from the card. It counts the same usage_events stream over
+ * the same 30 day window the old per-row count did, and a skill or agent with
+ * any use in the world has a card, so no card means 0 uses. A hook or rules
+ * row without a card has no use record at all and stays null. */
+function fillStats(world: World, cfg: Config, rows: ExternalRow[], now: Date): void {
+  const cards = new Map<string, Scorecard>();
+  for (const card of feedback.scorecards(world, cfg, { strict: true, now })) cards.set(card.ref, card);
+  // Reflections that cite the ref in artifacts_used, artifacts_helpful or
+  // artifacts_misfired, each reflection once. feedback_events repeats those
+  // lists and adds only rule: refs, which no row here carries.
+  const reflections = new Map<string, number>();
+  for (const head of listReflectionHeadsStrict(world.name)) {
+    for (const ref of new Set([...head.artifacts_used, ...head.artifacts_helpful, ...head.artifacts_misfired])) {
+      reflections.set(ref, (reflections.get(ref) ?? 0) + 1);
+    }
   }
   for (const row of rows) {
-    if (row.artifact_type === "skill" || row.artifact_type === "agent") row.uses_30d = counts.get(row.ref) ?? 0;
+    const card = cards.get(row.ref);
+    row.scorecard = card ? compactCard(card) : null;
+    row.reflections = reflections.get(row.ref) ?? 0;
+    if (card) row.uses_30d = card.uses_30d;
+    else if (row.artifact_type === "skill" || row.artifact_type === "agent") row.uses_30d = 0;
   }
 }
 
@@ -288,10 +338,10 @@ function collect(world: World): Collector {
   return c;
 }
 
-export function listExternal(world: World, now: Date = new Date()): ExternalList {
+export function listExternal(world: World, cfg: Config, now: Date = new Date()): ExternalList {
   const c = collect(world);
   const rows = c.found.map((f) => f.row);
-  fillUses(world, rows, now);
+  fillStats(world, cfg, rows, now);
   return { rows, truncated: c.truncated };
 }
 
@@ -322,8 +372,8 @@ export function previewExternal(world: World, ref: string): ExternalPreview {
 }
 
 export function artifactsExternal(args: WorldArgs): ExternalList {
-  const [, world] = cfgWorld(args.world);
-  return listExternal(world);
+  const [cfg, world] = cfgWorld(args.world);
+  return listExternal(world, cfg);
 }
 
 export function artifactsExternalPreview(args: ExternalPreviewArgs): ExternalPreview {

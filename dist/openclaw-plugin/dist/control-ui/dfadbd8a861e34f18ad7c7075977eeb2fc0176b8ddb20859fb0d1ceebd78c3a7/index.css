@@ -1,0 +1,2 @@
+/* The console renders inside a shadow root with its own design system and
+   sizes itself from the page container, so the host needs no styles. */

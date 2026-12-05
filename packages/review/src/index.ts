@@ -40,6 +40,7 @@ import { loadLedger as loadLedgerFile, parseLedger, recordProposalEvent, saveLed
 import * as feedback from "@sil/feedback";
 import * as worker from "@sil/worker";
 import { publish, type RemoteOps, setRemoteOps } from "./remote.ts";
+import { readRecord, SKILL_PATCH, type SkillPatchView, validatePatch } from "./skill-patch.ts";
 import {
   artifactBody,
   branchEntry,
@@ -65,6 +66,16 @@ export {
   type RepairResult,
 } from "./repair.ts";
 export { type RemoteOps, setRemoteOps };
+export {
+  applyProblem,
+  diffShapeProblem,
+  stageSkillPatch,
+  type StageSkillPatchOptions,
+  type StageSkillPatchResult,
+  type SkillPatchView,
+  targetPathProblem,
+  unifiedDiff,
+} from "./skill-patch.ts";
 
 /** A loop artifact the default branch serves. Delete refuses it; retire is the way out. */
 function isLiveLoop(entry: PromotionEntry | null | undefined): boolean {
@@ -81,6 +92,14 @@ export function refuseInline(entry: PromotionEntry | null | undefined, pattern: 
   if (entry && entry.origin === "inline") {
     const where = entry.external_path ?? entry.served_by?.path ?? "?";
     throw new ReviewError(`${JSON.stringify(pattern)} is an inline artifact at ${where}; ${action} it by editing that file${next}`);
+  }
+}
+
+/** A skill-patch only exists as a pull request in another repo; re-homing or
+ * retiring it here would change nothing that agents load. */
+function refusePatch(entry: PromotionEntry | null | undefined, pattern: string, action: string): void {
+  if (entry && entryType(entry) === SKILL_PATCH) {
+    throw new ReviewError(`${JSON.stringify(pattern)} is a skill-patch; reject it, or change the skill through its own repo, instead of trying to ${action} it`);
   }
 }
 
@@ -253,6 +272,7 @@ export function queue(world: World, _cfg: Config): ReviewItem[] {
     const sha = readGit(world, repo, ["rev-parse", "--verify", `${branch}^{commit}`]);
     const entry = branchEntry(world, repo, sha, pattern, { strict: true });
     const atype = entryType(entry);
+    const record = atype === SKILL_PATCH ? readRecord(world, repo, sha, pattern) : null;
     rows.push({
       world: world.name,
       pattern,
@@ -263,6 +283,7 @@ export function queue(world: World, _cfg: Config): ReviewItem[] {
       count: entry ? entry.promoted_at_count : 0,
       staged_at: entry ? entry.last_updated : null,
       commit: readGit(world, repo, ["rev-parse", "--short", sha]),
+      ...(record ? { patch_target: `${record.patch.repo}:${record.patch.target_path}` } : {}),
     });
   }
   rows.sort((a, b) => (a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0));
@@ -327,6 +348,19 @@ export function detail(world: World, _cfg: Config, pattern: string, opts: Review
   const { found, body } = artifactBody(world, repo, snap.branch_sha, atype, pattern, { strict: true });
 
   let blocked: string | null = alreadyMergedProblem(repo, snap);
+  let patchTarget: string | undefined;
+  let shown = found ? body : "";
+  if (atype === SKILL_PATCH) {
+    // The body a human reads is the diff itself; the record is for tools.
+    const record = readRecord(world, repo, snap.branch_sha, pattern);
+    if (!record) {
+      blocked = blocked ?? `${snap.branch} carries no skill-patch record`;
+    } else {
+      patchTarget = `${record.patch.repo}:${record.patch.target_path}`;
+      shown = `${record.rationale}\n\n${record.patch.diff}`;
+      blocked = blocked ?? patchProblem(world, record.patch);
+    }
+  }
   if (!blocked && artifacts.isPlaceholderBody(atype, body)) {
     blocked =
       `${snap.branch} still carries the re-home placeholder for ${JSON.stringify(pattern)} (${atype}); ` +
@@ -346,11 +380,49 @@ export function detail(world: World, _cfg: Config, pattern: string, opts: Review
     count: entry ? entry.promoted_at_count : 0,
     staged_at: entry ? entry.last_updated : null,
     commit: snap.branch_sha.slice(0, 12),
-    body: found ? body : "",
+    body: shown,
     sources,
     reviewed_state: snap.reviewed_state,
     accept_blocked: blocked,
     live: liveOnDefault(world, pattern),
+    ...(patchTarget ? { patch_target: patchTarget } : {}),
+  };
+}
+
+/** A broken hard rule as text, or null. */
+function patchProblem(world: World, patch: Parameters<typeof validatePatch>[1]): string | null {
+  try {
+    validatePatch(world, patch);
+    return null;
+  } catch (e) {
+    if (e instanceof ReviewError) return e.message;
+    throw e;
+  }
+}
+
+/** The skill-patch contract view for `sil review show --json`. Every hard rule
+ * is checked again here: a tool must never apply a patch sil would refuse. */
+export function skillPatchView(world: World, _cfg: Config, pattern: string): SkillPatchView {
+  const repo = targetRoot(world);
+  const defaultRef = git.defaultBranch(repo);
+  const snap = snapshot(world, repo, defaultRef, pattern);
+  if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to show`);
+  const entry = branchEntry(world, repo, snap.branch_sha, pattern, { strict: true });
+  if (entryType(entry) !== SKILL_PATCH) throw new ReviewError(`${JSON.stringify(pattern)} is not a skill-patch`);
+  const record = readRecord(world, repo, snap.branch_sha, pattern);
+  if (!record) throw new ReviewError(`${snap.branch} carries no skill-patch record`);
+  validatePatch(world, record.patch);
+  return {
+    pattern,
+    type: SKILL_PATCH,
+    reviewed_state: snap.reviewed_state,
+    patch: record.patch,
+    rationale: record.rationale,
+    evidence: record.evidence,
+    world: world.name,
+    branch: snap.branch,
+    status: entry?.status ?? "staged",
+    staged_at: record.staged_at,
   };
 }
 
@@ -379,6 +451,14 @@ export function diff(world: World, _cfg: Config, pattern: string): ReviewDiff {
   const defaultRef = git.defaultBranch(repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha || !snap.base_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; no diff`);
+  // A skill-patch's diff is the proposed change to the other repo, not this
+  // branch's record commit. Validated first, so a broken one is never printed.
+  if (entryType(branchEntry(world, repo, snap.branch_sha, pattern, { strict: true })) === SKILL_PATCH) {
+    const record = readRecord(world, repo, snap.branch_sha, pattern);
+    if (!record) throw new ReviewError(`${snap.branch} carries no skill-patch record`);
+    validatePatch(world, record.patch);
+    return { world: world.name, pattern, diff: record.patch.diff, reviewed_state: snap.reviewed_state };
+  }
   const text = readGit(world, repo, ["diff", `${snap.base_sha}...${snap.branch_sha}`]);
   return { world: world.name, pattern, diff: text, reviewed_state: snap.reviewed_state };
 }
@@ -480,6 +560,12 @@ function acceptInner(world: World, _cfg: Config, pattern: string, reviewedState:
   }
   const problem = foreignProblem(world, repo, snap, pattern, atype);
   if (problem) throw new ReviewError(problem);
+  const isPatch = atype === SKILL_PATCH;
+  if (isPatch) {
+    const record = readRecord(world, repo, snap.branch_sha, pattern);
+    if (!record) throw new ReviewError(`${snap.branch} carries no skill-patch record`);
+    validatePatch(world, record.patch);
+  }
   requireLiveReady(world, repo, defaultRef);
 
   const rel = ledgerRel(world);
@@ -572,15 +658,19 @@ function acceptInner(world: World, _cfg: Config, pattern: string, reviewedState:
     link: null,
     branch_deleted: false,
   };
-  try {
-    out.link = relinkAll(world, pattern, atype);
-  } catch (e) {
-    // Merged already; a link problem is a warning.
-    out.link = null;
-    out.link_error = (e as Error).message;
+  // A skill-patch is only recorded. The skill belongs to another repo and
+  // reaches the host through that repo's own pull request, so nothing is
+  // linked and nothing is pushed or opened from here.
+  if (!isPatch) {
+    try {
+      out.link = relinkAll(world, pattern, atype);
+    } catch (e) {
+      // Merged already; a link problem is a warning.
+      out.link = null;
+      out.link_error = (e as Error).message;
+    }
+    Object.assign(out, publish(world, snap, prepared, atype, retiring));
   }
-
-  Object.assign(out, publish(world, snap, prepared, atype, retiring));
 
   git.git(repo, ["branch", "-q", "-D", snap.branch], { check: false });
   out.branch_deleted = !git.refExists(repo, `refs/heads/${snap.branch}`);
@@ -854,6 +944,7 @@ export function rehome(
     // which is a retirement with another name. Run as one: "none" writes no
     // file, so the placeholder guard had nothing to refuse and accept stamped a
     // promotion of an artifact that does not exist.
+    if (artifactType === SKILL_PATCH) throw new ReviewError("a skill-patch is staged with sil skill-patch stage, never by re-homing");
     if (artifactType === "none") {
       const out = retireInner(world, cfg, pattern, opts);
       return { branch: out.branch, pattern, artifact_type: "none", path: "" };
@@ -875,6 +966,7 @@ function rehomeInner(world: World, _cfg: Config, pattern: string, artifactType: 
     const entry = ledger.entries[pattern];
     if (!entry) throw new ReviewError(`${JSON.stringify(pattern)} is not in the ledger; nothing to re-home`);
     refuseInline(entry, pattern, "re-home");
+    refusePatch(entry, pattern, "re-home");
     const oldType = entryType(entry);
     if (oldType === artifactType) {
       throw new ReviewError(`${JSON.stringify(pattern)} is already served by ${JSON.stringify(artifactType)}`);
@@ -934,6 +1026,7 @@ function retireInner(world: World, _cfg: Config, pattern: string, opts: ReviewOp
     if (!entry) throw new ReviewError(`${JSON.stringify(pattern)} is not in the ledger; nothing to retire`);
     refuseInline(entry, pattern, "retire");
     refuseDeleted(entry, pattern, "retire");
+    refusePatch(entry, pattern, "retire");
     if (entry.status === "retired") throw new ReviewError(`${JSON.stringify(pattern)} is already retired`);
     const oldType = entryType(entry);
     removed = artifacts.removeArtifact(world, oldType, pattern, tree);

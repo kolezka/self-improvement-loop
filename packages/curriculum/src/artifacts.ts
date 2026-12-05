@@ -30,6 +30,11 @@ export { RULE_END, RULE_START, ruleTag };
 
 export const TYPES = ["skill", "hook", "rule", "agent"] as const;
 
+// Where a staged skill-patch record lives in the target repo. Fixed rather
+// than a layout key: it is sil's own record of a proposal, not an artifact any
+// agent loads, so no existing layout has an opinion about it.
+export const SKILL_PATCHES_DIR = "skill-patches";
+
 // The only keys a nudge document may carry. Anything else the drafter invented
 // would be persisted forever and read by nobody.
 export const HOOK_KEYS = ["pattern", "event", "matcher", "gate", "once_per", "text"] as const;
@@ -58,6 +63,8 @@ export function artifactRel(world: World, artifactType: ArtifactType | string, p
       return `${strip(layout.agents_dir)}/${pattern}.md`;
     case "rule":
       return strip(layout.rules_file);
+    case "skill-patch":
+      return `${SKILL_PATCHES_DIR}/${pattern}.json`;
     case "none":
       return "";
     default:
@@ -77,6 +84,7 @@ export function artifactPrefixes(world: World): string[] {
     strip(layout.agents_dir),
     strip(layout.rules_file),
     strip(layout.ledger),
+    SKILL_PATCHES_DIR,
   ])].sort();
 }
 

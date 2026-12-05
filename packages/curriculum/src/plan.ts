@@ -481,6 +481,12 @@ export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanRep
       actions.push({ pattern, count, watermark: mark, action: "done", sources, reason: inlineReason(entry, card), feedback: null });
       continue;
     }
+    // A skill-patch is a diff for another repo's pull request; nothing here
+    // may redraft or retire it.
+    if (entry && entry.artifact_type === "skill-patch") {
+      actions.push({ pattern, count, watermark: mark, action: "done", sources, reason: "skill-patch: merged or refused through its own pull request", feedback: null });
+      continue;
+    }
 
     let action: PlanActionKind = "below-threshold";
     let reason = "";
@@ -538,7 +544,7 @@ export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanRep
   const clustered = new Set(groups.map((g) => g.pattern));
   for (const pattern of Object.keys(ledger.entries).sort()) {
     const entry = ledger.entries[pattern]!;
-    if (clustered.has(pattern) || entry.status !== "promoted") continue;
+    if (clustered.has(pattern) || entry.status !== "promoted" || entry.artifact_type === "skill-patch") continue;
     const card = byPattern.get(pattern);
     // Always reported, with or without a card, so an inline row never goes dark.
     if (entry.origin === "inline") {

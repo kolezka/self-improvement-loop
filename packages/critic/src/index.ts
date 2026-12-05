@@ -87,7 +87,8 @@ export function installedArtifacts(world: World, _cfg: Config, opts: { strict?: 
     const ledger = loadLedger(ledgerPath(world));
     for (const entry of Object.values(ledger.entries)) {
       const type = servedType(entry);
-      if (entry.status === "promoted" && type !== "none") refs.add(`${type}:${entry.pattern}`);
+      // A skill-patch is a proposal for another repo, not something installed.
+      if (entry.status === "promoted" && type !== "none" && type !== "skill-patch") refs.add(`${type}:${entry.pattern}`);
     }
   } catch (err) {
     // a corrupt or missing ledger contributes nothing

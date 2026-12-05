@@ -28,7 +28,16 @@ import { cmdOpenclawDeliver, cmdOpenclawDelivered, cmdOpenclawUsage } from "./co
 import { cmdQueueRequeue } from "./commands/queue.ts";
 import { cmdReflect } from "./commands/reflect.ts";
 import { cmdReflectionsList, cmdReflectionsShow } from "./commands/reflections.ts";
-import { cmdReviewAccept, cmdReviewDelete, cmdReviewList, cmdReviewRehome, cmdReviewReject, cmdReviewRetire, cmdReviewShow } from "./commands/review.ts";
+import {
+  cmdReviewAccept,
+  cmdReviewDelete,
+  cmdReviewList,
+  cmdReviewRehome,
+  cmdReviewReject,
+  cmdReviewRetire,
+  cmdReviewShow,
+  cmdSkillPatchStage,
+} from "./commands/review.ts";
 import { cmdRulesLink } from "./commands/rules.ts";
 import { cmdScheduleInstall, cmdScheduleShow, cmdScheduleUninstall } from "./commands/schedule.ts";
 import { cmdStateExport, cmdStateMigrate, cmdStateQuarantine, cmdStateStatus } from "./commands/state.ts";
@@ -115,6 +124,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .argument("<pattern>")
     .option("--world <name>")
     .option("--diff")
+    .option("--json")
     .action(wire((pattern: string, opts) => cmdReviewShow(pattern, opts, deps)));
   review
     .command("accept")
@@ -146,6 +156,19 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .requiredOption("--world <name>")
     .option("--yes")
     .action(wire((pattern: string, opts) => cmdReviewDelete(pattern, opts, deps)));
+
+  const skillPatch = program.command("skill-patch");
+  skillPatch
+    .command("stage")
+    .description("stage a diff to a skill in the world's patch_repo; never opens a pull request")
+    .requiredOption("--world <name>")
+    .requiredOption("--target <path>", "repo-relative file under patch_repo.root, e.g. skills/<name>/SKILL.md")
+    .requiredOption("--file <path>", "the full revised file")
+    .requiredOption("--rationale <text>")
+    .option("--pattern <slug>", "defaults to patch-<skill dir>")
+    .option("--evidence <id>", "reflection or vote id; repeatable", (v: string, prev: string[] = []) => [...prev, v])
+    .option("--json")
+    .action(wire((opts) => cmdSkillPatchStage(opts, deps)));
 
   const queue = program.command("queue");
   queue

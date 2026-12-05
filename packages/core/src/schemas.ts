@@ -40,6 +40,15 @@ export type OutlineExport = z.infer<typeof OutlineExport>;
 // A relative path would resolve against whichever cwd reads the config.
 const homeOrAbsolute = (p: string): boolean => p.startsWith("/") || p === "~" || p.startsWith("~/");
 
+export const PatchRepo = z.object({
+  path: z.string().refine(homeOrAbsolute, "must be absolute or start with ~/"),
+  // Repo label shown in the proposal, e.g. "synergy-brain".
+  label: z.string().min(1),
+  // Only files under this repo-relative dir may be patched.
+  root: z.string().default("skills/"),
+});
+export type PatchRepo = z.infer<typeof PatchRepo>;
+
 export const World = z.object({
   name: z.string().regex(WORLD_NAME_RE),
   llm: z.enum(["local", "cloud"]).default("cloud"),
@@ -72,6 +81,10 @@ export const World = z.object({
   // Skill dirs the critic reads so it refines instead of drafting a duplicate.
   // Read only: never a link or write target.
   skill_inventory_dirs: z.array(z.string().refine(homeOrAbsolute, "must be absolute or start with ~/")).default([]),
+  // Git checkout of externally owned skills sil may propose diffs to. Absent
+  // means no skill-patch. Read only: sil runs rev-parse, ls-tree and cat-file
+  // there, never fetch, checkout or any write.
+  patch_repo: PatchRepo.optional(),
 });
 export type World = z.infer<typeof World>;
 
@@ -364,7 +377,10 @@ export type Lesson = z.infer<typeof Lesson>;
 
 // --- ledger -------------------------------------------------------------
 
-export const ArtifactType = z.enum(["skill", "hook", "rule", "agent", "none"]);
+// "skill-patch" is a proposed diff to a skill sil did not write, kept in a
+// separate git repo (world.patch_repo). Another tool opens the pull request;
+// accepting one only records it and never links or writes the skill.
+export const ArtifactType = z.enum(["skill", "hook", "rule", "agent", "none", "skill-patch"]);
 export type ArtifactType = z.infer<typeof ArtifactType>;
 
 export const ArtifactRef = z.object({ type: ArtifactType, path: z.string().nullable().default(null) });
@@ -551,6 +567,8 @@ export const ReviewItem = z.object({
   count: z.number().int().default(0),
   staged_at: z.string().nullable().default(null),
   commit: z.string().nullable().default(null),
+  // "<repo label>:<target_path>" for a skill-patch row, absent otherwise.
+  patch_target: z.string().optional(),
 });
 export type ReviewItem = z.infer<typeof ReviewItem>;
 
@@ -564,6 +582,28 @@ export const ReviewDetail = ReviewItem.extend({
   live: z.boolean().default(false),
 });
 export type ReviewDetail = z.infer<typeof ReviewDetail>;
+
+/** The record a skill-patch branch carries. Field names are a contract with
+ * the tool that opens the pull request; do not rename them. */
+export const SkillPatch = z.object({
+  repo: z.string(),
+  target_path: z.string(),
+  base_commit: z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/),
+  base_blob: z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/),
+  diff: z.string(),
+});
+export type SkillPatch = z.infer<typeof SkillPatch>;
+
+export const SkillPatchRecord = z.object({
+  version: z.literal(1),
+  type: z.literal("skill-patch"),
+  pattern: slug,
+  patch: SkillPatch,
+  rationale: z.string(),
+  evidence: z.array(z.string()).default([]),
+  staged_at: isoTs,
+});
+export type SkillPatchRecord = z.infer<typeof SkillPatchRecord>;
 
 export const ReviewDiff = z.object({
   world: z.string(),

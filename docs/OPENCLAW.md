@@ -221,6 +221,49 @@ list. The list stops at 2000 rows and says so. Uses in 30 days come from the
 never a path. Votes go through `feedback.add`; refine, retire and delete are
 not offered, because sil does not own these files.
 
+### Skill patches
+
+A skill the host already has can still get a proposed fix, as a
+`skill-patch`, when it comes from a git repo the world names:
+
+```yaml
+patch_repo:              # optional; absent means the feature is off
+  path: ~/synergy-brain  # checkout sil reads; never fetched, checked out or written
+  label: synergy-brain
+  root: skills/          # default
+```
+
+`sil skill-patch stage --world <w> --target skills/<name>/SKILL.md --file
+<revised file> --rationale <text>` takes the full revised file. sil reads the
+target at the repo's HEAD, refuses a copy in `skill_inventory_dirs` that no
+longer matches it (a stale mirror), computes the unified diff and stages it as
+a JSON record on `curriculum/<world>/patch-<name>`. A drafter hook that stages
+patches from votes and critic findings is not built yet.
+
+`sil review show <pattern> --world <w> --json` prints:
+
+```json
+{
+  "pattern": "patch-qa-bounce", "type": "skill-patch", "reviewed_state": "<sha256>",
+  "patch": {"repo": "synergy-brain", "target_path": "skills/qa-bounce/SKILL.md",
+            "base_commit": "<sha>", "base_blob": "<blob id>", "diff": "<unified diff>"},
+  "rationale": "...", "evidence": [], "world": "...", "branch": "...", "status": "staged", "staged_at": "..."
+}
+```
+
+`--diff` prints only the unified diff. Stage, show and accept all check the
+same rules: the target is a normalized path under `root` that exists at
+`base_commit`; `base_blob` is its blob there; the diff edits that one file in
+place (no rename, mode change, binary hunk or /dev/null side) and applies
+cleanly. `reviewed_state` covers `base_blob` and the diff, so a restaged patch
+needs a fresh review.
+
+sil never opens the pull request and holds no GitHub token. A separate tool
+(on Synergy, `synergy-maint sil apply`) reads the JSON, applies the diff in its own checkout and opens the PR. After a
+human merges it, that tool runs `sil review accept`, which only records the
+patch as promoted in the ledger. It writes nothing to `skills_link_dir` and
+nothing in the patch repo. `sil review reject` works as for any proposal.
+
 ## Console
 
 In the OpenClaw Control UI, open **Pages > Self-improvement**. The page runs

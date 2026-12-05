@@ -6,6 +6,7 @@ import { Config } from "@sil/core";
 import { loadEntry } from "@sil/store";
 import {
   connectPg,
+  driverUrl,
   PgAgentStore,
   requireDsn,
   scrubDsn,
@@ -156,6 +157,15 @@ describe("Postgres configuration", () => {
     writeFileSync(ca, "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n");
     expect(tlsOption(DSN, { SIL_OPENCLAW_PG_CA_FILE: ca })).toEqual({ rejectUnauthorized: true, ca: readFileSync(ca, "utf8") });
     expect(() => tlsOption(DSN, { SIL_OPENCLAW_PG_CA_FILE: join(tmp, "nope.pem") })).toThrow(StoreUnavailableError);
+  });
+
+  test("node-pg-only parameters never reach the driver", () => {
+    const out = new URL(driverUrl("postgres://u:p%3Fw@h:5432/db?sslmode=require&uselibpqcompat=true&application_name=x"));
+    expect(out.searchParams.has("uselibpqcompat")).toBe(false);
+    expect(out.searchParams.get("sslmode")).toBe("require");
+    expect(out.searchParams.get("application_name")).toBe("x");
+    expect(out.password).toBe("p%3Fw");
+    expect(driverUrl(DSN)).toBe(DSN);
   });
 
   test("sslmode=disable is honoured", () => {
@@ -347,6 +357,18 @@ describe.skipIf(!PG)("Postgres integration (SIL_TEST_PG_DSN)", () => {
     } finally {
       await admin.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
       await admin.close();
+    }
+  });
+
+  test("connects with OpenClaw's DSN shape (uselibpqcompat=true)", async () => {
+    const url = new URL(PG!);
+    url.searchParams.set("uselibpqcompat", "true");
+    const client = await connectPg(url.toString(), {});
+    try {
+      const rows = await client.snapshot((q) => q("SELECT current_setting('transaction_read_only') AS ro", []));
+      expect(rows).toEqual([{ ro: "on" }]);
+    } finally {
+      await client.close();
     }
   });
 });

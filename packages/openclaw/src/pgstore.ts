@@ -101,9 +101,32 @@ export function scrubDsn(message: string, dsn: string): string {
   return out;
 }
 
+/** URL query parameters that only node-pg understands. Bun.SQL sends unknown
+ * parameters to the server at startup, which refuses them, so OpenClaw's own
+ * DSN (`uselibpqcompat=true`) could not connect. */
+export const CLIENT_ONLY_PARAMS = ["uselibpqcompat"] as const;
+
+/** The DSN Bun.SQL gets: the same URL without node-pg-only parameters. */
+export function driverUrl(dsn: string): string {
+  let url: URL;
+  try {
+    url = new URL(dsn);
+  } catch {
+    return dsn;
+  }
+  let changed = false;
+  for (const name of CLIENT_ONLY_PARAMS) {
+    if (url.searchParams.has(name)) {
+      url.searchParams.delete(name);
+      changed = true;
+    }
+  }
+  return changed ? url.toString() : dsn;
+}
+
 export const connectPg: PgConnect = async (dsn, env) => {
   const sql = new SQL({
-    url: dsn,
+    url: driverUrl(dsn),
     max: 1,
     tls: tlsOption(dsn, env),
     // Server side: every transaction on this connection is read only, even a

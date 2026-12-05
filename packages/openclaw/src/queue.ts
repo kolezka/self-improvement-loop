@@ -16,6 +16,7 @@ import {
 } from "@sil/core";
 import { DirLockTimeout, withDirLock } from "@sil/nudges";
 import { loadEntry, moveEntry, writeEntry } from "@sil/store";
+import { countToolUses } from "@sil/transcript";
 import * as ocPaths from "./paths.ts";
 import type { OpenclawSession } from "./sessions.ts";
 import { listSessions } from "./sessions.ts";
@@ -146,7 +147,8 @@ function enqueueLocked(cfg: Config, session: OpenclawSession, opts: EnqueueOptio
     last_stop: now,
     stops: (existing?.stops ?? 0) + 1,
     ended: opts.ended === true || existing?.ended === true,
-    tool_uses: existing?.tool_uses ?? 0,
+    // Counted only here, past the unchanged skips, so a scan pays for changed transcripts alone.
+    tool_uses: countToolUses(session.file),
     attempts: existing?.attempts ?? 0,
     result: existing?.result ?? null,
   };

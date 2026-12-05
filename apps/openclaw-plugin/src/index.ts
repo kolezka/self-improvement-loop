@@ -1,4 +1,4 @@
-// OpenClaw gateway entry. Hooks queue finished sessions, count skill reads and
+// OpenClaw gateway entry. Hooks queue finished sessions, count skill uses and
 // deliver rules and lessons; session actions back the native review page.
 // Hooks never wait on sil: every call is a detached `sil` process.
 import { ACTIONS, type ActionId, PLUGIN_ID } from "./contract.ts";
@@ -11,6 +11,10 @@ import { runSil } from "./spawn.ts";
 const CONFIG_FILE = new URL("../sil-config.json", import.meta.url);
 // Any <dir>/<name>/SKILL.md: extraDirs such as skills-live are named freely.
 const SKILL_PATH = /(?:^|\/)([A-Za-z0-9][A-Za-z0-9._-]*)\/SKILL\.md$/;
+// Agents mostly run a skill's scripts through a shell tool, not by reading SKILL.md.
+const SKILL_DIR_FILE = /(?:^|\/)(?:skills|skills-live|plugin-skills|workshop-skills|skills-sil)\/([A-Za-z0-9][A-Za-z0-9._-]*)\//g;
+const SHELL_TOOL = /(?:^|_)(?:exec|bash|shell)$/;
+const MAX_SKILLS_PER_CALL = 5;
 const SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const MAX_SEEN = 10000;
 
@@ -35,6 +39,29 @@ export interface PluginApi {
 }
 
 const validSession = (value: unknown): value is string => typeof value === "string" && SESSION_ID.test(value);
+
+/** Skills named by a tool call: a read of a SKILL.md or of any file in a
+ * skills dir, or a shell command that touches a skills dir. */
+export function skillsUsed(event: { toolName?: unknown; params?: Record<string, unknown> } | null | undefined): string[] {
+  const params = event?.params;
+  if (!params || typeof event?.toolName !== "string") return [];
+  const found = new Set<string>();
+  if (event.toolName === "read") {
+    const path = params["path"];
+    if (typeof path !== "string") return [];
+    const skill = SKILL_PATH.exec(path)?.[1];
+    if (skill) found.add(skill);
+    for (const m of path.matchAll(SKILL_DIR_FILE)) found.add(m[1]!);
+  } else if (SHELL_TOOL.test(event.toolName)) {
+    const command = typeof params["command"] === "string" ? params["command"] : params["cmd"];
+    if (typeof command !== "string") return [];
+    for (const token of command.split(/[\s'"`;|&()<>]+/)) {
+      if (token.includes("://")) continue;
+      for (const m of token.matchAll(SKILL_DIR_FILE)) found.add(m[1]!);
+    }
+  }
+  return [...found].slice(0, MAX_SKILLS_PER_CALL);
+}
 
 function registerHooks(api: PluginApi, settings: Settings, warn: Warn): void {
   const { sil, world } = settings;
@@ -63,12 +90,19 @@ function registerHooks(api: PluginApi, settings: Settings, warn: Warn): void {
     runSil(sil, args, warn);
   }));
 
+  const used = new Set<string>();
   api.on("after_tool_call", protect("after_tool_call", (event, ctx) => {
-    if (event?.error || event?.toolName !== "read" || typeof event.params?.path !== "string") return;
-    const skill = SKILL_PATH.exec(event.params.path)?.[1];
+    if (event?.error) return;
     const session = ctx.sessionId ?? ctx.sessionKey;
-    if (!skill || !validSession(session)) return;
-    runSil(sil, ["openclaw", "usage", "--world", world, "--session", session, "--skill", skill], warn);
+    if (!validSession(session)) return;
+    // One use per session and skill: a session running a skill's script 20 times used it once.
+    for (const skill of skillsUsed(event)) {
+      const key = `${session}\0${skill}`;
+      if (used.has(key)) continue;
+      used.add(key);
+      while (used.size > MAX_SEEN) used.delete(used.values().next().value!);
+      runSil(sil, ["openclaw", "usage", "--world", world, "--session", session, "--skill", skill], warn, () => used.delete(key));
+    }
   }));
 
   api.on("before_prompt_build", protect("before_prompt_build", (event, ctx) => {

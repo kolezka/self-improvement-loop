@@ -173,6 +173,56 @@ test("a skill read from the gateway skill dir records usage", () => {
   expect(calls.map(({ args }) => args)).toEqual([["openclaw", "usage", "--world", "demo", "--session", "s1", "--skill", "check-output"]]);
 });
 
+const usage = (...skills: string[]) => skills.map((skill) => ["openclaw", "usage", "--world", "demo", "--session", "s1", "--skill", skill]);
+
+test.each([
+  ["exec", { command: "~/.bun/bin/bun ~/synergy-brain/skills/pr-review/mutation/cli.ts --pr 12" }, "pr-review"],
+  ["bash", { command: `/bin/bash -lc "sed -n '1,240p' /home/openclaw/.openclaw/plugin-skills/slack/SKILL.md"` }, "slack"],
+  ["exec", { command: "cd ~/synergy-brain/skills/company-brain-maintenance/scripts && python3 chat_audit.py resume" }, "company-brain-maintenance"],
+  ["exec", { command: "python3 ~/.openclaw/skills-live/pr-review/scripts/run.py" }, "pr-review"],
+  ["exec", { command: "G=~/synergy-brain/skills/pr-on-behalf/scripts/gh-app; $G api /repos" }, "pr-on-behalf"],
+  ["gateway_exec", { cmd: "ls ~/.openclaw/skills-sil/check-output/" }, "check-output"],
+  ["read", { path: "/home/openclaw/.openclaw/agents/pr-reviewer/agent/workshop-skills/review-library-source/SKILL.md" }, "review-library-source"],
+  ["read", { path: "/home/u/.openclaw/skills-live/pr-review/scripts/run.py" }, "pr-review"],
+])("a %s call that uses a skill records it", (toolName, params, skill) => {
+  const { hooks } = fixture();
+  hooks.get("after_tool_call")?.({ toolName, params }, side);
+  expect(calls.map(({ args }) => args)).toEqual(usage(skill));
+});
+
+test("a command naming several skills records each once, up to the cap", () => {
+  const { hooks } = fixture();
+  const command = ["a", "b", "a", "c", "d", "e", "f"].map((n) => `~/skills/${n}/run.sh`).join(" && ");
+  hooks.get("after_tool_call")?.({ toolName: "exec", params: { command } }, side);
+  expect(calls.map(({ args }) => args)).toEqual(usage("a", "b", "c", "d", "e"));
+});
+
+test("skill usage is recorded once per session and skill, and retried after a failed record", () => {
+  const { hooks } = fixture();
+  const after = hooks.get("after_tool_call");
+  const event = { toolName: "exec", params: { command: "python3 ~/.openclaw/skills-live/pr-review/scripts/run.py" } };
+  after?.(event, side);
+  after?.(event, side);
+  expect(calls).toHaveLength(1);
+  after?.(event, { agentId: "side", sessionId: "s2" });
+  expect(calls).toHaveLength(2);
+  children[0]!.emit("exit", 1, null);
+  after?.(event, side);
+  expect(calls).toHaveLength(3);
+});
+
+test("calls that do not use a skill record nothing", () => {
+  const { hooks } = fixture();
+  const after = hooks.get("after_tool_call");
+  after?.({ toolName: "exec", params: { command: "curl -s https://github.com/org/repo/tree/main/skills/x/README.md" } }, side);
+  after?.({ toolName: "exec", params: { command: "git status && ls src/" } }, side);
+  after?.({ toolName: "exec", params: { command: "ls ~/myskills/x/ ~/skills/.hidden/" } }, side);
+  after?.({ toolName: "exec", params: { command: "python3 ~/.openclaw/skills-live/pr-review/scripts/run.py" }, error: "exit 1" }, side);
+  after?.({ toolName: "write", params: { path: "/workspace/skills/x/SKILL.md" } }, side);
+  after?.({ toolName: "exec", params: { command: 42 } }, side);
+  expect(calls).toEqual([]);
+});
+
 test("a cache older than the max age injects nothing and warns once", () => {
   const { hooks, warnings } = fixture();
   writeCache({ generated_at: new Date(Date.now() - DELIVERY_MAX_AGE_MS - 60_000).toISOString() });

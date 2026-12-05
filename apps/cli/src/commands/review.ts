@@ -1,5 +1,7 @@
 // sil review: list, show, accept, reject, rehome, retire, delete staged artifacts.
+// sil skill-patch stage: propose a diff to a skill in the world's patch_repo.
 
+import { readFileSync } from "node:fs";
 import type { ArtifactType } from "@sil/core";
 import { loadConfig, worldNamed } from "@sil/core";
 import { resolveWorld } from "../common.ts";
@@ -18,7 +20,10 @@ export function cmdReviewList(opts: ReviewListOptions, deps: Deps = defaultDeps)
     return 0;
   }
   for (const it of items) {
-    console.log(`${it.pattern.padEnd(30)} ${it.artifact_type.padEnd(6)} count=${String(it.count).padEnd(3)} branch=${it.branch}`);
+    // A skill-patch names the file it would change in the other repo instead
+    // of a count: it is merged by a pull request there, not by evidence here.
+    const tail = it.patch_target ? `patch=${it.patch_target}` : `count=${String(it.count).padEnd(3)}`;
+    console.log(`${it.pattern.padEnd(30)} ${it.artifact_type.padEnd(6)} ${tail} branch=${it.branch}`);
   }
   return 0;
 }
@@ -26,20 +31,33 @@ export function cmdReviewList(opts: ReviewListOptions, deps: Deps = defaultDeps)
 export interface ReviewShowOptions {
   world?: string;
   diff?: boolean;
+  json?: boolean;
 }
 
 export function cmdReviewShow(pattern: string, opts: ReviewShowOptions, deps: Deps = defaultDeps): number {
   const cfg = loadConfig();
   const world = resolveWorld(cfg, opts.world);
+  const detail = deps.review.detail(world, cfg, pattern);
+  const isPatch = detail.artifact_type === "skill-patch";
+  if (opts.json) {
+    const out = isPatch ? deps.review.skillPatchView(world, cfg, pattern) : detail;
+    process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+    return 0;
+  }
   if (opts.diff) {
     const d = deps.review.diff(world, cfg, pattern);
+    if (isPatch) {
+      // Exactly the unified diff, so `git apply` can read the output as is.
+      process.stdout.write(d.diff);
+      return 0;
+    }
     console.log(d.diff);
     console.log(`\nreviewed_state: ${d.reviewed_state}`);
     return 0;
   }
-  const detail = deps.review.detail(world, cfg, pattern);
   console.log(`pattern: ${detail.pattern}`);
   console.log(`type: ${detail.artifact_type}  path: ${detail.artifact_path}`);
+  if (detail.patch_target) console.log(`patch: ${detail.patch_target}`);
   console.log(`branch: ${detail.branch}  count: ${detail.count}`);
   console.log(`reviewed_state: ${detail.reviewed_state}`);
   if (detail.accept_blocked) console.log(`accept blocked: ${detail.accept_blocked}`);
@@ -57,7 +75,7 @@ export function cmdReviewAccept(pattern: string, opts: ReviewAcceptOptions, deps
   const cfg = loadConfig();
   const world = worldNamed(cfg, opts.world);
   const out = deps.review.accept(world, cfg, pattern, opts.reviewedState);
-  const what = out.status === "retired" ? "retired" : "accepted";
+  const what = out.status === "retired" ? "retired" : out.artifact_type === "skill-patch" ? "recorded the accepted skill-patch" : "accepted";
   console.log(`${what} ${pattern} in world ${world.name}`);
   // The local merge stands; the remote half did not, and the human must see why.
   if (out.remote_error) process.stderr.write(`warning: ${out.remote_error}\n`);
@@ -136,5 +154,35 @@ export function cmdReviewDelete(pattern: string, opts: ReviewDeleteOptions, deps
   if (out.branch_deleted) console.log(`discarded the staged branch ${out.branch_deleted}`);
   if (out.removed) console.log(`removed ${out.removed}`);
   if (out.kept) console.log(`left the inline file in place: ${out.kept}`);
+  return 0;
+}
+
+export interface SkillPatchStageOptions {
+  world: string;
+  target: string;
+  file: string;
+  rationale: string;
+  pattern?: string;
+  evidence?: string[];
+  json?: boolean;
+}
+
+export function cmdSkillPatchStage(opts: SkillPatchStageOptions, deps: Deps = defaultDeps): number {
+  const cfg = loadConfig();
+  const world = worldNamed(cfg, opts.world);
+  const revised = readFileSync(opts.file, "utf8");
+  const out = deps.review.stageSkillPatch(world, cfg, {
+    target: opts.target,
+    revised,
+    rationale: opts.rationale,
+    evidence: opts.evidence ?? [],
+    ...(opts.pattern ? { pattern: opts.pattern } : {}),
+  });
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+    return 0;
+  }
+  console.log(`staged skill-patch ${out.pattern} for ${out.patch.repo}:${out.patch.target_path} on ${out.branch} in world ${world.name}`);
+  console.log(`review it: sil review show ${out.pattern} --world ${world.name} --json`);
   return 0;
 }

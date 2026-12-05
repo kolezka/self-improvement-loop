@@ -39,16 +39,17 @@ export function snapshot(world: World, repo: string, defaultRef: string, pattern
   if (branchSha && baseSha) {
     // Keys inserted in sorted order and no separator whitespace, so the digest
     // matches the canonical form byte for byte across implementations.
-    const canonical = JSON.stringify({
+    const fields: Record<string, unknown> = {
       base_ref: defaultRef,
       base_sha: baseSha,
       branch,
       branch_sha: branchSha,
-      pattern,
-      repo: resolve(repo),
-      version: 1,
-      world: world.name,
-    });
+    };
+    // A skill-patch binds its own content too, so accepting a restaged patch
+    // with a different base or diff is refused even if the branch were reused.
+    const patch = patchFields(world, repo, branchSha, pattern);
+    Object.assign(fields, { pattern, ...(patch ? { patch } : {}), repo: resolve(repo), version: 1, world: world.name });
+    const canonical = JSON.stringify(fields);
     digest = createHash("sha256").update(DIGEST_PREFIX + canonical, "utf8").digest("hex");
   }
   return {
@@ -61,6 +62,27 @@ export function snapshot(world: World, repo: string, defaultRef: string, pattern
     base_sha: baseSha,
     reviewed_state: digest,
   };
+}
+
+/** The skill-patch fields that feed `reviewed_state`, or null when the branch
+ * carries no skill-patch record. Unparseable records hash as their raw text,
+ * so show and accept still refuse them on their own. */
+function patchFields(world: World, repo: string, sha: string, pattern: string): Record<string, string> | null {
+  const { found, text } = git.show(repo, sha, artifacts.artifactRel(world, "skill-patch", pattern));
+  if (!found) return null;
+  const sha256 = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
+  try {
+    const p = (JSON.parse(text) as { patch?: Record<string, unknown> }).patch ?? {};
+    return {
+      base_blob: String(p["base_blob"] ?? ""),
+      base_commit: String(p["base_commit"] ?? ""),
+      diff_sha256: sha256(String(p["diff"] ?? "")),
+      repo: String(p["repo"] ?? ""),
+      target_path: String(p["target_path"] ?? ""),
+    };
+  } catch {
+    return { raw_sha256: sha256(text) };
+  }
 }
 
 /** For a strict read: `rel` at commit `sha`, with any git failure raised as
@@ -164,6 +186,12 @@ export function foreignChanges(
   pattern: string,
   artifactType: ArtifactType,
 ): ForeignChanges {
+  // A skill-patch branch carries its record and the ledger, nothing else.
+  if (artifactType === "skill-patch") {
+    const own = new Set([ledgerRel(world), artifacts.artifactRel(world, "skill-patch", pattern)]);
+    const touched = git.commitPaths(repo, snap.base_sha, snap.branch_sha);
+    return { paths: touched.filter((p) => !own.has(p)).sort(), ruleTags: [] };
+  }
   const allowed = new Set(artifacts.allowedPaths(world, pattern));
   const rulesRel = artifacts.artifactRel(world, "rule", pattern);
   const touched = git.commitPaths(repo, snap.base_sha, snap.branch_sha);

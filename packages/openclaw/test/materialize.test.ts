@@ -128,130 +128,130 @@ describe("materialize", () => {
 });
 
 describe("enqueue store sessions", () => {
-  test("cold-archived session is skipped with a reason", () => {
+  test("cold-archived session is skipped with a reason", async () => {
     const file = store(AGENT, [session("s1", { coldOnly: true })]);
     const db = open(file);
     expect(materializeSession(db, AGENT, windowOf(db, "s1"))).toEqual({ skipped: SKIPPED_COLD_ARCHIVED });
-    const result = enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() });
+    const result = await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() });
     expect(result.status).toBe("skipped");
     expect(loadEntry("done", "s1")?.result).toBe(SKIPPED_COLD_ARCHIVED);
     expect(loadEntry("pending", "s1")).toBeNull();
   });
 
-  test("a retired entry carries the agent workspace as cwd and its owning world", () => {
+  test("a retired entry carries the agent workspace as cwd and its owning world", async () => {
     store(AGENT, [session("s1", { coldOnly: true })]);
-    const result = enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() });
+    const result = await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() });
     const entry = loadEntry("done", "s1");
     expect(entry?.cwd).toBe(join(ocDir, "workspace"));
     expect(entry?.world).not.toBe("");
     expect(result.world).toBe(entry!.world);
   });
 
-  test("unavailable reason is recorded", () => {
+  test("unavailable reason is recorded", async () => {
     store(AGENT, [session("empty", { events: [] }), session("full")]);
-    enqueueStoreSession(cfg(), AGENT, "empty", { ended: true, unavailable: "incognito", env: env() });
+    await enqueueStoreSession(cfg(), AGENT, "empty", { ended: true, unavailable: "incognito", env: env() });
     expect(loadEntry("done", "empty")?.result).toBe(SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX + "incognito");
 
-    const queued = enqueueStoreSession(cfg(), AGENT, "full", { ended: true, unavailable: "incognito", env: env() });
+    const queued = await enqueueStoreSession(cfg(), AGENT, "full", { ended: true, unavailable: "incognito", env: env() });
     expect(queued.status).toBe("queued");
     expect(loadEntry("pending", "full")).not.toBeNull();
     expect(loadEntry("done", "full")).toBeNull();
   });
 
-  test("an unavailable session is queued once the scan finds its events", () => {
+  test("an unavailable session is queued once the scan finds its events", async () => {
     const file = store(AGENT, [session("s1", { events: [] })]);
-    enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, unavailable: "incognito", env: env() });
+    await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, unavailable: "incognito", env: env() });
     expect(loadEntry("done", "s1")).not.toBeNull();
 
     appendEvents(file, "s1", sampleEvents("s1", work), 1_760_000_100_000);
-    const [result] = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const [result] = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     expect(result!.status).toBe("queued");
     expect(loadEntry("pending", "s1")?.transcript_path).toBe(materializedFile(AGENT, "s1"));
   });
 
-  test("a session with no events and no reason is reported, not retired", () => {
+  test("a session with no events and no reason is reported, not retired", async () => {
     store(AGENT, [session("s1", { events: [] })]);
-    const result = enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    const result = await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
     expect(result.status).toBe("skipped");
     expect(result.reason).toContain("no transcript events");
     expect(loadEntry("done", "s1")).toBeNull();
     expect(loadEntry("pending", "s1")).toBeNull();
   });
 
-  test("an undecodable session lands in failed with the session id and seq", () => {
+  test("an undecodable session lands in failed with the session id and seq", async () => {
     const file = store(AGENT, [session("s1", { zstd: true })]);
     const rw = new Database(file);
     rw.query("UPDATE transcript_events SET event_zstd = ? WHERE seq = 1").run(new Uint8Array([1, 2, 3, 4]));
     rw.close();
-    const result = enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    const result = await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
     expect(result.status).toBe("failed");
     expect(loadEntry("failed", "s1")?.result).toContain("s1#1");
     expect(loadEntry("pending", "s1")).toBeNull();
   });
 
-  test("a headerless session lands in failed and the scan goes on to the next one", () => {
+  test("a headerless session lands in failed and the scan goes on to the next one", async () => {
     store(AGENT, [
       session("good", { updatedAt: Date.now() - 2000 }),
       session("headless", { events: [{ type: "message", message: { role: "user", content: "hi" } }], updatedAt: Date.now() - 1000 }),
     ]);
-    const results = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const results = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     expect(Object.fromEntries(results.map((r) => [r.session_id, r.status]))).toEqual({ good: "queued", headless: "failed" });
     expect(loadEntry("failed", "headless")?.result).toContain("cwd");
     expect(loadEntry("pending", "good")).not.toBeNull();
   });
 
-  test("a rescan of an unchanged session leaves its pending entry alone", () => {
+  test("a rescan of an unchanged session leaves its pending entry alone", async () => {
     store(AGENT, [session("s1", { updatedAt: Date.now() - 60_000 })]);
-    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     const before = loadEntry("pending", "s1");
-    const again = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const again = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     expect(again.map((r) => [r.status, r.reason])).toEqual([["skipped", "unchanged since queued"]]);
     expect(loadEntry("pending", "s1")).toEqual(before);
   });
 
-  test("a rescan after new events refreshes the entry", () => {
+  test("a rescan after new events refreshes the entry", async () => {
     const file = store(AGENT, [session("s1", { updatedAt: Date.now() - 60_000 })]);
-    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     const before = loadEntry("pending", "s1")!;
     appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
-    const again = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const again = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     expect(again[0]!.status).toBe("updated");
     expect(loadEntry("pending", "s1")!.stops).toBe(before.stops + 1);
   });
 
-  test("a window the store closed is queued as ended", () => {
+  test("a window the store closed is queued as ended", async () => {
     store(AGENT, [session("s1", { endedAt: Date.now() - 1000, updatedAt: Date.now() - 2000 })]);
-    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     expect(loadEntry("pending", "s1")?.ended).toBe(true);
   });
 
-  test("scan only queues allowlisted agents", () => {
+  test("scan only queues allowlisted agents", async () => {
     store(AGENT, [session("sf1"), session("sf2", { updatedAt: 1_760_000_001_000 })]);
     store("inkitt", [session("ik1")]);
-    const results = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const results = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     expect(results.map((r) => r.session_id)).toEqual(["sf2", "sf1"]);
     expect(results.every((r) => r.status === "queued")).toBe(true);
     expect(loadEntry("pending", "ik1")).toBeNull();
   });
 
-  test("scan reports an agent without a store as an error", () => {
+  test("scan reports an agent without a store as an error", async () => {
     store(AGENT, [session("sf1")]);
-    const results = scanStore(cfg(), { agents: [AGENT, "ghost"], maxAgeHours: 0, env: env() });
+    const results = await scanStore(cfg(), { agents: [AGENT, "ghost"], maxAgeHours: 0, env: env() });
     const ghost = results.find((r) => r.status === "error");
     expect(ghost?.reason).toContain(agentStoreFile("ghost", env()));
     expect(results.some((r) => r.session_id === "sf1" && r.status === "queued")).toBe(true);
   });
 
-  test("scan honors the age window", () => {
+  test("scan honors the age window", async () => {
     const now = Date.now();
     store(AGENT, [session("old", { updatedAt: now - 5 * 3_600_000 }), session("new", { updatedAt: now - 60_000 })]);
-    const results = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 1, env: env() });
+    const results = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 1, env: env() });
     expect(results.map((r) => r.session_id)).toEqual(["new"]);
   });
 
-  test("queue entry points at the materialized file", () => {
+  test("queue entry points at the materialized file", async () => {
     store(AGENT, [session("s1")]);
-    enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, world: "default", env: env() });
+    await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, world: "default", env: env() });
     const entry = loadEntry("pending", "s1")!;
     expect(entry.transcript_path).toBe(materializedFile(AGENT, "s1"));
     expect(entry.world).toBe("default");
@@ -260,9 +260,9 @@ describe("enqueue store sessions", () => {
     expect(entry.ended).toBe(true);
   });
 
-  test("worker reads a materialized session end to end", () => {
+  test("worker reads a materialized session end to end", async () => {
     store(AGENT, [session("s1")]);
-    enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
     const entry = loadEntry("pending", "s1")!;
     const pack = evidencePack(entry.transcript_path, entry.cwd);
     expect(pack.counts.user_prompts).toBeGreaterThanOrEqual(1);
@@ -279,27 +279,27 @@ describe("review fixes", () => {
     return dir;
   }
 
-  test("enqueue does not write the pending row while the worker holds the session lock", () => {
+  test("enqueue does not write the pending row while the worker holds the session lock", async () => {
     store(AGENT, [session("s1", { updatedAt: Date.now() - 60_000 })]);
     const file = agentStoreFile(AGENT, env());
-    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     const before = loadEntry("pending", "s1");
     appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
     const lock = holdSessionLock("s1");
     try {
-      expect(() => enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() })).toThrow(DirLockTimeout);
+      await expect(enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() })).rejects.toThrow(DirLockTimeout);
     } finally {
       rmSync(lock, { recursive: true, force: true });
     }
     expect(loadEntry("pending", "s1")).toEqual(before);
   });
 
-  test("a scan skips a session whose lock is held and queues the rest", () => {
+  test("a scan skips a session whose lock is held and queues the rest", async () => {
     store(AGENT, [session("busy", { updatedAt: Date.now() - 2000 }), session("free", { updatedAt: Date.now() - 1000 })]);
     const lock = holdSessionLock("busy");
     let results;
     try {
-      results = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+      results = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     } finally {
       rmSync(lock, { recursive: true, force: true });
     }
@@ -309,7 +309,7 @@ describe("review fixes", () => {
     expect(loadEntry("pending", "busy")).toBeNull();
     expect(loadEntry("pending", "free")).not.toBeNull();
     // The skip leaves nothing behind: the next scan queues it.
-    const again = Object.fromEntries(scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() }).map((r) => [r.session_id, r.status]));
+    const again = Object.fromEntries((await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() })).map((r) => [r.session_id, r.status]));
     expect(again["busy"]).toBe("queued");
   });
 
@@ -332,57 +332,57 @@ describe("review fixes", () => {
     expect(statSync(materializedFile(AGENT, "s1")).ino).toBe(ino);
   });
 
-  test("a decode failure moves a queued older snapshot to failed", () => {
+  test("a decode failure moves a queued older snapshot to failed", async () => {
     const file = store(AGENT, [session("s1", { zstd: true })]);
-    enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
     expect(loadEntry("pending", "s1")).not.toBeNull();
     const rw = new Database(file);
     rw.query("UPDATE transcript_events SET event_zstd = ? WHERE seq = 1").run(new Uint8Array([1, 2, 3, 4]));
     rw.close();
-    const result = enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    const result = await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
     expect([result.status, loadEntry("pending", "s1"), loadEntry("failed", "s1")?.result]).toEqual(["failed", null, expect.stringContaining("s1#1")]);
   });
 
-  test("a decode failure on a reflected session is reported as an error", () => {
+  test("a decode failure on a reflected session is reported as an error", async () => {
     const file = store(AGENT, [session("s1", { zstd: true })]);
-    enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
     const entry = loadEntry("pending", "s1")!;
     writeEntry("done", { ...entry, result: "reflected" });
     rmSync(join(paths.queueDir("pending"), "s1.json"));
     const rw = new Database(file);
     rw.query("UPDATE transcript_events SET event_zstd = ? WHERE seq = 1").run(new Uint8Array([1, 2, 3, 4]));
     rw.close();
-    const result = enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    const result = await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
     expect([result.status, result.reason]).toEqual(["error", expect.stringContaining("s1#1")]);
   });
 
-  test("an unchanged session retired below min_tool_uses is not queued again", () => {
+  test("an unchanged session retired below min_tool_uses is not queued again", async () => {
     store(AGENT, [session("s1", { endedAt: Date.now() - 1000, updatedAt: Date.now() - 2000 })]);
-    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     const entry = loadEntry("pending", "s1")!;
     writeEntry("done", { ...entry, result: SKIPPED_BELOW_MIN_TOOL_USES });
     rmSync(join(paths.queueDir("pending"), "s1.json"));
-    const again = scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    const again = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     expect([again[0]!.status, loadEntry("pending", "s1")]).toEqual(["skipped", null]);
   });
 
-  test("a session retired below min_tool_uses that grew is queued again", () => {
+  test("a session retired below min_tool_uses that grew is queued again", async () => {
     const file = store(AGENT, [session("s1", { updatedAt: Date.now() - 2000 })]);
-    scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     const entry = loadEntry("pending", "s1")!;
     writeEntry("done", { ...entry, result: SKIPPED_BELOW_MIN_TOOL_USES });
     rmSync(join(paths.queueDir("pending"), "s1.json"));
     appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
-    expect(scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() })[0]!.status).toBe("queued");
+    expect((await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() }))[0]!.status).toBe("queued");
   });
 
-  test("an automatic enqueue keeps an explicitly forced world", () => {
+  test("an automatic enqueue keeps an explicitly forced world", async () => {
     const multi = Config.parse({ worlds: [{ name: "default" }, { name: "gateway" }] });
     store(AGENT, [session("s1", { updatedAt: Date.now() - 60_000 })]);
     const file = agentStoreFile(AGENT, env());
-    enqueueStoreSession(multi, AGENT, "s1", { world: "gateway", env: env() });
+    await enqueueStoreSession(multi, AGENT, "s1", { world: "gateway", env: env() });
     appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
-    const result = enqueueStoreSession(multi, AGENT, "s1", { ended: true, env: env() });
+    const result = await enqueueStoreSession(multi, AGENT, "s1", { ended: true, env: env() });
     const entry = loadEntry("pending", "s1")!;
     expect([result.world, entry.world, entry.world_forced, entry.ended]).toEqual(["gateway", "gateway", true, true]);
   });

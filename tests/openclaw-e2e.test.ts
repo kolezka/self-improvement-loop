@@ -130,7 +130,7 @@ describe("OpenClaw gateway: session to lesson to the next turn", () => {
     buildStore(file, [{ id: "oc-1", key: `agent:${AGENT}:oc-1`, events: workedSession("oc-1", workspace), updatedAt: Date.now() }]);
 
     const cfg = loadConfig();
-    const queued = scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 });
+    const queued = await scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 });
     expect(queued.map((r) => [r.session_id, r.status])).toEqual([["oc-1", "queued"]]);
     // An open window has no ended flag; mark it the way session_end would.
     const entry = store.loadEntry("pending", "oc-1")!;
@@ -160,12 +160,12 @@ describe("OpenClaw gateway: a periodic scan during reflection", () => {
     buildStore(file, [{ id: "oc-2", key: `agent:${AGENT}:oc-2`, events: workedSession("oc-2", workspace), updatedAt: Date.now() - 60_000, endedAt: Date.now() - 30_000 }]);
 
     const cfg = loadConfig();
-    expect(scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 }).map((r) => r.status)).toEqual(["queued"]);
+    expect((await scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 })).map((r) => r.status)).toEqual(["queued"]);
     let criticCalls = 0;
     const scanningChat: ChatFn = async (role, ...rest) => {
       if (role === "critic") {
         criticCalls++;
-        scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 });
+        await scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 });
       }
       return fakeChat(role, ...rest);
     };
@@ -177,13 +177,13 @@ describe("OpenClaw gateway: a periodic scan during reflection", () => {
 });
 
 describe("OpenClaw gateway: enqueue and the worker share the session lock", () => {
-  test("the worker cannot finalize a session while an OpenClaw enqueue holds its lock", () => {
+  test("the worker cannot finalize a session while an OpenClaw enqueue holds its lock", async () => {
     const workspace = join(tmp, "openclaw", "workspace");
     mkdirSync(workspace, { recursive: true });
     const file = agentStoreFile(AGENT, process.env);
     mkdirSync(dirname(file), { recursive: true });
     buildStore(file, [{ id: "oc-3", key: `agent:${AGENT}:oc-3`, events: workedSession("oc-3", workspace), updatedAt: Date.now() - 60_000 }]);
-    expect(scanStore(loadConfig(), { agents: [AGENT], maxAgeHours: 24 }).map((r) => r.status)).toEqual(["queued"]);
+    expect((await scanStore(loadConfig(), { agents: [AGENT], maxAgeHours: 24 })).map((r) => r.status)).toEqual(["queued"]);
     const entry = store.loadEntry("pending", "oc-3")!;
     withSessionLock("oc-3", () => {
       expect(() => worker.moveToTerminal(entry, "done", "reflected")).toThrow(DirLockTimeout);

@@ -260,7 +260,7 @@ describe("sil openclaw scan and enqueue from the SQLite store", () => {
     out = [];
     expect(await run(["openclaw", "status", "--json"])).toBe(0);
     const status = JSON.parse(out.join("\n")) as { stores: unknown[] };
-    expect(status.stores).toEqual([{ agent: "software-factory", sessions: 2, queued: 1 }]);
+    expect(status.stores).toEqual([{ agent: "software-factory", engine: "sqlite", sessions: 2, queued: 1 }]);
   });
 
   test("status exits 1 and names the store that cannot be read", async () => {

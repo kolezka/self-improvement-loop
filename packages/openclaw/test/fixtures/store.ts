@@ -98,3 +98,45 @@ export function sampleEvents(sessionId: string, cwd: string, prompt = "fix the b
     { type: "message", message: { role: "assistant", content: [{ type: "text", text: "done" }] } },
   ];
 }
+
+/** The 8 KB stub OpenClaw 2026.11 leaves at the agent's SQLite path when
+ * `storage.engine` is "postgres": only the anchor naming the schema. */
+export function buildAnchorStub(file: string, schema: string, engine = "postgres"): void {
+  const db = new Database(file, { create: true });
+  try {
+    db.run("CREATE TABLE openclaw_engine_anchor (store_id TEXT PRIMARY KEY, engine TEXT NOT NULL, schema TEXT NOT NULL)");
+    db.query("INSERT INTO openclaw_engine_anchor (store_id, engine, schema) VALUES ('agent', ?, ?)").run(engine, schema);
+  } finally {
+    db.close();
+  }
+}
+
+/** A Postgres connection faked over a fixture SQLite store with the same
+ * tables: the reader's SQL runs with the schema prefix removed and $n made
+ * ?n, information_schema is answered from PRAGMA, and int8 columns come back
+ * as strings like Bun.SQL returns them. Records every statement. */
+export function fakePgConnect(file: string, log: string[] = []) {
+  return async (_dsn: string, _env: NodeJS.ProcessEnv) => {
+    const db = new Database(file, { readonly: true });
+    const q = async (text: string, params: unknown[]): Promise<Array<Record<string, unknown>>> => {
+      log.push(text);
+      if (text.includes("information_schema.columns")) {
+        const tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
+        return tables.flatMap(({ name }) =>
+          (db.query(`PRAGMA table_info(${name})`).all() as Array<{ name: string }>).map((c) => ({ table_name: name, column_name: c.name })),
+        );
+      }
+      const sqliteText = text.replace(/"openclaw_agent_[0-9a-f]+"\./g, "").replace(/\$(\d+)/g, "?$1");
+      const rows = db.query(sqliteText).all(...(params as Array<string | number>)) as Array<Record<string, unknown>>;
+      return rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, typeof v === "number" ? String(v) : v])));
+    };
+    return {
+      async snapshot<T>(fn: (q: (text: string, params: unknown[]) => Promise<Array<Record<string, unknown>>>) => Promise<T>): Promise<T> {
+        return fn(q);
+      },
+      async close() {
+        db.close();
+      },
+    };
+  };
+}

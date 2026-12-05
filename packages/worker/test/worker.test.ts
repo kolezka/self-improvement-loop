@@ -1218,7 +1218,7 @@ describe("pending row retired to failed during the model call", () => {
     buildStore(storeFile, [], { omitEventColumns: ["event_zstd"] });
     let retired: { status: string } | null = null;
     const chat = async (): Promise<string> => {
-      retired = enqueueStoreSession(ConfigSchema.parse({}), "main", entry.session_id, { env: { OPENCLAW_CONFIG_DIR: ocDir } });
+      retired = await enqueueStoreSession(ConfigSchema.parse({}), "main", entry.session_id, { env: { OPENCLAW_CONFIG_DIR: ocDir } });
       return goodAnswer();
     };
 

@@ -1,0 +1,52 @@
+{
+  "id": "self-improvement-loop",
+  "name": "Self-improvement loop",
+  "description": "Queues finished sessions, delivers rules and lessons, and serves the sil console in the Control UI.",
+  "version": "0.4.0",
+  "uiCapabilities": [
+    "page",
+    "navigation"
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "sil": {
+        "type": "string",
+        "description": "Path to the sil executable. Overrides sil-config.json."
+      },
+      "world": {
+        "type": "string",
+        "description": "sil world that owns the delivery cache, usage events and console."
+      },
+      "agents": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": "Only these agents receive hook actions. An empty list disables them."
+      },
+      "cacheFile": {
+        "type": "string",
+        "description": "Absolute path to the delivery cache."
+      },
+      "webPort": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535,
+        "description": "Port of the sil web server on 127.0.0.1, used by the console page."
+      },
+      "tokenFile": {
+        "type": "string",
+        "description": "Absolute path to the sil web token file."
+      }
+    }
+  },
+  "controlUi": {
+    "entry": "dist/control-ui/02eeb2cb5e0c7905f5be765c266a67d301ae3e67f08cdc9107a6594012ce8486/index.js",
+    "styles": [
+      "dist/control-ui/02eeb2cb5e0c7905f5be765c266a67d301ae3e67f08cdc9107a6594012ce8486/index.css"
+    ]
+  }
+}

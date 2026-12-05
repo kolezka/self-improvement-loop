@@ -269,6 +269,19 @@ describe("enqueue store sessions", () => {
   });
 });
 
+describe("tool_uses", () => {
+  const call = (id: string, name: string, args: Record<string, unknown>) => ({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }] } });
+
+  test("a store enqueue counts the toolCall blocks of the materialized transcript", async () => {
+    const file = store(AGENT, [session("s1", { events: [...sampleEvents("s1", work), call("t1", "exec", { command: "ls" }), call("t2", "read", { path: "/x/SKILL.md" })], updatedAt: Date.now() - 2000 })]);
+    await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    expect(loadEntry("pending", "s1")?.tool_uses).toBe(2);
+    appendEvents(file, "s1", [call("t3", "exec", { command: "pwd" })], Date.now() + 1000);
+    await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
+    expect(loadEntry("pending", "s1")?.tool_uses).toBe(3);
+  });
+});
+
 describe("review fixes", () => {
   // The worker holds this lock across its generation compare and terminal
   // move (packages/worker/src/index.ts moveToTerminal).

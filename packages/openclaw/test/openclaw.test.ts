@@ -126,6 +126,14 @@ describe("enqueueSession", () => {
     expect(entry?.stops).toBe(1);
   });
 
+  test("counts the transcript's tool calls into tool_uses", () => {
+    const file = writeSession("main", "s1", tmp);
+    const call = (id: string) => JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name: "exec", arguments: { command: "ls" } }] } });
+    writeFileSync(file, readFileSync(file, "utf8") + call("t1") + "\n" + call("t2") + "\n", "utf8");
+    enqueueSession(cfg(), findSession("s1")!, { ended: true });
+    expect(loadEntry("pending", "s1")?.tool_uses).toBe(2);
+  });
+
   test("a second call updates the same entry", () => {
     writeSession("main", "s1", tmp);
     enqueueSession(cfg(), findSession("s1")!);

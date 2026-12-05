@@ -103,6 +103,57 @@ retired as `done` with the reason. It carries the agent workspace as its `cwd`
 and the world that owns it. A session that is unavailable now but later shows
 events is queued again by the next scan.
 
+### Postgres session store
+
+OpenClaw 2026.11 can keep agent sessions in Postgres
+(`storage: { engine: "postgres" }` in `openclaw.json`). Each agent then gets a
+schema `openclaw_agent_<hex>` with the same tables as the SQLite store, and the
+file at `agents/<agent>/agent/openclaw-agent.sqlite` shrinks to a stub whose
+`openclaw_engine_anchor` table names that schema. sil opens the file first:
+an anchor with engine `postgres` sends `scan`, `enqueue` and `status` to the
+schema it names; any other file is read as SQLite, as before. The schema name
+must match `openclaw_agent_<lowercase hex>` or the store is refused.
+
+| Variable | Meaning |
+| --- | --- |
+| `OPENCLAW_DATABASE_DSN` | the `postgres://` URL, the same variable the gateway reads |
+| `SIL_OPENCLAW_PG_DSN_ENV` | read the DSN from this variable instead |
+| `SIL_OPENCLAW_PG_CA_FILE` | PEM file of the CA that signed the server certificate |
+| `SIL_OPENCLAW_PG_TLS_INSECURE=1` | encrypt, but do not verify the server certificate |
+
+Without a DSN a Postgres-anchored agent is an error in `status` and `scan`
+(exit 1), and `enqueue` exits 2. It is never reported as an empty store. The
+DSN is never printed: driver errors are passed on with it and its password
+removed.
+
+TLS: sil verifies the server certificate and host name by default, even when
+the DSN says `sslmode=require`, which in libpq means "encrypt, never verify".
+A managed Postgres with a private CA needs `SIL_OPENCLAW_PG_CA_FILE`. Use
+`SIL_OPENCLAW_PG_TLS_INSECURE=1` only if the CA cannot be obtained; it accepts
+any certificate, so anyone on the path can read the transcripts. A DSN with
+`sslmode=disable` connects without TLS.
+
+sil only reads. The connection starts with
+`default_transaction_read_only=on`, sets `SET SESSION CHARACTERISTICS AS
+TRANSACTION READ ONLY`, and reads each session in one `READ ONLY REPEATABLE
+READ` transaction. Give it its own login that cannot write anyway:
+
+```sql
+CREATE ROLE sil_reader LOGIN PASSWORD '...';
+GRANT CONNECT ON DATABASE openclaw TO sil_reader;
+-- once per agent schema:
+GRANT USAGE ON SCHEMA openclaw_agent_416b4a95c3474bd6 TO sil_reader;
+GRANT SELECT ON openclaw_agent_416b4a95c3474bd6.transcript_events,
+  openclaw_agent_416b4a95c3474bd6.session_windows,
+  openclaw_agent_416b4a95c3474bd6.session_transcript_active_events,
+  openclaw_agent_416b4a95c3474bd6.session_transcript_cold_archives
+  TO sil_reader;
+```
+
+A role without `USAGE` on the schema sees no columns, and `status` reports the
+schema as missing or not granted. A schema OpenClaw adds for a new agent needs
+its own grants.
+
 ## Rules and lessons in
 
 `sil openclaw deliver --world <w>` writes
@@ -291,7 +342,7 @@ removed from the config after enqueue still fails the entry at reflect time
 | --- | --- |
 | `sil openclaw install [--world] [--agents] [--enable]` | copy the plugin, write its config, optionally enable it |
 | `sil openclaw status [--json]` | install state, skill grant, session and queue counts per agent store; exit 1 if a store cannot be read |
-| `sil openclaw scan --agents <ids> [--max-age-hours n]` | queue sessions from the SQLite stores |
+| `sil openclaw scan --agents <ids> [--max-age-hours n]` | queue sessions from the agent stores (SQLite or Postgres) |
 | `sil openclaw enqueue --session <id> --agent <id> [--ended] [--unavailable <reason>]` | queue one session |
 | `sil openclaw deliver --world <w>` | write the plugin's delivery cache |
 | `sil openclaw delivered --world <w> --session <id> --lessons <a,b>` | count a delivery once per session |

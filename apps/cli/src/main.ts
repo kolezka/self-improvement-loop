@@ -301,7 +301,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .command("scan")
     .description("queue OpenClaw session transcripts for reflection")
     .option("--world <name>", "force a world instead of resolving one per session cwd")
-    .option("--agents <ids>", "comma separated agent ids whose SQLite stores are scanned")
+    .option("--agents <ids>", "comma separated agent ids whose stores (SQLite or Postgres) are scanned")
     .option("--max-age-hours <n>", "", intOption)
     .option("--json")
     .action(wire((opts) => cmdOpenclawScan(opts)));

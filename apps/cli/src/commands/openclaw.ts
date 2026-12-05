@@ -123,7 +123,7 @@ export interface ScanOptions {
   json?: boolean;
 }
 
-export function cmdOpenclawScan(opts: ScanOptions): number {
+export async function cmdOpenclawScan(opts: ScanOptions): Promise<number> {
   requireOpenclaw();
   const cfg = loadConfig();
   // No --world: each session goes to the world that owns its own cwd, not the
@@ -131,7 +131,7 @@ export function cmdOpenclawScan(opts: ScanOptions): number {
   if (opts.agents !== undefined) {
     const agents = opts.agents.split(",").map((a) => a.trim()).filter((a) => a !== "");
     if (agents.length === 0) throw new ValidationError("--agents needs at least one agent id");
-    const results = scanStore(cfg, { agents, maxAgeHours: opts.maxAgeHours ?? 0, world: opts.world });
+    const results = await scanStore(cfg, { agents, maxAgeHours: opts.maxAgeHours ?? 0, world: opts.world });
     printResults(results, opts.json);
     return results.some((r) => r.status === "error") ? 1 : 0;
   }
@@ -149,14 +149,14 @@ export interface EnqueueOptions {
   json?: boolean;
 }
 
-export function cmdOpenclawEnqueue(opts: EnqueueOptions): number {
+export async function cmdOpenclawEnqueue(opts: EnqueueOptions): Promise<number> {
   requireOpenclaw();
   if (!opts.session) throw new ValidationError("--session <id> is required");
   const cfg = loadConfig();
-  // An agent with a SQLite store is read from the store; one without keeps
-  // the legacy JSONL path.
+  // An agent with a store file is read from the store (SQLite, or the
+  // Postgres schema its anchor names); one without keeps the legacy JSONL path.
   if (opts.agent !== undefined && existsSync(agentStoreFile(opts.agent))) {
-    const result = enqueueStoreSession(cfg, opts.agent, opts.session, {
+    const result = await enqueueStoreSession(cfg, opts.agent, opts.session, {
       ended: opts.ended === true,
       world: opts.world,
       unavailable: opts.unavailable,
@@ -207,11 +207,11 @@ export interface StatusOptions {
   json?: boolean;
 }
 
-export function cmdOpenclawStatus(opts: StatusOptions): number {
+export async function cmdOpenclawStatus(opts: StatusOptions): Promise<number> {
   const installed = ocPaths.installed();
   const workspace = installed ? ocPaths.workspaceDir() : null;
   const sessions = installed ? listSessions() : [];
-  const stores = installed ? storeStatus() : [];
+  const stores = installed ? await storeStatus() : [];
   const skillTargets = installed ? loadConfig().worlds.filter((world) => world.skills_link_dir).map((world) => {
     const { target, listed } = installSkillTargets({ world });
     return { world: world.name, target, listed };
@@ -242,7 +242,7 @@ export function cmdOpenclawStatus(opts: StatusOptions): number {
   for (const target of status.skill_targets) console.log(`${target.world}: ${formatSkillTarget(target)}`);
   console.log(`sessions         ${status.sessions} (${status.queued} pending in queue)`);
   for (const s of status.stores) {
-    console.log(`store ${s.agent.padEnd(10)} ${s.error ? `error: ${s.error}` : `${s.sessions} sessions (${s.queued} pending in queue)`}`);
+    console.log(`store ${s.agent.padEnd(10)} ${s.error ? `error: ${s.error}` : `${s.sessions} sessions (${s.queued} pending in queue)${s.engine === "postgres" ? ", postgres" : ""}`}`);
   }
   return status.stores.some((s) => s.error) ? 1 : 0;
 }

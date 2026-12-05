@@ -20,8 +20,21 @@ import * as ocPaths from "./paths.ts";
 import type { OpenclawSession } from "./sessions.ts";
 import { listSessions } from "./sessions.ts";
 import { materializedFile, materializeSession, SKIPPED_NO_EVENTS } from "./materialize.ts";
-import { agentStoreFile, checkSchema, listWindows, openStore, TranscriptDecodeError, TranscriptSchemaError, type StoreWindow } from "./store.ts";
-import type { Database } from "bun:sqlite";
+import { connectPg, PgAgentStore, snapshotReader, type PgConnect } from "./pgstore.ts";
+import {
+  agentStoreFile,
+  checkSchema,
+  getWindow,
+  listWindows,
+  openStore,
+  readStoreAnchor,
+  sqliteReader,
+  StoreUnavailableError,
+  TranscriptDecodeError,
+  TranscriptSchemaError,
+  type SessionReader,
+  type StoreWindow,
+} from "./store.ts";
 
 /** `failed`: the session was written to the failed bucket. `error`: nothing
  * was written (an agent without a store), the caller reports it and exits 1. */
@@ -53,9 +66,9 @@ export const SKIPPED_SESSION_LOCKED = "session locked by another writer, retried
 /** One session of a scan. A lock held past the wait (the worker or a hook
  * mid-write) skips only that session; the next scan picks it up. Any other
  * error still aborts the scan. */
-function scanOne(sessionId: string, world: string, fn: () => EnqueueResult): EnqueueResult {
+async function scanOne(sessionId: string, world: string, fn: () => Promise<EnqueueResult>): Promise<EnqueueResult> {
   try {
-    return fn();
+    return await fn();
   } catch (err) {
     if (!(err instanceof DirLockTimeout)) throw err;
     return { session_id: sessionId, status: "skipped", world, reason: SKIPPED_SESSION_LOCKED };
@@ -161,7 +174,12 @@ export function scanSessions(cfg: Config, opts: ScanOptions = {}): EnqueueResult
 
   for (const session of listSessions(opts.env ?? process.env)) {
     if (cutoff && session.mtime_ms < cutoff) continue;
-    out.push(scanOne(session.session_id, opts.world ?? "", () => enqueueSession(cfg, session, { ended: opts.ended, world: opts.world })));
+    try {
+      out.push(enqueueSession(cfg, session, { ended: opts.ended, world: opts.world }));
+    } catch (err) {
+      if (!(err instanceof DirLockTimeout)) throw err;
+      out.push({ session_id: session.session_id, status: "skipped", world: opts.world ?? "", reason: SKIPPED_SESSION_LOCKED });
+    }
   }
   return out;
 }
@@ -171,6 +189,8 @@ export interface StoreEnqueueOptions extends EnqueueOptions {
    * only when the store holds no events for the session. */
   unavailable?: string;
   env?: NodeJS.ProcessEnv;
+  /** Opens the Postgres connection of a Postgres-backed agent. Tests inject one. */
+  pgConnect?: PgConnect;
 }
 
 /** Retire a store session without a reflection. `done` (cold archived, no
@@ -212,18 +232,21 @@ function retireLocked(cfg: Config, agentId: string, sessionId: string, bucket: "
   return { session_id: sessionId, status: bucket === "done" ? "skipped" : "failed", world, reason: result };
 }
 
-/** Read the store window through publishing the transcript and the queue
- * update under the session lock, so neither a concurrent scan nor the
- * worker's terminal move can interleave with it. */
-function enqueueWindow(cfg: Config, db: Database, agentId: string, window: StoreWindow, opts: StoreEnqueueOptions): EnqueueResult {
-  return withSessionLock(window.session_id, () => enqueueWindowLocked(cfg, db, agentId, window, opts));
+/** Read the session, then publish the transcript and update the queue under
+ * the session lock, so neither a concurrent scan nor the worker's terminal
+ * move can interleave with the publish. A Postgres session is read before the
+ * lock (the lock is synchronous); materializeSession only publishes a snapshot
+ * newer than the one on disk, so a stale read cannot win. */
+async function enqueueWindow(cfg: Config, store: AgentStore, agentId: string, window: StoreWindow, opts: StoreEnqueueOptions): Promise<EnqueueResult> {
+  const prepared = await store.prepare(window);
+  return withSessionLock(window.session_id, () => enqueueWindowLocked(cfg, prepared.reader, agentId, prepared.window, opts));
 }
 
-function enqueueWindowLocked(cfg: Config, db: Database, agentId: string, window: StoreWindow, opts: StoreEnqueueOptions): EnqueueResult {
+function enqueueWindowLocked(cfg: Config, reader: SessionReader, agentId: string, window: StoreWindow, opts: StoreEnqueueOptions): EnqueueResult {
   const sessionId = window.session_id;
   let out;
   try {
-    out = materializeSession(db, agentId, window);
+    out = materializeSession(reader, agentId, window);
   } catch (err) {
     if (err instanceof TranscriptDecodeError) return retireLocked(cfg, agentId, sessionId, "failed", err.message, opts);
     throw err;
@@ -248,12 +271,68 @@ export interface StoreStatus {
   agent: string;
   sessions: number;
   queued: number;
+  /** Where the sessions live: the SQLite file, or Postgres for an anchored agent. */
+  engine?: "sqlite" | "postgres";
   error?: string;
 }
 
-/** Session and queue counts for every agent that has a SQLite store. A store
- * that cannot be read is reported with its error, not counted as empty. */
-export function storeStatus(env: NodeJS.ProcessEnv = process.env): StoreStatus[] {
+/** One agent's session store, SQLite or Postgres, behind the calls the queue
+ * makes. `prepare` reads one session completely, so the locked publish step
+ * stays synchronous. */
+interface AgentStore {
+  engine: "sqlite" | "postgres";
+  listWindows(sinceMs: number): Promise<StoreWindow[]>;
+  getWindow(sessionId: string): Promise<StoreWindow | null>;
+  prepare(window: StoreWindow): Promise<{ reader: SessionReader; window: StoreWindow }>;
+  close(): Promise<void>;
+}
+
+/** Open an agent's store and check its schema. The SQLite file is always the
+ * entry point: when its `openclaw_engine_anchor` names Postgres, the sessions
+ * are read from that schema, and a missing DSN is a StoreUnavailableError. */
+async function openAgentStore(agentId: string, env: NodeJS.ProcessEnv, connect: PgConnect = connectPg): Promise<AgentStore> {
+  const file = agentStoreFile(agentId, env);
+  const db = openStore(file);
+  let anchor;
+  try {
+    anchor = readStoreAnchor(db, file);
+    if (anchor.engine === "sqlite") checkSchema(db);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  if (anchor.engine === "sqlite") {
+    return {
+      engine: "sqlite",
+      listWindows: async (since) => listWindows(db, since),
+      getWindow: async (id) => getWindow(db, id),
+      prepare: async (window) => ({ reader: sqliteReader(db), window }),
+      close: async () => db.close(),
+    };
+  }
+  db.close();
+  const pg = await PgAgentStore.open(agentId, anchor.schema, env, connect);
+  return {
+    engine: "postgres",
+    listWindows: (since) => pg.listWindows(since),
+    getWindow: (id) => pg.getWindow(id),
+    prepare: async (window) => {
+      const snap = await pg.readSession(window.session_id);
+      // The snapshot's own window: its events and transcript_updated_at match.
+      return { reader: snapshotReader(snap), window: snap.window ?? window };
+    },
+    close: () => pg.close(),
+  };
+}
+
+export interface StoreStatusOptions {
+  pgConnect?: PgConnect;
+}
+
+/** Session and queue counts for every agent that has a store. A store that
+ * cannot be read (including a Postgres-backed agent without a DSN) is
+ * reported with its error, not counted as empty. */
+export async function storeStatus(env: NodeJS.ProcessEnv = process.env, opts: StoreStatusOptions = {}): Promise<StoreStatus[]> {
   const dir = ocPaths.agentsDir(env);
   if (!existsSync(dir)) return [];
   const out: StoreStatus[] = [];
@@ -266,12 +345,12 @@ export function storeStatus(env: NodeJS.ProcessEnv = process.env): StoreStatus[]
     }
     if (!existsSync(file)) continue;
     try {
-      const db = openChecked(agent, env);
+      const store = await openAgentStore(agent, env, opts.pgConnect);
       try {
-        const windows = listWindows(db, 0);
-        out.push({ agent, sessions: windows.length, queued: windows.filter((w) => loadEntry("pending", w.session_id) !== null).length });
+        const windows = await store.listWindows(0);
+        out.push({ agent, engine: store.engine, sessions: windows.length, queued: windows.filter((w) => loadEntry("pending", w.session_id) !== null).length });
       } finally {
-        db.close();
+        await store.close();
       }
     } catch (err) {
       out.push({ agent, sessions: 0, queued: 0, error: err instanceof Error ? err.message : String(err) });
@@ -280,23 +359,12 @@ export function storeStatus(env: NodeJS.ProcessEnv = process.env): StoreStatus[]
   return out;
 }
 
-function openChecked(agentId: string, env: NodeJS.ProcessEnv): Database {
-  const db = openStore(agentStoreFile(agentId, env));
-  try {
-    checkSchema(db);
-  } catch (err) {
-    db.close();
-    throw err;
-  }
-  return db;
-}
-
-/** Queue one session from an agent's SQLite store, read by primary key. */
-export function enqueueStoreSession(cfg: Config, agentId: string, sessionId: string, opts: StoreEnqueueOptions = {}): EnqueueResult {
+/** Queue one session from an agent's store, read by primary key. */
+export async function enqueueStoreSession(cfg: Config, agentId: string, sessionId: string, opts: StoreEnqueueOptions = {}): Promise<EnqueueResult> {
   const env = opts.env ?? process.env;
-  let db: Database;
+  let store: AgentStore;
   try {
-    db = openChecked(agentId, env);
+    store = await openAgentStore(agentId, env, opts.pgConnect);
   } catch (err) {
     if (err instanceof TranscriptSchemaError) {
       const message = err.message;
@@ -305,13 +373,11 @@ export function enqueueStoreSession(cfg: Config, agentId: string, sessionId: str
     throw err;
   }
   try {
-    const window = db
-      .query("SELECT session_id, session_key, started_at, ended_at, status, transcript_updated_at FROM session_windows WHERE session_id = ?")
-      .get(sessionId) as StoreWindow | null;
+    const window = await store.getWindow(sessionId);
     if (window === null) throw new Error(`no OpenClaw session ${sessionId} in the ${agentId} store`);
-    return enqueueWindow(cfg, db, agentId, window, opts);
+    return await enqueueWindow(cfg, store, agentId, window, opts);
   } finally {
-    db.close();
+    await store.close();
   }
 }
 
@@ -322,12 +388,14 @@ export interface StoreScanOptions {
   maxAgeHours: number;
   world?: string;
   env?: NodeJS.ProcessEnv;
+  pgConnect?: PgConnect;
 }
 
 /** Queue every session in the allowlisted agents' stores updated within the
- * window. A store that is missing or whose schema changed is one `error`
- * result for that agent; the other agents are still scanned. */
-export function scanStore(cfg: Config, opts: StoreScanOptions): EnqueueResult[] {
+ * window. A store that is missing, whose schema changed, or that cannot be
+ * reached (a Postgres-backed agent without a DSN) is one `error` result for
+ * that agent; the other agents are still scanned. */
+export async function scanStore(cfg: Config, opts: StoreScanOptions): Promise<EnqueueResult[]> {
   if (opts.agents.length === 0) throw new Error("scanStore needs at least one agent id");
   const env = opts.env ?? process.env;
   const since = opts.maxAgeHours > 0 ? Date.now() - opts.maxAgeHours * 3_600_000 : 0;
@@ -338,20 +406,20 @@ export function scanStore(cfg: Config, opts: StoreScanOptions): EnqueueResult[] 
       out.push({ session_id: "", status: "error", world: opts.world ?? "", reason: `agent ${agentId}: no OpenClaw store at ${file}` });
       continue;
     }
-    let db: Database;
+    let store: AgentStore;
     try {
-      db = openChecked(agentId, env);
+      store = await openAgentStore(agentId, env, opts.pgConnect);
     } catch (err) {
-      if (!(err instanceof TranscriptSchemaError)) throw err;
+      if (!(err instanceof TranscriptSchemaError) && !(err instanceof StoreUnavailableError)) throw err;
       out.push({ session_id: "", status: "error", world: opts.world ?? "", reason: `agent ${agentId}: ${err.message}` });
       continue;
     }
     try {
-      for (const window of listWindows(db, since)) {
-        out.push(scanOne(window.session_id, opts.world ?? "", () => enqueueWindow(cfg, db, agentId, window, { world: opts.world, env })));
+      for (const window of await store.listWindows(since)) {
+        out.push(await scanOne(window.session_id, opts.world ?? "", () => enqueueWindow(cfg, store, agentId, window, { world: opts.world, env })));
       }
     } finally {
-      db.close();
+      await store.close();
     }
   }
   return out;

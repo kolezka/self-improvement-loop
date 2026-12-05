@@ -2,11 +2,11 @@
 // dir. The worker, critic and evidence pack read that file unchanged, and its
 // mtime (transcript_updated_at) drives the worker's idle window.
 
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fsx, paths, SKIPPED_COLD_ARCHIVED } from "@sil/core";
-import { readSessionEvents, sessionSource, TranscriptDecodeError, type StoreWindow } from "./store.ts";
+import { sqliteReader, TranscriptDecodeError, type SessionReader, type StoreWindow } from "./store.ts";
 
 export const SKIPPED_NO_EVENTS = "no transcript events in the store";
 
@@ -18,9 +18,10 @@ export function materializedFile(agentId: string, sessionId: string): string {
 
 /** Must run under the session lock (queue.ts withSessionLock): the compare
  * against the published file and the rename are one decision. */
-export function materializeSession(db: Database, agentId: string, window: StoreWindow): MaterializeResult {
+export function materializeSession(store: Database | SessionReader, agentId: string, window: StoreWindow): MaterializeResult {
+  const reader = store instanceof Database ? sqliteReader(store) : store;
   const sessionId = window.session_id;
-  const source = sessionSource(db, sessionId);
+  const source = reader.source(sessionId);
   if (source.kind === "cold-archived") return { skipped: SKIPPED_COLD_ARCHIVED };
   if (source.kind === "missing") return { skipped: SKIPPED_NO_EVENTS };
   if (window.transcript_updated_at === null) {
@@ -31,7 +32,7 @@ export function materializeSession(db: Database, agentId: string, window: StoreW
   // partial transcript behind for the worker.
   const lines: string[] = [];
   let cwd: string | null = null;
-  for (const event of readSessionEvents(db, sessionId)) {
+  for (const event of reader.events(sessionId)) {
     if (cwd === null && event["type"] === "session" && typeof event["cwd"] === "string" && event["cwd"] !== "") cwd = event["cwd"];
     lines.push(JSON.stringify(event));
   }

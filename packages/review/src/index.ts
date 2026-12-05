@@ -69,6 +69,7 @@ export { type RemoteOps, setRemoteOps };
 export {
   applyProblem,
   diffShapeProblem,
+  MAX_SKILL_PATCH_DIFF_BYTES,
   stageSkillPatch,
   type StageSkillPatchOptions,
   type StageSkillPatchResult,

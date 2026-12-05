@@ -39,6 +39,10 @@ export const SKILL_PATCH = "skill-patch" as const;
 // it in a diff header, and the header check below compares it byte for byte.
 const SAFE_PATH = /^[A-Za-z0-9._\/-]+$/;
 
+/** Largest diff, in UTF-8 bytes, a skill-patch may carry. A skill file is prose;
+ * anything bigger is a rewrite, not a patch, and too big to review. */
+export const MAX_SKILL_PATCH_DIFF_BYTES = 65536;
+
 /** The patch repo's checkout path, or a refusal when the world has none. */
 export function patchRepoPath(world: World): string {
   if (!world.patch_repo) throw new ReviewError(`world ${JSON.stringify(world.name)} has no patch_repo; skill-patch is off`);
@@ -143,6 +147,10 @@ export function unifiedDiff(target: string, before: string, after: string): stri
 export function diffShapeProblem(target: string, diff: string): string | null {
   if (!diff.trim()) return "the diff is empty";
   if (diff.includes("\0")) return "the diff contains a NUL byte";
+  const bytes = Buffer.byteLength(diff, "utf8");
+  if (bytes > MAX_SKILL_PATCH_DIFF_BYTES) return `the diff is ${bytes} bytes; the cap is ${MAX_SKILL_PATCH_DIFF_BYTES}`;
+  // The split below drops one empty last line, so check the newline here.
+  if (!diff.endsWith("\n")) return "the diff does not end with a newline";
   const lines = diff.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
   if (lines[0] !== `diff --git a/${target} b/${target}`) {

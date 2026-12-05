@@ -10,6 +10,8 @@ import { git } from "@sil/curriculum";
 import { closeState } from "@sil/statedb";
 import { run } from "../src/main.ts";
 
+const CLI = join(import.meta.dir, "..", "src", "main.ts");
+
 const TARGET = "skills/qa-bounce/SKILL.md";
 const BASE = "# QA bounce\n\nStep one.\nStep two.\n";
 const REVISED = "# QA bounce\n\nStep one.\nStep two, after checking the ticket.\n";
@@ -102,5 +104,28 @@ describe("sil skill-patch", () => {
     expect(readdirSync(links)).toEqual([]);
     expect(git.git(brain, ["rev-parse", "HEAD"])).toBe(brainHead);
     expect(git.git(brain, ["status", "--porcelain"])).toBe("");
+  });
+
+  test("show --diff on a non-tty prints the raw diff: no ESC byte, final newline", async () => {
+    expect(await run(["init"])).toBe(0);
+    setup();
+    const revised = join(tmp, "revised.md");
+    writeFileSync(revised, REVISED);
+    const staged = await capture(["skill-patch", "stage", "--world", "default", "--target", TARGET, "--file", revised, "--rationale", "step two skips the ticket"]);
+    expect(staged.code).toBe(0);
+    closeState();
+    // A real child process with piped stdout, so nothing can treat it as a tty.
+    const p = Bun.spawnSync(["bun", CLI, "review", "show", "patch-qa-bounce", "--world", "default", "--diff"], {
+      env: { ...process.env, FORCE_COLOR: "1", CLICOLOR_FORCE: "1" },
+      cwd: tmp,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(p.exitCode).toBe(0);
+    const out = p.stdout.toString();
+    expect(out.startsWith(`diff --git a/${TARGET} b/${TARGET}\n`)).toBe(true);
+    expect(out.includes("\x1b")).toBe(false);
+    expect(out.endsWith("\n")).toBe(true);
+    expect(out.endsWith("\n\n")).toBe(false);
   });
 });

@@ -10,7 +10,7 @@ import { parseLedger, readProposalEvents } from "@sil/store";
 import { git } from "@sil/curriculum";
 import { ReviewError, targetRoot, type World } from "@sil/core";
 import * as review from "../src/index.ts";
-import { applyProblem, diffShapeProblem, targetPathProblem, unifiedDiff } from "../src/skill-patch.ts";
+import { applyProblem, diffShapeProblem, MAX_SKILL_PATCH_DIFF_BYTES, targetPathProblem, unifiedDiff } from "../src/skill-patch.ts";
 import { ledgerRel } from "../src/snapshot.ts";
 import { cleanupEnv, commitFile, initTarget, makeCfg, makeWorld, silEnv, type TestEnv } from "../../curriculum/test/fixtures.ts";
 
@@ -267,5 +267,59 @@ describe("rule 3: stale base and reviewed_state", () => {
   test("refuses an unchanged file and a missing rationale", () => {
     expect(() => stage(BASE)).toThrow("identical");
     expect(() => stage(REVISED, { rationale: "  " })).toThrow("rationale");
+  });
+});
+
+describe("diff size cap and final newline", () => {
+  // Enough added lines to push the diff just over the cap.
+  const big = (): string => {
+    const line = (n: number): string => `Extra line ${String(n).padStart(5, "0")} padded to make the diff large enough to cross the cap.\n`;
+    // Start a few lines short of the cap, then add one at a time, so only a
+    // handful of git diff calls run.
+    let n = Math.floor(MAX_SKILL_PATCH_DIFF_BYTES / (line(0).length + 1)) - 8;
+    let extra = Array.from({ length: n }, (_, i) => line(i)).join("");
+    for (; Buffer.byteLength(unifiedDiff(TARGET, BASE, BASE + extra), "utf8") <= MAX_SKILL_PATCH_DIFF_BYTES; n++) {
+      extra += line(n);
+    }
+    return BASE + extra;
+  };
+
+  test("refuses a diff over the cap at stage, naming the size and the cap", () => {
+    const revised = big();
+    const bytes = Buffer.byteLength(unifiedDiff(TARGET, BASE, revised), "utf8");
+    expect(bytes).toBeGreaterThan(MAX_SKILL_PATCH_DIFF_BYTES);
+    expect(bytes).toBeLessThan(MAX_SKILL_PATCH_DIFF_BYTES + 200);
+    expect(() => stage(revised)).toThrow(`the diff is ${bytes} bytes; the cap is ${MAX_SKILL_PATCH_DIFF_BYTES}`);
+  });
+
+  test("show, diff and accept refuse a record tampered to an oversized but otherwise valid diff", () => {
+    const staged = stage();
+    const oversized = unifiedDiff(TARGET, BASE, big());
+    tamper(staged.pattern, (rec) => {
+      rec.patch.diff = oversized;
+    });
+    expect(() => review.skillPatchView(world, cfg(), staged.pattern)).toThrow("the cap is");
+    expect(() => review.diff(world, cfg(), staged.pattern)).toThrow("the cap is");
+    const d = review.detail(world, cfg(), staged.pattern);
+    expect(d.accept_blocked).toContain("the cap is");
+    expect(() => review.accept(world, cfg(), staged.pattern, d.reviewed_state)).toThrow("the cap is");
+  });
+
+  test("refuses a diff without its final newline", () => {
+    const good = unifiedDiff(TARGET, BASE, REVISED);
+    expect(good.endsWith("\n")).toBe(true);
+    expect(diffShapeProblem(TARGET, good.slice(0, -1))).toBe("the diff does not end with a newline");
+  });
+
+  test("show, diff and accept refuse a record tampered to drop the final newline", () => {
+    const staged = stage();
+    tamper(staged.pattern, (rec) => {
+      rec.patch.diff = rec.patch.diff.slice(0, -1);
+    });
+    expect(() => review.skillPatchView(world, cfg(), staged.pattern)).toThrow("does not end with a newline");
+    expect(() => review.diff(world, cfg(), staged.pattern)).toThrow("does not end with a newline");
+    const d = review.detail(world, cfg(), staged.pattern);
+    expect(d.accept_blocked).toContain("does not end with a newline");
+    expect(() => review.accept(world, cfg(), staged.pattern, d.reviewed_state)).toThrow("does not end with a newline");
   });
 });

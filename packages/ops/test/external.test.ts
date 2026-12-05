@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { paths } from "@sil/core";
 import { appendRecord, closeState } from "@sil/statedb";
 import { invoke } from "../src/index.ts";
 import { EXTERNAL_ROW_CAP } from "../src/handlers/external.ts";
@@ -54,7 +55,19 @@ function ledger(entries: Record<string, { artifact_type: string; status: string 
   write("target/promotions.json", JSON.stringify({ version: 1, entries: full }));
 }
 
-type Row = { ref: string; artifact_type: string; name: string; source: string; path: string; uses_30d: number | null };
+type Card = { uses_30d: number; helpful: number; misfired: number; human_good: number; human_bad: number; proposal: string; [k: string]: unknown };
+type Row = {
+  ref: string;
+  artifact_type: string;
+  name: string;
+  source: string;
+  path: string;
+  uses_30d: number | null;
+  served_by: string;
+  status: string;
+  reflections: number;
+  scorecard: Card | null;
+};
 type List = { rows: Row[]; truncated: boolean };
 
 const list = async (world: string) => (await invoke("artifacts.external", { world })) as List;
@@ -141,6 +154,42 @@ describe("artifacts.external on a Claude Code host", () => {
     const byRef = Object.fromEntries((await list("cc")).rows.map((r) => [r.ref, r]));
     expect(byRef["skill:mine"]!.uses_30d).toBe(2);
     expect(byRef["agent:kit:reviewer"]!.uses_30d).toBe(1);
+  });
+
+  test("carries the same scorecard, reflection count, served_by and status fields as an inventory row", async () => {
+    claudeFixture();
+    const now = Date.now();
+    const ts = (days: number) => new Date(now - days * 86400000).toISOString();
+    appendRecord("usage_events", { ts: ts(1), session_id: "s1", world: "cc", kind: "skill", ref: "skill:mine" });
+    appendRecord("critic", { ref: "skill:mine", verdict: "helpful", reflection_id: "r1", ts: ts(1), world: "cc" });
+    appendRecord("human", { ref: "skill:mine", vote: "bad", ts: ts(1), world: "cc", note: "n" });
+    const reflection = (id: string, front: string) =>
+      write(`${paths.reflectionsDir("cc").slice(root.length + 1)}/${id}.md`, `---\nid: ${id}\nworld: cc\ncreated: "2026-12-01"\n${front}---\nPattern: some-lesson\n`);
+    // Cites the ref in two lists: one reflection, counted once.
+    reflection("r1", "artifacts_used: [skill:mine]\nartifacts_helpful: [skill:mine]\n");
+    reflection("r2", "artifacts_misfired: [skill:mine]\n");
+    reflection("r3", "artifacts_used: [agent:helper]\n");
+    reflection("r4", "");
+
+    const byRef = Object.fromEntries((await list("cc")).rows.map((r) => [r.ref, r]));
+    const mine = byRef["skill:mine"]!;
+    expect(mine.reflections).toBe(2);
+    expect(mine.status).toBe("external");
+    expect(mine.served_by).toBe(mine.path);
+    expect(mine.scorecard).not.toBeNull();
+    expect(mine.scorecard!.uses_30d).toBe(1);
+    expect(mine.scorecard!.helpful).toBe(1);
+    expect(mine.scorecard!.human_bad).toBe(1);
+    expect(mine.uses_30d).toBe(mine.scorecard!.uses_30d);
+    // Compact: only what the table shows, no ref, name or last_used.
+    expect(Object.keys(mine.scorecard!).sort()).toEqual(
+      ["helpful", "human_bad", "human_good", "misfired", "proposal", "rate_baseline", "rate_since_promotion", "rate_since_revision", "reason", "recurrence_30d", "uses_30d"],
+    );
+    expect(byRef["agent:helper"]!.reflections).toBe(1);
+    // No signal at all: no card, and a hook has no use record either.
+    expect(byRef["hook:Stop"]!.scorecard).toBeNull();
+    expect(byRef["hook:Stop"]!.reflections).toBe(0);
+    expect(byRef["hook:Stop"]!.uses_30d).toBeNull();
   });
 
   test("a missing Claude config dir contributes nothing", async () => {

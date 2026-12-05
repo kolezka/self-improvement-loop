@@ -8,6 +8,7 @@ import { setQueueCleared, writeEntry } from "@sil/store";
 import { createServer } from "../../server/src/main.ts";
 import * as contract from "../src/contract.ts";
 import { createPlugin, type PluginApi } from "../src/index.ts";
+import { isPluginJsonValue, PLUGIN_JSON_VALUE_LIMITS } from "./plugin-json-limits.ts";
 
 type SessionAction = Parameters<NonNullable<PluginApi["registerSessionAction"]>>[0];
 
@@ -468,5 +469,76 @@ describe("against a real sil web", () => {
     const queue = JSON.parse((await call(actions, "sil.get", { path: "api/queue/list", query: {} })).result!.body);
     expect(queue.done).toEqual([]);
     expect(queue.hidden).toEqual({ done: 230, failed: 0 });
+  });
+});
+
+describe("replies OpenClaw accepts", () => {
+  // OpenClaw rejects a session action result over its JSON limits, so a large
+  // reply must reach the console in pieces it can join, or as a clear refusal.
+  function bodyOf(result: { status: number; body?: string; chunks?: string[] }): string {
+    return result.body ?? result.chunks!.join("");
+  }
+
+  test.each([
+    ["a reply under one string limit", 1_000],
+    ["a reply just over one string limit", PLUGIN_JSON_VALUE_LIMITS.maxStringLength + 1],
+    ["a queue.list sized reply", 115_571],
+    ["a reply near the total limit", 250_000],
+  ])("%s passes OpenClaw's result check and joins back unchanged", async (_name, size) => {
+    writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+    const text = JSON.stringify({ pad: "x".repeat(size - 10) });
+    const up = upstream(() => new Response(text, { status: 200, headers: { "content-type": "application/json" } }));
+    try {
+      const result = await call(register(up.port), "sil.get", { path: "api/review/queue", query: { world: "demo" } });
+      expect(result.ok).toBe(true);
+      expect(isPluginJsonValue(result.result)).toBe(true);
+      expect(isPluginJsonValue(result)).toBe(true);
+      expect(bodyOf(result.result as { status: number; body?: string; chunks?: string[] })).toBe(text);
+    } finally {
+      await up.server.stop(true);
+    }
+  });
+
+  test("a small reply keeps the single body string older consoles read", async () => {
+    writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+    const up = upstream(() => Response.json({ ok: 1 }));
+    try {
+      const result = await call(register(up.port), "sil.get", { path: "api/review/queue", query: { world: "demo" } });
+      expect(result.result).toEqual({ status: 200, body: "{\"ok\":1}" } as never);
+    } finally {
+      await up.server.stop(true);
+    }
+  });
+
+  test("multi-byte text is cut on whole characters", async () => {
+    writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+    const text = JSON.stringify({ pad: "\u{1F600}".repeat(40_000) });
+    const up = upstream(() => new Response(text, { status: 200 }));
+    try {
+      const result = await call(register(up.port), "sil.get", { path: "api/review/queue", query: { world: "demo" } });
+      expect(result.ok).toBe(true);
+      const chunks = (result.result as { chunks?: string[] }).chunks!;
+      expect(chunks.length).toBeGreaterThan(1);
+      for (const chunk of chunks) expect(chunk.isWellFormed()).toBe(true);
+      expect(chunks.join("")).toBe(text);
+      expect(isPluginJsonValue(result)).toBe(true);
+    } finally {
+      await up.server.stop(true);
+    }
+  });
+
+  test("a reply too large for OpenClaw is refused with its size", async () => {
+    writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+    const text = JSON.stringify({ pad: "x".repeat(300_000) });
+    const up = upstream(() => new Response(text, { status: 200 }));
+    try {
+      const result = await call(register(up.port), "sil.get", { path: "api/review/queue", query: { world: "demo" } });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain(`${text.length} bytes`);
+      expect(result.error).toContain("api/review/queue");
+      expect(isPluginJsonValue(result)).toBe(true);
+    } finally {
+      await up.server.stop(true);
+    }
   });
 });

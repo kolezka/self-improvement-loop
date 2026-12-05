@@ -70,6 +70,17 @@ describe("gateway fetch", () => {
     expect(await (await garbage.fetch("api/review/queue")).json()).toEqual({ detail: "gateway returned an invalid reply" });
   });
 
+  test("a chunked reply is joined back into one body", async () => {
+    const value = { failed: Array.from({ length: 3 }, (_, i) => ({ session_id: `s${i}`, note: "\u{1F600}".repeat(5) })) };
+    const text = JSON.stringify(value);
+    const g = gateway(() => ({ ok: true, result: { status: 200, chunks: [text.slice(0, 17), text.slice(17, 40), text.slice(40)] } }));
+    const res = await g.fetch("api/queue/list");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(value);
+    const bad = gateway(() => ({ ok: true, result: { status: 200, chunks: ["{", 1] } }));
+    expect(await (await bad.fetch("api/queue/list")).json()).toEqual({ detail: "gateway returned an invalid reply" });
+  });
+
   test("paths outside the API and bad bodies never reach the gateway", async () => {
     const g = gateway(() => ok(200, {}));
     expect((await g.fetch("/index.html")).status).toBe(404);

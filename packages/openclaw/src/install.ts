@@ -63,6 +63,8 @@ export interface InstallOptions {
   env?: NodeJS.ProcessEnv;
   agents?: string[];
   webPort?: number;
+  /** Absolute command the plugin runs as sil; defaults to silCommand(). */
+  sil?: string;
 }
 
 export interface InstallResult {
@@ -83,6 +85,7 @@ export function installIntegration(opts: InstallOptions): InstallResult {
   const skillSource = join(sourceDir(), "skill", "SKILL.md");
   if (!fsx.exists(skillSource)) throw new ConfigError(`openclaw skill source missing: ${skillSource}`);
   const webPort = opts.webPort ?? loadConfig().web.port;
+  if (opts.sil !== undefined && !isAbsolute(opts.sil)) throw new ConfigError(`--sil must be an absolute path: ${opts.sil}`);
 
   const gatewayWorld = opts.skillWorld?.skills_link_dir ? opts.skillWorld : undefined;
   const enable = opts.enable === true;
@@ -90,7 +93,7 @@ export function installIntegration(opts: InstallOptions): InstallResult {
   const configDoc = gatewayWorld || enable ? readOpenclawConfig(configFile, enable) : undefined;
   const skillTargets = gatewayWorld && configDoc ? checkSkillTargets(gatewayWorld, enable, configDoc.cfg) : undefined;
   const config: PluginConfigFile = {
-    sil: silCommand(),
+    sil: opts.sil ?? silCommand(),
     world: opts.world,
     state_dir: paths.stateDir(),
     agents: opts.agents ?? [],

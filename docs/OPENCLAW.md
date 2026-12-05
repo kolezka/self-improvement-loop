@@ -340,7 +340,7 @@ removed from the config after enqueue still fails the entry at reflect time
 
 | Command | What it does |
 | --- | --- |
-| `sil openclaw install [--world] [--agents] [--enable]` | copy the plugin, write its config, optionally enable it |
+| `sil openclaw install [--world] [--agents] [--enable] [--sil <path>]` | copy the plugin, write its config, optionally enable it; `--sil` sets the absolute command the plugin runs (for example a wrapper that loads `~/.config/sil/env`, since `session_end` runs sil in the gateway's environment) |
 | `sil openclaw status [--json]` | install state, skill grant, session and queue counts per agent store; exit 1 if a store cannot be read |
 | `sil openclaw scan --agents <ids> [--max-age-hours n]` | queue sessions from the agent stores (SQLite or Postgres) |
 | `sil openclaw enqueue --session <id> --agent <id> [--ended] [--unavailable <reason>]` | queue one session |

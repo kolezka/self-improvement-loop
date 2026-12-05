@@ -51,6 +51,7 @@ export interface InstallOptions {
   workspace?: string;
   enable?: boolean;
   agents?: string[];
+  sil?: string;
 }
 
 export function cmdOpenclawInstall(opts: InstallOptions): number {
@@ -60,7 +61,7 @@ export function cmdOpenclawInstall(opts: InstallOptions): number {
   const agents = opts.agents ?? [];
   const result = installIntegration({
     world: world.name, skillWorld: world, workspace: opts.workspace, enable: opts.enable === true,
-    agents, webPort: cfg.web.port,
+    agents, webPort: cfg.web.port, sil: opts.sil,
   });
   if (agents.length === 0) console.error("warning: no agents configured; OpenClaw hooks are disabled. Re-run install with --agents <id...>");
 

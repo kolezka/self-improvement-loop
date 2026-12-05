@@ -339,6 +339,18 @@ describe("install", () => {
     expect(pluginEnabled()).toBe(false);
   });
 
+  test("--sil sets the command the plugin runs, in sil-config.json and the openclaw.json entry", () => {
+    writeOpenclawConfig({ plugins: { entries: {} } });
+    const wrapper = join(tmp, "bin", "sil-wrapper");
+    const result = installIntegration({ world: "default", workspace: join(tmp, "ws"), enable: true, sil: wrapper });
+
+    const installed = JSON.parse(readFileSync(join(result.plugin_dir, "sil-config.json"), "utf8")) as Record<string, unknown>;
+    expect(installed["sil"]).toBe(wrapper);
+    const cfg = JSON.parse(readFileSync(ocPaths.configFile(), "utf8")) as Record<string, Record<string, Record<string, Record<string, Record<string, unknown>>>>>;
+    expect(cfg["plugins"]!["entries"]!["self-improvement-loop"]!["config"]!["sil"]).toBe(wrapper);
+    expect(() => installIntegration({ world: "default", workspace: join(tmp, "ws"), sil: "relative/sil" })).toThrow(/absolute/);
+  });
+
   test("--enable patches openclaw.json and keeps a backup", () => {
     writeOpenclawConfig({ plugins: { entries: { other: { enabled: true } } } });
     const result = installIntegration({ world: "default", workspace: join(tmp, "ws"), enable: true });

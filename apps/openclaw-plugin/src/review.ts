@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { type ActionId, actionFor, gatewayRefusal, isApiPath, isReadAction, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
+import { type ActionId, actionFor, gatewayRefusal, isApiPath, isReadAction, MAX_REPLY_CHUNK, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
 import type { Settings } from "./settings.ts";
 
 const TOKEN = /^[A-Za-z0-9_-]{1,4096}$/;
@@ -8,6 +8,35 @@ const READ_TIMEOUT_MS = 30_000;
 const WRITE_TIMEOUT_MS = 180_000;
 
 export type ActionResult = { ok: true; result: ProxyReply } | { ok: false; error: string };
+
+// OpenClaw's cap on a serialized action result (maxSerializedBytes in its
+// src/plugins/host-hook-json.ts); anything larger is rejected as not JSON-compatible.
+const MAX_RESULT_BYTES = 262_144;
+
+/** sil web's reply in a shape OpenClaw passes on: one body, or chunks cut on
+ * whole characters. Too large even in chunks, it is refused with its size. */
+function proxyReply(path: string, status: number, body: string): ActionResult {
+  let result: ProxyReply;
+  if (body.length <= MAX_REPLY_CHUNK) {
+    result = { status, body };
+  } else {
+    const chunks: string[] = [];
+    for (let at = 0; at < body.length;) {
+      let end = Math.min(at + MAX_REPLY_CHUNK, body.length);
+      // Never split a surrogate pair: each chunk stays valid text.
+      const last = body.charCodeAt(end - 1);
+      if (end < body.length && last >= 0xd800 && last <= 0xdbff) end -= 1;
+      chunks.push(body.slice(at, end));
+      at = end;
+    }
+    result = { status, chunks };
+  }
+  const reply: ActionResult = { ok: true, result };
+  if (Buffer.byteLength(JSON.stringify(reply), "utf8") > MAX_RESULT_BYTES) {
+    return { ok: false, error: `sil web's reply to ${path} is ${Buffer.byteLength(body, "utf8")} bytes, over the ${MAX_RESULT_BYTES} bytes OpenClaw passes to the console` };
+  }
+  return reply;
+}
 
 function readToken(file: string): string {
   let raw: string;
@@ -182,7 +211,7 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
   /** The world of a queue session, from queue.detail. */
   async function sessionCheck(sessionId: string, world: string): Promise<ActionResult | null> {
     const detail = await get("api/queue/detail", { session_id: sessionId });
-    if (!detail.ok) return { ok: true, result: { status: detail.status, body: detail.body } };
+    if (!detail.ok) return proxyReply("api/queue/detail", detail.status, detail.body);
     if (field(parseReply("queue.detail", detail.body), "entry", "world") !== world) {
       return { ok: false, error: `session ${JSON.stringify(sessionId)} belongs to another world` };
     }
@@ -246,7 +275,7 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
     if (res.ok && op === "queue.detail" && field(parseReply(op, body), "entry", "world") !== world) {
       return { ok: false, error: `session ${JSON.stringify(String(field(args, "session_id")))} belongs to another world` };
     }
-    return { ok: true, result: { status: res.status, body } };
+    return proxyReply(path, res.status, body);
   }
 
   /** worker.status in the shape the console reads, held to this world. sil

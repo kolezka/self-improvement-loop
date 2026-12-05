@@ -3,7 +3,7 @@
 // which forwards it to sil web on the gateway host. The log stream has no
 // session-action equivalent, so it is rebuilt from `logs.tail` polls.
 
-import { type ActionId, actionFor, isApiPath, opForPath, PLUGIN_ID, type ProxyReply } from "../../../openclaw-plugin/src/contract.ts";
+import { type ActionId, actionFor, isApiPath, opForPath, PLUGIN_ID } from "../../../openclaw-plugin/src/contract.ts";
 
 /** Resolves the console's relative API paths; never fetched. */
 export const GATEWAY_BASE = "http://sil.gateway.invalid/";
@@ -38,11 +38,15 @@ async function invoke(request: GatewayRequest, actionId: ActionId, payload: Reco
     if (signal?.aborted) throw aborted(signal);
     return json(502, { detail: `gateway: ${err instanceof Error ? err.message : String(err)}` });
   }
-  const r = reply as { ok?: unknown; result?: Partial<ProxyReply>; error?: unknown } | null;
+  const r = reply as { ok?: unknown; result?: unknown; error?: unknown } | null;
   if (r?.ok !== true) return json(502, { detail: typeof r?.error === "string" ? r.error : "gateway returned an invalid reply" });
-  const { status, body } = r.result ?? {};
-  if (typeof status !== "number" || typeof body !== "string") return json(502, { detail: "gateway returned an invalid reply" });
-  return new Response(body, { status, headers: { "content-type": "application/json" } });
+  const result = (r.result ?? {}) as { status?: unknown; body?: unknown; chunks?: unknown };
+  // A long body comes in chunks, each under OpenClaw's string limit.
+  const body = typeof result.body === "string" ? result.body
+    : Array.isArray(result.chunks) && result.chunks.every((c) => typeof c === "string") ? result.chunks.join("")
+    : null;
+  if (typeof result.status !== "number" || body === null) return json(502, { detail: "gateway returned an invalid reply" });
+  return new Response(body, { status: result.status, headers: { "content-type": "application/json" } });
 }
 
 function requestParts(input: RequestInfo | URL, init?: RequestInit): { url: URL; method: string; body: unknown; signal?: AbortSignal | null } {

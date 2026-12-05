@@ -287,6 +287,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .option("--workspace <path>", "OpenClaw agent workspace; defaults to the one in openclaw.json")
     .option("--agents <id...>", "allowlist for OpenClaw hooks; defaults to no agents")
     .option("--enable", "also set plugins.entries enabled in openclaw.json")
+    .option("--sil <path>", "absolute command the plugin runs as sil, e.g. a wrapper that loads an env file")
     .action(wire((opts) => cmdOpenclawInstall(opts)));
   openclaw
     .command("sync")

@@ -153,8 +153,11 @@ export function isReadAction(id: ActionId): boolean {
   return id === "sil.get" || id === "sil.adminGet";
 }
 
-/** What a proxied call returns: sil web's own status and raw body. */
-export interface ProxyReply {
-  status: number;
-  body: string;
-}
+/** What a proxied call returns: sil web's own status and raw body. OpenClaw
+ * refuses any string in an action result over 65536 characters, so a longer
+ * body comes as `chunks` to join in order; a short one stays one `body`, the
+ * shape older consoles read. */
+export type ProxyReply = { status: number; body: string } | { status: number; chunks: string[] };
+
+/** The longest string the plugin puts in one reply field. */
+export const MAX_REPLY_CHUNK = 60_000;

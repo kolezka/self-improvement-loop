@@ -1,0 +1,11 @@
+{
+  "name": "sil-openclaw-plugin",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  }
+}

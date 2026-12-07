@@ -430,7 +430,7 @@ export function redraftPolicy(
       action: "escalate",
       reason:
         `revised ${entry.revisions} time(s) and still recurring in ${pct(revisionRate)} of reflected sessions, ` +
-        `against ${pct(promotionRate)} since promotion; change the artifact type or split the pattern`,
+        `against ${pct(promotionRate)} since the UTC start of the promotion day; change the artifact type or split the pattern`,
     };
   }
   return null;

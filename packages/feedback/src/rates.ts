@@ -68,3 +68,19 @@ export function patternRates(
     rate_since_revision: window(allSessions, hits, sinceRevision, observeMinSessions),
   };
 }
+
+/** Where rate_since_promotion starts: 00:00 UTC of the promotion day, not the
+ * promotion instant. Sessions earlier that day are inside the window. */
+export function promotionWindowStart(promotedAt: string): string {
+  return `${promotedAt.slice(0, 10)}T00:00:00Z`;
+}
+
+/** rate_since_promotion stated with its boundary, numerator and denominator.
+ * A hit is a reflected session whose reflection names this pattern; nothing
+ * here says the session received the artifact. */
+export function sincePromotionText(promotedAt: string, w: RateWindow): string {
+  return (
+    `${w.hits}/${w.sessions} reflected sessions with a reflection of this pattern, counted from ${promotionWindowStart(promotedAt)} ` +
+    `(start of the UTC day of promotion at ${promotedAt}, so it includes that day's earlier sessions)`
+  );
+}

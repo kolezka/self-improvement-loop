@@ -25,7 +25,7 @@ describe("evidence redaction", () => {
     const secret = "sk-ant-example123";
     const pack: EvidencePack = {
       session_id: "s1", cwd: "/tmp", prompts: [`prompt ${secret}`], final_assistant_texts: [],
-      tool_calls: [], bash: [{ command: "cmd", is_error: false, tail: `tail ${secret}` }],
+      tool_calls: [], bash: [{ call: 1, command: "cmd", is_error: false, exit_code: 1, tail: `tail ${secret}` }],
       test_like: [], skills_used: [], agents_used: [], hooks: {}, errors: [],
       counts: { tool_uses: 1, turns: 2, user_prompts: 1, attachments: 0 },
       git: { head_at_start: null, head_now: "abc", diff_stat: "stat", diff_excerpt: `diff ${secret}`, files_changed: [] },
@@ -33,7 +33,7 @@ describe("evidence redaction", () => {
     const patterns = loadRedactionPatterns(patternFile([["anthropic_key", "sk-ant-[a-z0-9]+", "g"]]));
     const result = redactEvidencePack(pack, patterns);
     expect(result).toEqual({ ...pack, prompts: ["prompt <REDACTED:anthropic_key>"],
-      bash: [{ command: "cmd", is_error: false, tail: "tail <REDACTED:anthropic_key>" }],
+      bash: [{ call: 1, command: "cmd", is_error: false, exit_code: 1, tail: "tail <REDACTED:anthropic_key>" }],
       git: { ...pack.git, diff_excerpt: "diff <REDACTED:anthropic_key>" } });
     expect(pack.prompts).toEqual([`prompt ${secret}`]);
     expect(result).not.toBe(pack);

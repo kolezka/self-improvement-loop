@@ -60,7 +60,7 @@ describe("artifact table columns", () => {
       "Human votes",
       "Recurred, 30 days",
       "Rate, baseline",
-      "Rate, since promotion",
+      "Rate, since promotion day (UTC)",
       "Rate, since revision",
       "Proposal",
       "Reason",

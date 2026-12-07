@@ -71,11 +71,16 @@ function assistantBlocks(content: unknown): Rec[] {
   return out;
 }
 
+/** `isError` is the tool's own flag; `details.exitCode` is the process code.
+ * They disagree in practice (isError false, exit 1), so both are kept. A code
+ * that is absent or not an integer is null, meaning unknown, never 0. */
 function toolResultBlock(message: Rec): Rec {
+  const code = asRecord(message["details"])?.["exitCode"];
   return {
     type: "tool_result",
     tool_use_id: message["toolCallId"] != null ? String(message["toolCallId"]) : "",
     is_error: message["isError"] === true,
+    exit_code: Number.isInteger(code) ? code : null,
     content: message["content"],
   };
 }

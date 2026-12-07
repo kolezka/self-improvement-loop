@@ -18,7 +18,7 @@ export const ARTIFACT_COLUMNS: readonly ArtifactColumn[] = [
   { label: "Human votes", num: false },
   { label: "Recurred, 30 days", num: true },
   { label: "Rate, baseline", num: false },
-  { label: "Rate, since promotion", num: false },
+  { label: "Rate, since promotion day (UTC)", num: false },
   { label: "Rate, since revision", num: false },
   { label: "Proposal", num: false },
   { label: "Reason", num: false },

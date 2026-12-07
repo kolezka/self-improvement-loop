@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REAL_TAIL_IO, tailLines, type TailIo } from "../src/handlers/logs.ts";
+import { LOG_TAIL_MAX_BYTES, REAL_TAIL_IO, tailLines, type TailIo } from "../src/handlers/logs.ts";
 import "../src/index.ts";
 import { invoke } from "../src/registry.ts";
 
@@ -119,6 +119,32 @@ describe("logs.tail op", () => {
     expect(result.size).toBe(Buffer.byteLength(content));
     expect(result.lines).toEqual(["l2", "l3"]);
   });
+  test("keeps a 2000-line tail of JSON worker lines under OpenClaw's 262144-byte result cap", async () => {
+    // Synergy host, 2026-12-06: 2000 worker lines made a 275217-byte body and the console showed
+    // "Could not load recent runs". The reply crosses two JSON encodings before the cap applies.
+    const dir = join(tmp, "sil_state_dir", "logs");
+    mkdirSync(dir, { recursive: true });
+    const line = (i: number) => JSON.stringify({ ts: `2026-12-06T23:${String(i % 60).padStart(2, "0")}:00Z`, action: "reflect", session: `s-${i}`, failed: [], note: "x".repeat(60) });
+    const all = Array.from({ length: 2000 }, (_, i) => line(i));
+    writeFileSync(join(dir, "worker.log"), all.join("\n") + "\n");
+    const result = (await invoke("logs.tail", { name: "worker", lines: 2000 })) as { lines: string[]; truncated: boolean };
+    const body = JSON.stringify(result);
+    const envelope = JSON.stringify({ ok: true, result: { status: 200, body } });
+    expect(Buffer.byteLength(envelope, "utf8")).toBeLessThanOrEqual(262_144);
+    expect(result.truncated).toBe(true);
+    expect(result.lines.length).toBeGreaterThan(500);
+    expect(result.lines).toEqual(all.slice(-result.lines.length));
+  });
+
+  test("returns every requested line and truncated false when they fit", async () => {
+    const dir = join(tmp, "sil_state_dir", "logs");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "worker.log"), ["l1", "l2", "l3"].join("\n") + "\n");
+    const result = (await invoke("logs.tail", { name: "worker", lines: 3 })) as { lines: string[]; truncated: boolean };
+    expect(result).toMatchObject({ lines: ["l1", "l2", "l3"], truncated: false });
+    expect(LOG_TAIL_MAX_BYTES).toBeLessThan(262_144);
+  });
+
   test("blanks a web token carried in a URL fragment (web log from an older release)", async () => {
     const dir = join(tmp, "sil_state_dir", "logs");
     mkdirSync(dir, { recursive: true });

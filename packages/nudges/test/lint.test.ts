@@ -52,6 +52,24 @@ describe("lintNudge", () => {
     expect(problems).toEqual([]);
   });
 
+  test("a numeric once_per from 1 to 10 is accepted", () => {
+    for (const n of [1, 2, 10]) expect(lintNudge(validNudge({ once_per: n }))).toEqual([]);
+  });
+
+  test("a numeric once_per outside 1..10, or not an integer, is rejected", () => {
+    for (const bad of [0, 11, 2.5, -3, "3", true, null]) {
+      const problems = lintNudge(validNudge({ once_per: bad }));
+      expect(problems.some((p) => p.includes("once_per"))).toBe(true);
+    }
+  });
+
+  test("an unconditional gate is bounded by a numeric once_per", () => {
+    const problems = lintNudge(
+      validNudge({ event: "PreToolUse", matcher: "Bash", gate: { always: true }, once_per: 3 }),
+    );
+    expect(problems).toEqual([]);
+  });
+
   test("an unconditional gate is fine on a low-frequency event", () => {
     const problems = lintNudge(
       validNudge({ event: "SessionStart", matcher: undefined, gate: { always: true }, once_per: "always" }),

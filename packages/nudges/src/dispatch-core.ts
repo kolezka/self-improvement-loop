@@ -4,7 +4,9 @@
 // this file needs no Node globals at all.
 
 import { evaluate } from "./gates.ts";
-import { lintNudge } from "./lint.ts";
+import { isOncePerCount, lintNudge } from "./lint.ts";
+
+export { MAX_ONCE_PER, isOncePerCount } from "./lint.ts";
 
 export type Gate = Record<string, unknown>;
 
@@ -13,7 +15,9 @@ export interface Nudge {
   event: string;
   matcher?: string;
   gate: Gate;
-  once_per: "session" | "always";
+  /** "session" is one fire per session, "always" is unbounded, and an
+   * integer from 1 to MAX_ONCE_PER (lint.ts) caps fires per session at that count. */
+  once_per: "session" | "always" | number;
   text: string;
 }
 
@@ -71,6 +75,21 @@ export function triggerMatches(payload: Record<string, unknown>, event: unknown,
   return true;
 }
 
+/** The marker names a nudge may claim, one per allowed fire, in claim order.
+ * Slot 1 is the legacy `nudge-<pattern>` name, so "session" and 1 share it and
+ * markers written before numeric caps keep holding. Later slots use '@', which
+ * a slug pattern cannot contain, so `nudge@2-foo` can never be the slot of a
+ * pattern named `foo-2` or anything else. Empty for "always"; anything
+ * unrecognised is one slot, failing closed to session scope. */
+export function nudgeMarkerNames(nudge: Pick<Nudge, "pattern" | "once_per">): string[] {
+  if (nudge.once_per === "always") return [];
+  const pattern = str(nudge.pattern, "unknown");
+  const count = isOncePerCount(nudge.once_per) ? nudge.once_per : 1;
+  const names = [`nudge-${pattern}`];
+  for (let slot = 2; slot <= count; slot++) names.push(`nudge@${slot}-${pattern}`);
+  return names;
+}
+
 /** Capped at one record per (session, kind, event): an anomaly that never
  * clears would otherwise write on every matching call for the rest of the
  * session. Same dedupe key and same field order as firelog's writeBreadcrumb,
@@ -87,7 +106,7 @@ function breadcrumb(
 }
 
 /** Fire at most one nudge: the first (in list order) whose event/matcher
- * match, whose gate is true, and whose once_per marker is free. The marker
+ * match, whose gate is true, and which has a free once_per slot. The slot
  * is claimed, and the fire logged, only for the winner: a nudge that
  * matches but loses to an earlier one keeps its slot for a later call
  * instead of burning it on a delivery that never happened. Never throws. */
@@ -136,11 +155,10 @@ export function dispatchWith(
 
       if (!matched) continue;
 
-      if (nudge["once_per"] !== "always") {
-        // Anything other than the literal "always" is session-scoped: fail
-        // closed on an unrecognised once_per, not open.
-        if (!sink.claimMarker(`nudge-${pattern}`)) continue;
-      }
+      // The first free slot wins. A claimed slot is never released, so a
+      // capped nudge stops for good once every slot is taken.
+      const slots = nudgeMarkerNames({ pattern, once_per: nudge["once_per"] });
+      if (slots.length > 0 && !slots.some((name) => sink.claimMarker(name))) continue;
 
       sink.fire({ ts: new Date().toISOString(), pattern, session_id: sessionId, event });
       return str(nudge["text"]);

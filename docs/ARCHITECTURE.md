@@ -359,7 +359,12 @@ next Stop or SessionEnd of any session, once it is 30 minutes old.
 Nudge dispatch is the V1 `nudge_dispatch.py` contract: sorted `*.json` from the
 world's `nudges_dir` plus the plugin's built-in `nudges/` (empty by design: a
 built-in fires for every user in every world), one winner per event,
-once-per-session markers, fire log, breadcrumbs, never blocks. A nudge may only
+once-per-session markers, fire log, breadcrumbs, never blocks. `once_per` is
+`session` (one fire per session), `always` (unbounded, refused by lint on an
+unconditional gate outside SessionStart) or an integer from 1 to 10 that caps
+fires per session. Each fire claims one marker slot: slot 1 is the legacy
+`nudge-<pattern>`, later slots are `nudge@<n>-<pattern>`, which no slug pattern
+can produce, so one nudge's extra slots never collide with another's. A nudge may only
 target SessionStart, UserPromptSubmit, PreToolUse or PostToolUse, the four events
 where the hook can deliver text; lint rejects the rest so a fire is always a
 delivery.

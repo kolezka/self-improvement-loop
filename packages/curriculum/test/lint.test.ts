@@ -12,6 +12,7 @@ import {
   MAX_RULE_CHARS,
   ruleBudget,
 } from "@sil/curriculum";
+import { lintNudge as realLintNudge } from "@sil/nudges/lint";
 import { hookBody, installFakeNudge, reflectionBody, uninstallFakeNudge } from "./fixtures.ts";
 
 const SOURCES =
@@ -148,6 +149,14 @@ describe("hooks", () => {
     expect(lint("hook", payload, "verify-callsites", SOURCES).some((p) => p.includes("once_per"))).toBe(true);
     const sessionStart = { ...payload, event: "SessionStart", matcher: undefined };
     expect(lint("hook", sessionStart, "verify-callsites", SOURCES)).toEqual([]);
+  });
+
+  test("a new hook may repeat a bounded number of times per session", () => {
+    // The real dispatcher lint, not the fake: the cap's range is its contract.
+    installFakeNudge({ lintNudge: realLintNudge });
+    const payload = { ...hookBody("verify-callsites"), once_per: 3 };
+    expect(lint("hook", payload, "verify-callsites", SOURCES)).toEqual([]);
+    expect(lint("hook", { ...payload, once_per: 11 }, "verify-callsites", SOURCES).some((p) => p.includes("once_per"))).toBe(true);
   });
 
   test("a hook payload that is not an object is refused", () => {

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Config, loadConfig, saveConfig } from "@sil/core";
 import { listOps } from "@sil/ops";
 import { closeState, saveDoc } from "@sil/statedb";
 import { setQueueCleared, writeEntry } from "@sil/store";
@@ -375,20 +376,58 @@ test("a write that times out reports an unknown outcome, not an unreachable serv
   expect(result.error).not.toContain("unreachable");
 });
 
-test.each([
-  ["sil.admin", { path: "api/config/set", body: { config: { worlds: [{ name: "demo" }] } } }],
-  ["sil.post", { path: "api/config/set", body: { config: { worlds: [{ name: "demo" }] } } }],
-])("refuses config.set through %s without forwarding it", async (id, payload) => {
+test("config.set goes only through sil.admin", async () => {
   writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
   const up = upstream();
   try {
-    const result = await call(register(up.port), id, payload);
-    expect(result.ok).toBe(false);
-    expect(result.error).toContain("config.set is not available through the gateway");
+    const result = await call(register(up.port), "sil.post", { path: "api/config/set", body: { config: { worlds: [{ name: "demo" }] } } });
+    expect(result).toEqual({ ok: false, error: "config.set must go through sil.admin, not sil.post" });
     expect(up.seen).toEqual([]);
   } finally {
     await up.server.stop(true);
   }
+});
+
+describe("config.set through the gateway", () => {
+  const LIVE = { version: 1, web: { port: 8766, host: "127.0.0.1", allowed_hosts: [] }, worlds: [{ name: "other", repos: ["/o"] }, { name: "demo", repos: [] }] };
+
+  function configUpstream() {
+    return upstream((seen) => seen.path === "/api/config/get" ? Response.json(LIVE) : Response.json((seen.body as { config: unknown }).config));
+  }
+
+  test.each([
+    ["two worlds", { worlds: [{ name: "demo" }, { name: "other" }] }, "must hold exactly one world"],
+    ["another world", { worlds: [{ name: "other" }] }, "must hold exactly one world"],
+    ["no worlds", { promotion: {} }, "must hold exactly one world"],
+    ["a changed web section", { web: { port: 9999, host: "0.0.0.0", allowed_hosts: [] }, worlds: [{ name: "demo" }] }, "web section cannot change"],
+  ])("refuses %s without writing", async (_name, config, message) => {
+    writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+    const up = configUpstream();
+    try {
+      const result = await call(register(up.port), "sil.admin", { path: "api/config/set", body: { config } });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain(message);
+      expect(up.seen.filter((s) => s.method === "POST")).toEqual([]);
+    } finally {
+      await up.server.stop(true);
+    }
+  });
+
+  test("keeps every other world and the web section, and replies with this world only", async () => {
+    writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+    const up = configUpstream();
+    try {
+      const edited = { version: 1, promotion: { threshold: 2 }, web: LIVE.web, worlds: [{ name: "demo", repos: ["/d"] }] };
+      const result = await call(register(up.port), "sil.admin", { path: "api/config/set", body: { config: edited } });
+      expect(result.ok).toBe(true);
+      const post = up.seen.find((s) => s.method === "POST")!;
+      expect(post.path).toBe("/api/config/set");
+      expect(post.body).toEqual({ config: { ...edited, worlds: [LIVE.worlds[0], { name: "demo", repos: ["/d"] }] } });
+      expect(JSON.parse(result.result!.body).worlds).toEqual([{ name: "demo", repos: ["/d"] }]);
+    } finally {
+      await up.server.stop(true);
+    }
+  });
 });
 
 test("queue.list and worker.status ask sil web for this world before its row cap", async () => {
@@ -492,7 +531,28 @@ describe("against a real sil web", () => {
     expect(queue.done).toEqual([]);
     expect(queue.hidden).toEqual({ done: 230, failed: 0 });
   });
+
+  test("an admin edits this world's config.yaml entry and leaves the other world alone", async () => {
+    saveConfig(Config.parse({ worlds: [{ name: "other", repos: ["/o"] }, { name: "demo" }] }));
+    writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+    server = createServer({ port: 0, host: "127.0.0.1", token: "fixture-token" });
+    const actions = register(server.port!);
+
+    const view = JSON.parse((await call(actions, "sil.get", { path: "api/config/get", query: {} })).result!.body);
+    expect(view.worlds.map((w: { name: string }) => w.name)).toEqual(["demo"]);
+    view.worlds[0].repos = ["/d"];
+    view.promotion.threshold = 2;
+    const saved = await call(actions, "sil.admin", { path: "api/config/set", body: { config: view } });
+    expect(saved.ok).toBe(true);
+    expect(saved.result!.status).toBe(200);
+    expect(JSON.parse(saved.result!.body).worlds.map((w: { name: string }) => w.name)).toEqual(["demo"]);
+
+    const onDisk = loadConfig();
+    expect(onDisk.worlds.map((w) => [w.name, w.repos])).toEqual([["other", ["/o"]], ["demo", ["/d"]]]);
+    expect(onDisk.promotion.threshold).toBe(2);
+  });
 });
+
 
 describe("replies OpenClaw accepts", () => {
   // OpenClaw rejects a session action result over its JSON limits, so a large

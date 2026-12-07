@@ -706,6 +706,31 @@ describe("classic.PreToolUse", () => {
     cleanup();
   });
 
+  test("a numeric once_per repeats up to its cap, and the slots survive a resume", async () => {
+    const f = fixture();
+    writeNudge(f, { ...BASH_NUDGE, once_per: 2 });
+    const hit = (id: string) => bashCall("rm -rf /tmp/thing", id);
+    expect(contextOf(await f.engine.fire("classic.PreToolUse", hit("tu-1"), {}))).toEqual(["check the path before rm -rf"]);
+    expect(contextOf(await f.engine.fire("classic.PreToolUse", hit("tu-2"), {}))).toEqual(["check the path before rm -rf"]);
+    expect(contextOf(await f.engine.fire("classic.PreToolUse", hit("tu-3"), {}))).toEqual([]);
+
+    // Both slots must be on disk, or a resume in a new process would hand out
+    // the second slot again.
+    const markersDir = join(f.state, "sessions", SESSION, "nudge-markers");
+    expect(readdirSync(markersDir).filter((name) => name.includes("probe-nudge")).length).toBe(2);
+
+    resetForTests();
+    const resumed = new FakeEngine({
+      sessionId: SESSION,
+      cwd: f.cwd,
+      pluginRoot: f.pluginRoot,
+      env: { HOME: f.root, SIL_STATE_DIR: f.state, SIL_DATA_DIR: f.data, SIL_CONFIG_DIR: f.config },
+    });
+    (register as unknown as RegisterFn)(resumed.on, {});
+    expect(contextOf(await resumed.fire("classic.PreToolUse", hit("tu-4"), {}))).toEqual([]);
+    cleanup();
+  });
+
   test("reads the nudge directory once per session, not once per tool call", async () => {
     const f = fixture();
     writeNudge(f, BASH_NUDGE);

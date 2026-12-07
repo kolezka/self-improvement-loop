@@ -10,7 +10,7 @@
 // would give back most of what the module exists to save.
 
 import { posixJoin } from "@sil/core/layout";
-import { dispatchWith, lintLoadedNudges } from "@sil/nudges/dispatch-core";
+import { dispatchWith, lintLoadedNudges, nudgeMarkerNames } from "@sil/nudges/dispatch-core";
 import type { DispatchSink } from "@sil/nudges/dispatch-core";
 import type { EngineInterface } from "claude-code";
 import { listDirIfPresent, readText } from "./io.ts";
@@ -62,7 +62,9 @@ async function loadNudges($: EngineInterface, state: SessionState): Promise<void
   state.nudgeDirsMissing = !anyDir;
 
   const markerNames: string[] = [];
-  for (const nudge of loaded.nudges) markerNames.push(`nudge-${nudge.pattern}`);
+  // Every slot, not just the first: a slot with no precomputed slug is claimed
+  // in memory only, and a resume would hand it out again.
+  for (const nudge of loaded.nudges) markerNames.push(...nudgeMarkerNames(nudge));
   for (const rejected of loaded.rejected) markerNames.push(`breadcrumb-nudge_invalid-${rejected.file}`);
   for (const kind of BREADCRUMB_KINDS) {
     for (const event of HANDLED_EVENTS) markerNames.push(`breadcrumb-${kind}-${event}`);

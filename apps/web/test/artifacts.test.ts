@@ -89,7 +89,7 @@ describe("artifact table columns", () => {
     expect(stats).toContain("Human votes");
     expect(stats).toContain("Recurred, 30 days");
     expect(stats).toContain("Rate, baseline");
-    expect(stats).toContain("Rate, since promotion");
+    expect(stats).toContain("Rate, since promotion day (UTC)");
     expect(stats).toContain("Rate, since revision");
     expect(stats).toContain("Confirmed delivery");
     expect(stats).toContain("formatOptionalCount(card.recurrence_30d)");

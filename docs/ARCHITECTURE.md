@@ -359,7 +359,12 @@ next Stop or SessionEnd of any session, once it is 30 minutes old.
 Nudge dispatch is the V1 `nudge_dispatch.py` contract: sorted `*.json` from the
 world's `nudges_dir` plus the plugin's built-in `nudges/` (empty by design: a
 built-in fires for every user in every world), one winner per event,
-once-per-session markers, fire log, breadcrumbs, never blocks. A nudge may only
+once-per-session markers, fire log, breadcrumbs, never blocks. `once_per` is
+`session` (one fire per session), `always` (unbounded, refused by lint on an
+unconditional gate outside SessionStart) or an integer from 1 to 10 that caps
+fires per session. Each fire claims one marker slot: slot 1 is the legacy
+`nudge-<pattern>`, later slots are `nudge@<n>-<pattern>`, which no slug pattern
+can produce, so one nudge's extra slots never collide with another's. A nudge may only
 target SessionStart, UserPromptSubmit, PreToolUse or PostToolUse, the four events
 where the hook can deliver text; lint rejects the rest so a fire is always a
 delivery.
@@ -378,6 +383,19 @@ from a cache file `sil openclaw deliver` writes, and proxies the review console
 under its own path. A world with `skills_link_dir` links accepted skills into a
 dir the gateway loads. Gateways older than 2026.9.4 use the legacy path: JSONL
 transcripts and a marker-fenced block in a workspace bootstrap file.
+
+An OpenClaw `exec` result has two outcome fields that often disagree: the
+tool's `isError` flag and the process code in `details.exitCode` (`isError:
+false` with exit 1 is common). The adapter keeps both: `is_error` and
+`exit_code` on the tool result, then on the evidence pack's bash entry next to
+`call`, the call's position in the session. A missing or non-integer code is
+`null` (unknown), never 0, and a Claude Code transcript has no code at all.
+`is_error` is not derived from the code: grep exits 1 on no match, and 0 from
+a pipeline says nothing about its earlier stages. Each `final_assistant_texts`
+entry carries `after_call`, so the critic can place a claim after the call it
+is about. The critic prompt (`EXIT_CODE_RULES`) allows "false success" only
+with a cited later claim about the same check and the result it contradicts;
+otherwise a nonzero code is reported as a process observation.
 
 Full contract, limits and commands: `docs/OPENCLAW.md`.
 
@@ -608,7 +626,8 @@ ledger-only commit and bump `revisions` with no new draft behind it.
 
 **Recurrence rate.** Each scorecard carries three `RateWindow`s
 (`{sessions, hits, rate}`): `rate_baseline` (before `promoted_at`),
-`rate_since_promotion` (from `promoted_at` to now) and `rate_since_revision`
+`rate_since_promotion` (from 00:00 UTC of the `promoted_at` day to now, so it
+includes that day's sessions from before the promotion) and `rate_since_revision`
 (from `revised_at`, or `promoted_at` when never revised, to now). `sessions`
 is every reflected session of the world in the window, `hits` the ones whose
 (alias-resolved) reflection is this pattern; `rate` is `null` below

@@ -87,6 +87,17 @@ describe("dispatch", () => {
     expect(dispatch(payload, [nudge()], { sessionDir, fire })).toBeNull();
   });
 
+  test("a numeric once_per fires that many times through the marker files", () => {
+    const payload = { session_id: "sess-1", hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git commit -m wip" } };
+    const twice = nudge({ once_per: 2 });
+    expect(dispatch(payload, [twice], { sessionDir, fire })).toBe("Write a good commit message.");
+    expect(dispatch(payload, [twice], { sessionDir, fire })).toBe("Write a good commit message.");
+    expect(dispatch(payload, [twice], { sessionDir, fire })).toBeNull();
+    expect(readFires(fireLog).length).toBe(2);
+    // A different pattern whose name looks like a slot suffix keeps its own slot.
+    expect(dispatch(payload, [nudge({ pattern: "commit-nudge-2" })], { sessionDir, fire })).toBe("Write a good commit message.");
+  });
+
   test("once_per always can fire repeatedly", () => {
     const payload = { session_id: "sess-1", hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "git commit -m wip" } };
     const always = nudge({ once_per: "always" });

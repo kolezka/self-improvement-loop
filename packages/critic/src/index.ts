@@ -215,6 +215,26 @@ function nudgePattern(p: string, strict = false): string {
 
 // --- prompt ------------------------------------------------------------------
 
+/** How to read a bash entry's two outcome fields, and when a reflection may
+ * call something a false success. A nonzero code alone is a process fact. */
+export const EXIT_CODE_RULES =
+  "Each bash entry has `call` (its position among the session's tool calls), " +
+  "`is_error` (the tool's error flag) and `exit_code` (the process exit code; " +
+  "null means not recorded, which is unknown, never 0). Read them as separate " +
+  "facts. A nonzero exit_code with is_error false is an observation about the " +
+  "process, not an agent error: grep and diff exit 1 for an expected no-match, " +
+  "and an exit_code of 0 from a pipeline does not show that each stage " +
+  "succeeded. Each final_assistant_texts entry has `after_call`, the number of " +
+  "tool calls made before that text. Call something a false success only when " +
+  "you can cite both an assistant text whose after_call is at or past the " +
+  "failed call and which says that same check passed, and the failed result it " +
+  "contradicts, with no later passing run of the identical command in between. " +
+  "Name both, with their call numbers, in what_failed. A later run of the " +
+  "identical command is a retry of the same check; a different command is a " +
+  "different validation, and its success does not show the earlier check " +
+  "passed. Without such a text, report the exit code as a process observation " +
+  "and do not attribute a false success claim to the agent.";
+
 export function buildMessages(pack: EvidencePack, opts: BuildOptions): ChatMessage[] {
   const closed = [...closedPatterns(opts.world)].sort();
   const system =
@@ -238,6 +258,8 @@ export function buildMessages(pack: EvidencePack, opts: BuildOptions): ChatMessa
     "the budget: such a list is a sample, not the whole session. Set " +
     "record false and pattern null when there is no concrete reusable " +
     "lesson.\n\n" +
+    EXIT_CODE_RULES +
+    "\n\n" +
     `The slug(s) ${JSON.stringify(closed)} are CLOSED and must not be returned ` +
     "as the pattern. When the failure is one of theirs, name the concrete " +
     "mechanism in `mechanism` and that name becomes the pattern: one checkable " +

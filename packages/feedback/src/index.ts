@@ -22,9 +22,9 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { appendRecord, ensureImported, legacyWorlds, openState, readRecords, type Stream, STREAMS } from "@sil/statedb";
 import { listReflectionHeads, listReflectionHeadsStrict, loadAliases, loadAliasesStrict, loadLedger, managedRuleRevisions, managedRuleText } from "@sil/store";
 import { installedArtifacts } from "@sil/critic";
-import { patternRates, splitRate, type RateWindows, type SessionDayRow } from "./rates.ts";
+import { patternRates, sincePromotionText, splitRate, type RateWindows, type SessionDayRow } from "./rates.ts";
 
-export { patternRates, type RateWindows, type SessionDayRow } from "./rates.ts";
+export { patternRates, promotionWindowStart, sincePromotionText, type RateWindows, type SessionDayRow } from "./rates.ts";
 
 export interface ScorecardOptions {
   now?: Date;
@@ -519,10 +519,15 @@ function propose(
   ) {
     const per1000 = (r: number): number => Math.round(r * 1000);
     const measured =
-      `recurs in ${per1000(since.rate)} per 1000 reflected sessions since promotion (${since.hits}/${since.sessions}), ` +
+      `recurs in ${per1000(since.rate)} per 1000: ${sincePromotionText(entry.promoted_at!, since)}, ` +
       `against ${per1000(base.rate)} per 1000 before it (${base.hits}/${base.sessions})`;
+    // The windows count reflected sessions, not sessions that received the
+    // artifact, so the comparison cannot establish whether it worked.
+    const undetermined = "which of these sessions received the artifact is not checked, so its effect is undetermined";
     const longBad = promotedDt !== null && promotedDt.getTime() < retireCutoff.getTime();
-    return longBad ? ["retire-candidate", `${measured}, promoted over ${retireDays}d ago`] : ["refine", measured];
+    return longBad
+      ? ["retire-candidate", `${measured}, promoted over ${retireDays}d ago; ${undetermined}`]
+      : ["refine", `${measured}; ${undetermined}`];
   }
 
   return ["keep", "no signal strong enough to change"];

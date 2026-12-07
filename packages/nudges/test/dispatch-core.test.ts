@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { dispatchWith, lintLoadedNudges } from "../src/dispatch-core.ts";
+import { dispatchWith, lintLoadedNudges, nudgeMarkerNames } from "../src/dispatch-core.ts";
 import type { DispatchSink, Nudge } from "../src/dispatch-core.ts";
 
 interface Recorder extends DispatchSink {
@@ -76,6 +76,48 @@ describe("dispatchWith", () => {
     expect(dispatchWith(HIT, [always], sink)).toBe("Write a good commit message.");
     expect(sink.claimed).toEqual([]);
     expect(sink.fires.length).toBe(2);
+  });
+
+  test("a numeric once_per fires up to that many times, one slot per fire", () => {
+    const sink = recorder();
+    const thrice = nudge({ once_per: 3 });
+    expect(dispatchWith(HIT, [thrice], sink)).toBe("Write a good commit message.");
+    expect(dispatchWith(HIT, [thrice], sink)).toBe("Write a good commit message.");
+    expect(dispatchWith(HIT, [thrice], sink)).toBe("Write a good commit message.");
+    expect(dispatchWith(HIT, [thrice], sink)).toBeNull();
+    expect(sink.fires.length).toBe(3);
+  });
+
+  test("once_per 1 and session share the legacy slot name", () => {
+    expect(nudgeMarkerNames(nudge({ once_per: "session" }))).toEqual(["nudge-commit-nudge"]);
+    expect(nudgeMarkerNames(nudge({ once_per: 1 }))).toEqual(["nudge-commit-nudge"]);
+    expect(nudgeMarkerNames(nudge({ once_per: "always" }))).toEqual([]);
+    const names = nudgeMarkerNames(nudge({ once_per: 3 }));
+    expect(names.length).toBe(3);
+    expect(names[0]).toBe("nudge-commit-nudge");
+    expect(new Set(names).size).toBe(3);
+  });
+
+  test("extra slots cannot collide with another pattern's legacy slot", () => {
+    // A naive `nudge-<pattern>-<n>` slot for "foo" would be the session slot
+    // of a nudge named "foo-2", and firing one would silence the other.
+    const sink = recorder();
+    const foo = nudge({ pattern: "foo", once_per: 2 });
+    const foo2 = nudge({ pattern: "foo-2", once_per: "session" });
+    expect(dispatchWith(HIT, [foo], sink)).not.toBeNull();
+    expect(dispatchWith(HIT, [foo], sink)).not.toBeNull();
+    expect(dispatchWith(HIT, [foo2], sink)).not.toBeNull();
+    const all = [...nudgeMarkerNames(foo), ...nudgeMarkerNames(foo2)];
+    expect(new Set(all).size).toBe(all.length);
+  });
+
+  test("an out-of-range numeric once_per fails closed to session scope", () => {
+    for (const odd of [0, 11, 2.5, -1, Number.NaN]) {
+      const sink = recorder();
+      const n = nudge({ once_per: odd as unknown as Nudge["once_per"] });
+      expect(dispatchWith(HIT, [n], sink)).not.toBeNull();
+      expect(dispatchWith(HIT, [n], sink)).toBeNull();
+    }
   });
 
   test("an unrecognised once_per fails closed to session scope", () => {

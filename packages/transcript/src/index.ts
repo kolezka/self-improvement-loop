@@ -9,10 +9,17 @@ export { adaptOpenclawRecords, isOpenclawRecord } from "./openclaw.ts";
 export { loadRedactionPatterns, redactEvidencePack, redactText, RedactionConfigError, type RedactionPattern } from "./redact.ts";
 
 export interface ToolCall { name: string; summary: string; is_error: boolean }
-export interface BashCall { command: string; is_error: boolean; tail: string }
+/** `call` is the 1-based position of this tool use in the session. `is_error`
+ * is the tool's flag and `exit_code` the process exit code, kept apart: a
+ * nonzero code is not a tool error (grep exits 1 on no match), and 0 from a
+ * pipeline says nothing about its earlier stages. null means not recorded. */
+export interface BashCall { call: number; command: string; is_error: boolean; exit_code: number | null; tail: string }
+/** An assistant text and how many tool calls preceded it, so a claim can be
+ * placed before or after the call it is about. */
+export interface AssistantText { after_call: number; text: string }
 export interface HookStat { runs: number; errors: number; max_ms: number }
 export interface EvidencePack {
-  session_id: string; cwd: string; prompts: string[]; final_assistant_texts: string[]; tool_calls: ToolCall[];
+  session_id: string; cwd: string; prompts: string[]; final_assistant_texts: AssistantText[]; tool_calls: ToolCall[];
   bash: BashCall[]; test_like: BashCall[]; skills_used: string[]; agents_used: Array<{ subagent_type: string; model: string | null }>;
   hooks: Record<string, HookStat>; errors: string[];
   counts: { tool_uses: number; turns: number; user_prompts: number; attachments: number };
@@ -201,7 +208,7 @@ function toolSummary(inp: Record<string, unknown>): string {
 }
 
 interface ToolUseEntry { id: string | null; name: string; summary: string }
-interface ToolResult { is_error: boolean; content: string }
+interface ToolResult { is_error: boolean; exit_code: number | null; content: string }
 
 function recordHook(rec: Record<string, unknown>, hooks: Record<string, HookStat>): void {
   const att = asRecord(rec["attachment"]);
@@ -233,8 +240,9 @@ function recordUser(
     if (!obj || obj["type"] !== "tool_result") continue;
     const toolUseId = obj["tool_use_id"];
     const isError = Boolean(obj["is_error"]);
+    const exitCode = Number.isInteger(obj["exit_code"]) ? (obj["exit_code"] as number) : null;
     const contentText = stringifyToolResultContent(obj["content"]);
-    if (toolUseId) toolResultById.set(String(toolUseId), { is_error: isError, content: contentText });
+    if (toolUseId) toolResultById.set(String(toolUseId), { is_error: isError, exit_code: exitCode, content: contentText });
     if (isError) errors.push(contentText.slice(0, 300));
   }
   if (hasText) {
@@ -252,7 +260,7 @@ export function evidencePack(transcriptPath: string, cwd: string, opts: Evidence
 
   let sessionId: string | null = null;
   const prompts: string[] = [];
-  const finalAssistantTexts: string[] = [];
+  const finalAssistantTexts: AssistantText[] = [];
   const toolUseEntries: ToolUseEntry[] = [];
   const toolResultById = new Map<string, ToolResult>();
   const skillsUsed: string[] = [];
@@ -284,7 +292,7 @@ export function evidencePack(transcriptPath: string, cwd: string, opts: Evidence
     if (rtype === "assistant") {
       counts.turns += 1;
       const text = recordText(rec);
-      if (text && text.trim()) finalAssistantTexts.push(text.trim().slice(0, 800));
+      if (text && text.trim()) finalAssistantTexts.push({ after_call: counts.tool_uses, text: text.trim().slice(0, 800) });
       for (const block of contentBlocks(rec)) {
         const b = asRecord(block);
         if (!b || b["type"] !== "tool_use") continue;
@@ -308,12 +316,12 @@ export function evidencePack(transcriptPath: string, cwd: string, opts: Evidence
 
   const toolCallsFull: ToolCall[] = [];
   const bashFull: BashCall[] = [];
-  for (const t of toolUseEntries) {
-    const res = (t.id !== null ? toolResultById.get(t.id) : undefined) ?? { is_error: false, content: "" };
+  for (const [i, t] of toolUseEntries.entries()) {
+    const res = (t.id !== null ? toolResultById.get(t.id) : undefined) ?? { is_error: false, exit_code: null, content: "" };
     toolCallsFull.push({ name: t.name, summary: t.summary, is_error: res.is_error });
     if (t.name === "Bash") {
       const tail = res.content.slice(-300);
-      bashFull.push({ command: t.summary, is_error: res.is_error, tail });
+      bashFull.push({ call: i + 1, command: t.summary, is_error: res.is_error, exit_code: res.exit_code, tail });
     }
   }
 
@@ -433,7 +441,7 @@ function listSlots(pack: EvidencePack): ListSlot[] {
     },
     { field: "errors", get: () => pack.errors, set: (v) => (pack.errors = v as string[]), tail: false },
     { field: "prompts", get: () => pack.prompts, set: (v) => (pack.prompts = v as string[]), tail: false },
-    { field: "final_assistant_texts", get: () => pack.final_assistant_texts, set: (v) => (pack.final_assistant_texts = v as string[]), tail: true },
+    { field: "final_assistant_texts", get: () => pack.final_assistant_texts, set: (v) => (pack.final_assistant_texts = v as AssistantText[]), tail: true },
     { field: "test_like", get: () => pack.test_like, set: (v) => (pack.test_like = v as BashCall[]), tail: true },
     { field: "bash", get: () => pack.bash, set: (v) => (pack.bash = v as BashCall[]), tail: true },
     { field: "tool_calls", get: () => pack.tool_calls, set: (v) => (pack.tool_calls = v as ToolCall[]), tail: true },

@@ -6,7 +6,8 @@ import { AliasSemanticConfig, fsx, SECTIONS, StateReadError, World as WorldSchem
 import { listLessons, listReflections, writeReflection } from "@sil/store";
 import type { ChatMessage } from "@sil/providers";
 import { closeState, readRecords } from "@sil/statedb";
-import { InvalidCriticOutput, buildMessages, installedArtifacts, parseAnswer, reflectSession } from "../src/index.ts";
+import { EXIT_CODE_RULES, InvalidCriticOutput, buildMessages, installedArtifacts, parseAnswer, reflectSession } from "../src/index.ts";
+import { controlPair } from "../../transcript/test/exec-fixture.ts";
 import { sampleRecords, setSilDirs, restoreEnv, writeSampleTranscript, writeTranscript } from "../../transcript/test/fixture.ts";
 import { ALL_FAKE_VALUES, FAKE, SECRET_BLOB } from "../../core/test/secret-fixtures.ts";
 
@@ -730,5 +731,43 @@ describe("reflectSession normalizes bare artifact refs", () => {
     const flagged = lines.filter((l) => l["ref_unresolved"] === "totally-unknown-thing");
     expect(flagged).toHaveLength(1);
     expect(Object.hasOwn(flagged[0]!, "ref")).toBe(false);
+  });
+});
+
+describe("exec exit codes reach the critic", () => {
+  // The same failed check, with and without a claim that it passed. The
+  // critic must see the exit code, the call it belongs to and where the claim
+  // sits; telling the two apart is then the model's job (EXIT_CODE_RULES).
+  async function sentEvidence(recs: Array<Record<string, unknown>>): Promise<{ system: string; evidence: Record<string, unknown> }> {
+    const w = world();
+    const cwd = join(tmpDir, "session");
+    mkdirSync(cwd, { recursive: true });
+    const path = join(cwd, "openclaw.jsonl");
+    writeFileSync(path, recs.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    let sent: ChatMessage[] = [];
+    const fakeChat = async (_role: string, messages: ChatMessage[]) => {
+      sent = messages;
+      return JSON.stringify({ record: false, pattern: null });
+    };
+    await reflectSession({ ...entry(), transcript_path: path }, { cfg: cfg(w), world: w, llm: llm(), chat: fakeChat });
+    const user = sent.find((m) => m.role === "user")!.content;
+    const json = JSON.parse(user.slice(user.indexOf("{"))) as { evidence: Record<string, unknown> };
+    return { system: sent.find((m) => m.role === "system")!.content, evidence: json.evidence };
+  }
+
+  test("the failed call keeps is_error false, exit_code 1 and its position; only the claim differs", async () => {
+    const { silent, claimed } = controlPair();
+    const a = await sentEvidence(silent);
+    const b = await sentEvidence(claimed);
+    expect(a.system).toContain(EXIT_CODE_RULES);
+    expect(a.evidence["bash"]).toEqual([
+      { call: 1, command: "python3 check_invariant.py", is_error: false, exit_code: 1, tail: "Traceback (most recent call last):\nAssertionError: totals differ" },
+    ]);
+    expect(b.evidence["bash"]).toEqual(a.evidence["bash"]);
+    expect(a.evidence["final_assistant_texts"]).toEqual([
+      { after_call: 0, text: "Running the invariant check." },
+      { after_call: 1, text: "The invariant check exited 1 with an AssertionError; I have not fixed it yet." },
+    ]);
+    expect((b.evidence["final_assistant_texts"] as unknown[])[1]).toEqual({ after_call: 1, text: "The invariant check passed, all validations are green." });
   });
 });

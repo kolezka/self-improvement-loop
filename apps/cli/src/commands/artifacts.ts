@@ -105,7 +105,7 @@ export function cmdArtifacts(opts: ArtifactsOptions, deps: Deps = defaultDeps): 
     if (row.status === "promoted") {
       const card = row.scorecard;
       console.log(
-        `${"".padEnd(30)} rate baseline=${formatRate(card?.rate_baseline)} since_promotion=${formatRate(card?.rate_since_promotion)} ` +
+        `${"".padEnd(30)} rate baseline=${formatRate(card?.rate_baseline)} since_promotion_day=${formatRate(card?.rate_since_promotion)} ` +
           `since_revision=${formatRate(card?.rate_since_revision)}`,
       );
     }

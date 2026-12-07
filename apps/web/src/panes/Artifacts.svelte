@@ -399,7 +399,7 @@
           <dt>Uses, 30 days</dt><dd>{card.uses_30d}</dd>
           <dt>Recurred, 30 days</dt><dd>{formatOptionalCount(card.recurrence_30d)}</dd>
           <dt>Rate, baseline</dt><dd>{formatRate(card.rate_baseline)}</dd>
-          <dt>Rate, since promotion</dt><dd>{formatRate(card.rate_since_promotion)}</dd>
+          <dt>Rate, since promotion day (UTC)</dt><dd>{formatRate(card.rate_since_promotion)}</dd>
           <dt>Rate, since revision</dt><dd>{formatRate(card.rate_since_revision)}</dd>
           <dt>Confirmed delivery</dt><dd>{formatOptionalCount(confirmedDelivery?.sessions)}</dd>
           {#if card.split_recurrence}

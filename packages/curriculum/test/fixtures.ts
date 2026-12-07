@@ -319,8 +319,10 @@ export function fakeLintNudge(payload: unknown): string[] {
   if ("event" in obj && !Object.hasOwn(EVENTS, String(obj["event"]))) {
     problems.push(`unknown event ${JSON.stringify(obj["event"])}`);
   }
-  if ("once_per" in obj && obj["once_per"] !== "session" && obj["once_per"] !== "always") {
-    problems.push("once_per must be 'session' or 'always'");
+  const oncePer = obj["once_per"];
+  const oncePerCount = typeof oncePer === "number" && Number.isInteger(oncePer) && oncePer >= 1 && oncePer <= 10;
+  if ("once_per" in obj && oncePer !== "session" && oncePer !== "always" && !oncePerCount) {
+    problems.push("once_per must be 'session', 'always' or an integer from 1 to 10");
   }
   if (String(obj["text"] ?? "").length > 400) problems.push("text is over 400 characters");
   return problems;

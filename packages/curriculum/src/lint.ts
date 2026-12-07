@@ -273,7 +273,8 @@ export function lintHook(payload: unknown): string[] {
   if (oncePer === "always" && typeof event === "string" && !LOW_FREQUENCY_EVENTS.has(event)) {
     problems.push(
       `once_per is "always" on ${event}, which fires many times per session, so ` +
-        `the same text would repeat on every match. Set once_per to "session".`,
+        `the same text would repeat on every match. Set once_per to "session", or ` +
+        `to an integer cap from 1 to 10.`,
     );
   }
   return problems;

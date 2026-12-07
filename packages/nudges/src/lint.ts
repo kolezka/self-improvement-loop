@@ -6,6 +6,12 @@ import { LOW_FREQUENCY_EVENTS, gateTruth, splitTrigger, validateGate } from "./g
 
 export const MAX_TEXT = 400;
 const ONCE_PER = new Set(["session", "always"]);
+export const MAX_ONCE_PER = 10;
+
+/** True for an integer per-session fire cap: 1 to MAX_ONCE_PER. */
+export function isOncePerCount(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_ONCE_PER;
+}
 
 /** The one sentence lintNudge enforces, in prose a drafter can obey before
  * writing the body. */
@@ -13,7 +19,8 @@ export function unboundedBroadcastRule(): string {
   const low = [...LOW_FREQUENCY_EVENTS].sort().join(", ");
   return (
     "a gate that is true for every payload is accepted only when " +
-    "something else bounds it: set 'once_per' to 'session', or use " +
+    "something else bounds it: set 'once_per' to 'session' or to an " +
+    `integer from 1 to ${MAX_ONCE_PER}, or use ` +
     `one of the low-frequency events (${low}). An unconditional gate ` +
     "with 'once_per' set to 'always' on any other event is rejected outright"
   );
@@ -23,7 +30,7 @@ interface LintableNudge {
   pattern: string;
   event: string;
   gate: unknown;
-  once_per: string;
+  once_per: string | number;
   text: string;
   matcher?: string | null;
 }
@@ -34,7 +41,7 @@ interface LintableNudge {
  * fires many times per session. */
 function lintUnboundedBroadcast(obj: LintableNudge): string[] {
   if (gateTruth(obj.gate) !== true) return [];
-  if (obj.once_per === "session") return [];
+  if (obj.once_per === "session" || isOncePerCount(obj.once_per)) return [];
   if (LOW_FREQUENCY_EVENTS.has(obj.event)) return [];
   return [
     `degenerate gate: it fires unconditionally, once_per is ` +
@@ -62,7 +69,10 @@ export function lintNudge(obj: unknown): string[] {
   else if (!isSlug(obj["pattern"])) problems.push(`field 'pattern' must be a slug, got ${JSON.stringify(obj["pattern"])}`);
   if (typeof obj["event"] !== "string") problems.push("field 'event' must be a string");
   if (!isRecord(obj["gate"])) problems.push("field 'gate' must be a dict");
-  if (typeof obj["once_per"] !== "string") problems.push("field 'once_per' must be a string");
+  const rawOncePer = obj["once_per"];
+  if (typeof rawOncePer !== "string" && typeof rawOncePer !== "number") {
+    problems.push("field 'once_per' must be a string or an integer");
+  }
   if (typeof obj["text"] !== "string") problems.push("field 'text' must be a string");
   if (obj["matcher"] !== undefined && obj["matcher"] !== null && typeof obj["matcher"] !== "string") {
     problems.push("field 'matcher' must be a string or absent");
@@ -72,13 +82,15 @@ export function lintNudge(obj: unknown): string[] {
   const event = obj["event"] as string;
   const matcher = obj["matcher"] as string | null | undefined;
   const text = obj["text"] as string;
-  const oncePer = obj["once_per"] as string;
+  const oncePer = obj["once_per"] as string | number;
 
   const trigger = event + (matcher ? `:${matcher}` : "");
   const triggerOk = splitTrigger(trigger) !== null;
   if (!triggerOk) problems.push(`unsupported event/matcher: ${JSON.stringify(trigger)}`);
-  const oncePerOk = ONCE_PER.has(oncePer);
-  if (!oncePerOk) problems.push(`once_per must be one of ${[...ONCE_PER].sort().join(", ")}`);
+  const oncePerOk = typeof oncePer === "string" ? ONCE_PER.has(oncePer) : isOncePerCount(oncePer);
+  if (!oncePerOk) {
+    problems.push(`once_per must be one of ${[...ONCE_PER].sort().join(", ")}, or an integer from 1 to ${MAX_ONCE_PER}`);
+  }
   if (!text.trim()) problems.push("text must be a non-empty string");
   else if (text.length > MAX_TEXT) problems.push(`text is ${text.length} chars; the cap is ${MAX_TEXT}`);
 

@@ -64,7 +64,7 @@ describe("evidencePack shapes", () => {
     const dir = tmp();
     const p = writeSampleTranscript(dir);
     const pack = evidencePack(p, dir);
-    expect(pack.final_assistant_texts).toEqual([
+    expect(pack.final_assistant_texts.map((t) => t.text)).toEqual([
       "Let me run the tests first.",
       "Fixed the assertion and reran the suite; tests pass now.",
     ]);

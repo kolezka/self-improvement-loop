@@ -3,8 +3,11 @@
   import { call } from "../lib/api.ts";
   import { runtime } from "../lib/runtime.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
+  import ConfigDescriptor from "../components/ConfigDescriptor.svelte";
 
   let editorText = $state("");
+  let editorCursor = $state(0);
+  let editorEl = $state<HTMLTextAreaElement | null>(null);
   let aliases = $state<Record<string, string>>({});
   let aliasesLoaded = $state(false);
   let newAlias = $state("");
@@ -22,6 +25,21 @@
     } catch (e) {
       toast(`Could not load config.yaml: ${(e as Error).message}`);
     }
+  }
+
+  function trackCursor() {
+    if (editorEl) editorCursor = editorEl.selectionStart;
+  }
+
+  function jumpTo(offset: number) {
+    const el = editorEl;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(offset, offset);
+    const line = el.value.slice(0, offset).split("\n").length - 1;
+    const lineHeight = parseFloat(getComputedStyle(el).lineHeight) || 18;
+    el.scrollTop = Math.max(0, (line - 3) * lineHeight);
+    editorCursor = offset;
   }
 
   async function saveConfig() {
@@ -86,6 +104,7 @@
   });
 </script>
 
+<div class="config-grid">
 <div class="panel">
   <div class="panel__head">
     <h3>config.yaml</h3>
@@ -95,7 +114,18 @@
   <div class="panel__body">
     <div class="field editor">
       <label for="config-editor">Configuration, JSON view</label>
-      <textarea id="config-editor" spellcheck="false" readonly={configReadOnly} bind:value={editorText}></textarea>
+      <textarea
+        id="config-editor"
+        spellcheck="false"
+        readonly={configReadOnly}
+        bind:value={editorText}
+        bind:this={editorEl}
+        onclick={trackCursor}
+        onkeyup={trackCursor}
+        oninput={trackCursor}
+        onselect={trackCursor}
+        onfocus={trackCursor}
+      ></textarea>
       {#if configReadOnly}
         <span class="hint">Read only here: this view holds only this gateway's world. Edit config.yaml with standalone <code>sil web</code> or the sil CLI.</span>
       {:else}
@@ -109,6 +139,18 @@
       {/if}
     </div>
   </div>
+</div>
+
+<div class="panel">
+  <div class="panel__head">
+    <h3>What this field does</h3>
+    <span class="spacer"></span>
+    <span class="muted">Follows the caret</span>
+  </div>
+  <div class="panel__body">
+    <ConfigDescriptor text={editorText} cursor={editorCursor} onjump={jumpTo} />
+  </div>
+</div>
 </div>
 
 <div class="panel">
@@ -169,6 +211,28 @@
 </div>
 
 <style>
+  /* Editor and its descriptor side by side; stacked on narrow screens. */
+  .config-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+    gap: 1rem;
+    align-items: start;
+  }
+
+  .config-grid > .panel {
+    margin-bottom: 0;
+  }
+
+  .config-grid + .panel {
+    margin-top: 1rem;
+  }
+
+  @media (max-width: 960px) {
+    .config-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
   /* The editor is the content of its panel, so it drops the .field measure. */
   .field.editor {
     max-width: none;

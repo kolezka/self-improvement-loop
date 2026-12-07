@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { call } from "../lib/api.ts";
+  import { readOnly } from "../lib/embed.ts";
   import { runtime } from "../lib/runtime.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
   import ConfigDescriptor from "../components/ConfigDescriptor.svelte";
@@ -14,9 +15,7 @@
   let newCanonical = $state("");
 
   const aliasRows = $derived(Object.entries(aliases));
-  // The gateway shows config.yaml cut down to its own world, so saving that
-  // view would drop every other world. The proxy refuses config.set too.
-  const configReadOnly = runtime.gateway;
+  const configReadOnly = readOnly;
 
   async function loadConfig() {
     try {
@@ -127,7 +126,9 @@
         onfocus={trackCursor}
       ></textarea>
       {#if configReadOnly}
-        <span class="hint">Read only here: this view holds only this gateway's world. Edit config.yaml with standalone <code>sil web</code> or the sil CLI.</span>
+        <span class="hint">Read only: this connection cannot write.</span>
+      {:else if runtime.gateway}
+        <span class="hint">Edited as JSON. Only this gateway's world is shown; saving keeps the other worlds in config.yaml as they are. The <code>web</code> section cannot change here. Saving needs <code>operator.admin</code>.</span>
       {:else}
         <span class="hint">Edited as JSON. It is parsed and validated before it is written back to config.yaml.</span>
       {/if}

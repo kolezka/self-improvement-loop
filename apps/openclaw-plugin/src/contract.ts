@@ -85,17 +85,6 @@ export const OP_POLICY: Readonly<Record<string, OpPolicy>> = Object.freeze({
   "console.proposalPage": "world",
 });
 
-/** Ops the gateway never forwards, whatever the scope. config.get reaches the
- * console cut down to one world, so a config.set built from it would drop
- * every other world from config.yaml. */
-export const GATEWAY_REFUSED: Readonly<Record<string, string>> = Object.freeze({
-  "config.set": "config.set is not available through the gateway: it would write config.yaml from a view that holds only this world. Edit config.yaml with standalone `sil web` or the sil CLI.",
-});
-
-export function gatewayRefusal(op: string): string | null {
-  return Object.hasOwn(GATEWAY_REFUSED, op) ? GATEWAY_REFUSED[op]! : null;
-}
-
 export function policyFor(op: string): OpPolicy | undefined {
   return Object.hasOwn(OP_POLICY, op) ? OP_POLICY[op] : undefined;
 }

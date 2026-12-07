@@ -322,7 +322,13 @@ the same 2000 lines, so each tail overlaps the last; the first shows the last
 `config.get` returns `config.yaml` to anyone with `operator.read`, with its
 `worlds` list cut down to the plugin's world. The other settings are
 installation-wide paths and settings, not keys. Editing it needs
-`operator.admin`.
+`operator.admin` and goes through `sil.admin`. The saved config must hold
+exactly one world, the plugin's own. The plugin reads `config.yaml` again,
+swaps in that one world entry, keeps every other world as it is, and replies
+with the saved config cut down to the plugin's world. The top-level settings
+(`promotion`, `worker`, `alias_semantic`) apply to every world. The `web`
+section cannot change through the gateway, because it is how the plugin
+reaches `sil web`; change it with standalone `sil web` or the sil CLI.
 
 Screenshots of the console mounted in a Control UI stand-in, on a real local
 `sil web`:

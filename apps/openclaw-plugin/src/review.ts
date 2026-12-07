@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { type ActionId, actionFor, gatewayRefusal, isApiPath, isReadAction, MAX_REPLY_CHUNK, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
+import { isDeepStrictEqual } from "node:util";
+import { type ActionId, actionFor, isApiPath, isReadAction, MAX_REPLY_CHUNK, type OpPolicy, type OpTier, opForPath, policyFor, type ProxyReply } from "./contract.ts";
 import type { Settings } from "./settings.ts";
 
 const TOKEN = /^[A-Za-z0-9_-]{1,4096}$/;
@@ -226,8 +227,6 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
     const path = payload["path"];
     if (!isApiPath(path)) return { ok: false, error: "not a sil web API path" };
     const op = opForPath(path);
-    const refusal = gatewayRefusal(op);
-    if (refusal !== null) return { ok: false, error: refusal };
     const read = isReadAction(id);
     const args = read ? (payload["query"] ?? {}) : payload["body"];
     if (args === null || typeof args !== "object" || Array.isArray(args)) return { ok: false, error: "arguments must be an object" };
@@ -253,6 +252,8 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
       if (refused !== null) return refused;
     }
 
+    if (op === "config.set") return configSet(path, args as Record<string, unknown>, world);
+
     let res: Reply;
     if (read) {
       // queue.list cuts each bucket to its newest rows across every world, so
@@ -276,6 +277,37 @@ export function createSilProxy(settings: Settings, fetchImpl: typeof fetch = fet
       return { ok: false, error: `session ${JSON.stringify(String(field(args, "session_id")))} belongs to another world` };
     }
     return proxyReply(path, res.status, body);
+  }
+
+  /** config.set from a view that holds only this world. The other worlds
+   * come from config.yaml as it is now, so saving never drops or rewrites
+   * them. The web section stays as it is: it is how this gateway reaches sil
+   * web. The reply is cut down to this world like config.get. */
+  async function configSet(path: string, args: Record<string, unknown>, world: string): Promise<ActionResult> {
+    const edited = field(args, "config");
+    if (edited === null || typeof edited !== "object" || Array.isArray(edited)) return { ok: false, error: "config.set needs a config object" };
+    const worlds = field(edited, "worlds");
+    if (!Array.isArray(worlds) || worlds.length !== 1 || field(worlds[0], "name") !== world) {
+      return { ok: false, error: `config.set through the gateway must hold exactly one world, "${world}"` };
+    }
+    const current = await get("api/config/get", {});
+    if (!current.ok) return proxyReply("api/config/get", current.status, current.body);
+    const live = parseReply("config.get", current.body);
+    const liveWorlds = field(live, "worlds");
+    if (!Array.isArray(liveWorlds)) throw new Error("sil web config.get did not return a worlds list");
+    const at = liveWorlds.findIndex((entry) => field(entry, "name") === world);
+    if (at === -1) return { ok: false, error: `world "${world}" is not in config.yaml` };
+    if (Object.hasOwn(edited, "web") && !isDeepStrictEqual(field(edited, "web"), field(live, "web"))) {
+      return { ok: false, error: "the web section cannot change through the gateway: it is how the gateway reaches sil web. Edit it with standalone `sil web` or the sil CLI." };
+    }
+    const merged = { ...(edited as Record<string, unknown>), web: field(live, "web"), worlds: liveWorlds.map((entry, i) => (i === at ? worlds[0] : entry)) };
+    const res = await send(new URL(`/${path}`, base()), {
+      method: "POST",
+      headers: { ...headers(), "content-type": "application/json" },
+      body: JSON.stringify({ config: merged }),
+      signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+    }, true);
+    return proxyReply(path, res.status, res.ok ? filterReply("config.get", res.body, world) : res.body);
   }
 
   /** worker.status in the shape the console reads, held to this world. sil

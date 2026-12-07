@@ -3,7 +3,7 @@
 // package's tests need.
 
 import { describe, expect, test } from "bun:test";
-import { patternRates, type SessionDayRow } from "../src/rates.ts";
+import { patternRates, promotionWindowStart, sincePromotionText, type SessionDayRow } from "../src/rates.ts";
 
 const NOW = new Date("2026-09-14T12:00:00.000Z");
 const OBSERVE_MIN = 3;
@@ -86,5 +86,24 @@ describe("patternRates", () => {
     const rates = patternRates(entry, all, hits, OBSERVE_MIN, NOW);
 
     expect(rates.rate_since_promotion).toEqual({ sessions: 3, hits: 1, rate: 1 / 3 });
+  });
+
+  test("since_promotion starts at 00:00 UTC of the promotion day, and says so", () => {
+    // Two sessions on the promotion day, one either side of the promotion
+    // hour. Both count: the window is a day boundary, not the promotion time,
+    // so the morning session never had a chance to see the artifact.
+    const entry = { promoted_at: "2026-09-10T14:00:00Z", revised_at: null };
+    const morning = { session_id: "s-0800", day: "2026-09-10", at: "2026-09-10T08:00:00Z" };
+    const evening = { session_id: "s-1600", day: "2026-09-10", at: "2026-09-10T16:00:00Z" };
+
+    const rates = patternRates(entry, [morning, evening], [morning, evening], 1, NOW);
+
+    expect(rates.rate_since_promotion).toEqual({ sessions: 2, hits: 2, rate: 1 });
+    expect(rates.rate_baseline).toEqual({ sessions: 0, hits: 0, rate: null });
+    expect(promotionWindowStart(entry.promoted_at)).toBe("2026-09-10T00:00:00Z");
+    expect(sincePromotionText(entry.promoted_at, rates.rate_since_promotion!)).toBe(
+      "2/2 reflected sessions with a reflection of this pattern, counted from 2026-09-10T00:00:00Z " +
+        "(start of the UTC day of promotion at 2026-09-10T14:00:00Z, so it includes that day's earlier sessions)",
+    );
   });
 });

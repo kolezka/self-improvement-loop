@@ -794,7 +794,8 @@ describe("measured retire: injection is not use, and the measured proposal", () 
     sessions(span(INEFFECTIVE_MIN_SESSIONS + 10, 29, 1), 6);
     const card = cardOf();
     expect(card.proposal).toBe("refine");
-    expect(card.reason).toContain("per 1000 reflected sessions since promotion");
+    expect(card.reason).toContain("counted from 2026-08-15T00:00:00Z (start of the UTC day of promotion");
+    expect(card.reason).toEndWith("so its effect is undetermined");
   });
 
   test("an injected rule with a helpful critic verdict is not a retire candidate", () => {
@@ -819,7 +820,12 @@ describe("measured retire: injection is not use, and the measured proposal", () 
     const card = cardOf();
     expect(card.rate_since_promotion).toEqual({ sessions: 60, hits: 6, rate: 0.1 });
     expect(card.proposal).toBe("retire-candidate");
-    expect(card.reason).toBe("recurs in 100 per 1000 reflected sessions since promotion (6/60), against 20 per 1000 before it (2/100), promoted over 45d ago");
+    expect(card.reason).toBe(
+      "recurs in 100 per 1000: 6/60 reflected sessions with a reflection of this pattern, counted from 2026-06-16T00:00:00Z " +
+        "(start of the UTC day of promotion at 2026-06-16T12:00:00.000Z, so it includes that day's earlier sessions), " +
+        "against 20 per 1000 before it (2/100), promoted over 45d ago; " +
+        "which of these sessions received the artifact is not checked, so its effect is undetermined",
+    );
   });
 
   test("no measured verdict below the minimum sample since promotion", () => {

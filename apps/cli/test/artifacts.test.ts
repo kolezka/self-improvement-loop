@@ -75,7 +75,7 @@ describe("sil artifacts", () => {
 
     expect(code).toBe(0);
     expect(text).toContain("verify-callsites");
-    expect(text).toContain("rate baseline=n/a (0 sessions) since_promotion=n/a (0 sessions) since_revision=n/a (0 sessions)");
+    expect(text).toContain("rate baseline=n/a (0 sessions) since_promotion_day=n/a (0 sessions) since_revision=n/a (0 sessions)");
   });
 
   test("--json carries the scorecard rate fields", async () => {

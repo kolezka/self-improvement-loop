@@ -55,6 +55,26 @@ export function redactLogLine(line: string): string {
   return line.replace(URL_TOKEN_RE, "$1<redacted>");
 }
 
+// The console reaches logs.tail through the OpenClaw plugin, which refuses a
+// serialized result over 262144 bytes. The lines are JSON-encoded twice on the
+// way (sil web's body, then the plugin's result), and worker log lines are
+// JSON full of quotes, so 2000 of them passed 256 KiB on a busy host. Keep the
+// newest lines that fit, measured as they travel, with room for the envelope.
+export const LOG_TAIL_MAX_BYTES = 200 * 1024;
+
+/** The newest lines whose twice-JSON-encoded size fits in maxBytes. */
+export function newestWithin(lines: string[], maxBytes: number): string[] {
+  let used = 2;
+  let start = lines.length;
+  while (start > 0) {
+    const cost = Buffer.byteLength(JSON.stringify(JSON.stringify(lines[start - 1])), "utf8") - 2 + 1;
+    if (used + cost > maxBytes) break;
+    used += cost;
+    start--;
+  }
+  return lines.slice(start);
+}
+
 export function logsTail(args: LogArgs) {
   const path = paths.logFile(args.name);
   // One statSync instead of existsSync-then-statSync: the two-call form can
@@ -75,5 +95,7 @@ export function logsTail(args: LogArgs) {
   } catch (err) {
     throw new StateReadError(`the ${args.name} log cannot be read (${fsx.errnoCode(err)})`);
   }
-  return { name: args.name, path, exists: true, size, lines: lines.map(redactLogLine) };
+  const redacted = lines.map(redactLogLine);
+  const kept = newestWithin(redacted, LOG_TAIL_MAX_BYTES);
+  return { name: args.name, path, exists: true, size, lines: kept, truncated: kept.length < redacted.length };
 }

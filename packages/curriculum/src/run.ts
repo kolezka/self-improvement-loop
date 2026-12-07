@@ -798,6 +798,7 @@ async function stageOne(
     // now on every auto-merged redraft. revisions counts those redrafts.
     revised_at: autoMerge ? (wasPromoted ? now : promotedAt) : (prior?.revised_at ?? null),
     revisions: autoMerge ? (wasPromoted ? (prior!.revisions ?? 0) + 1 : 0) : (prior?.revisions ?? 0),
+    judge_reason: why,
     commit: null,
     // The scorecard as the drafter saw it: a refine proposal counts only new
     // complaints past this snapshot, and recurrence waits out a cooldown from it.

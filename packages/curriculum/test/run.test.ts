@@ -222,6 +222,8 @@ describe("the happy path", () => {
     expect(Object.keys(ledger.entries)).toEqual([PATTERN]);
     const row = ledger.entries[PATTERN]!;
     expect(row.status).toBe("staged");
+    // The reviewer sees what the judge checked, not just that it passed.
+    expect(row.judge_reason).toBe("quoted from a source");
     expect(row.promoted_at_count).toBe(3);
     expect(row.artifact_type).toBe("skill");
     expect(row.served_by!.path).toBe(`skills/${PATTERN}/SKILL.md`);

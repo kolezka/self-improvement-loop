@@ -16,7 +16,10 @@ function cliCommand(args: string[]): string[] {
   const root = paths.pluginRoot();
   const distCli = join(root, "dist", "cli.js");
   if (existsSync(distCli)) return ["bun", distCli, ...args];
-  return ["bun", "run", join(root, "apps", "cli", "src", "main.ts"), ...args];
+  const source = join(root, "apps", "cli", "src", "main.ts");
+  // The queue waiter records the spawned PID. Run its source directly so a
+  // Bun wrapper cannot keep that PID alive after the actual waiter exits.
+  return ["bun", ...(args.includes("--requests-only") ? [] : ["run"]), source, ...args];
 }
 
 export function spawnCli(args: string[], logName: string): SpawnResult {

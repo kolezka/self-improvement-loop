@@ -25,6 +25,7 @@ import {
   type World,
 } from "@sil/core";
 import type { ChatFn, DecideFn } from "@sil/providers";
+import { accept, detail, reject } from "../../review/src/index.ts";
 import {
   artifacts,
   branchName,
@@ -176,23 +177,199 @@ describe("dry run", () => {
 describe("escalations in the run report", () => {
   const planned = (pattern: string, action: PlanAction["action"], reason: string): PlanAction => ({ pattern, count: 5, watermark: 3, action, sources: [], reason, feedback: null });
 
-  test("an escalated pattern is reported with its reason and the options, and nothing runs for it", async () => {
-    const world = makeWorld();
-    const chat = new FakeChat({ draft: skillDraft(PATTERN, QUOTE) });
+  function escalationFixture() {
+    const world = makeWorld({ llm: "cloud" });
+    for (let i = 1; i <= 5; i++) {
+      const day = `2026-09-0${i}`;
+      writeReflection(world.name, { id: `${day}-${PATTERN}-${i}`, created: day, session_id: `session-${i}` }, reflectionBody(PATTERN, day));
+    }
+    const repo = initTarget(world);
+    const prior = entry({
+      pattern: PATTERN,
+      status: "promoted",
+      artifact_type: "rule",
+      served_by: { type: "rule", path: world.layout.rules_file },
+      promoted_at_count: 3,
+      promoted_at: "2026-09-01T00:00:00Z",
+      revised_at: "2026-09-02T00:00:00Z",
+      revisions: 2,
+    });
+    artifacts.ensureRulesFile(world, repo);
+    artifacts.writeArtifact(world, "rule", PATTERN, "Before changing code, check the graphify inventory.", repo);
+    writeLedger(world, [prior]);
+    git.git(repo, ["add", "--", world.layout.rules_file, world.layout.ledger]);
+    git.git(repo, ["commit", "-qm", "seed live rule"]);
+    const base = git.git(repo, ["rev-parse", "main"]);
     const reason = "revised 2 time(s), still recurring at 150 per 1000 against 160 per 1000 before";
     const actions = [
-      planned("stuck-pattern", "escalate", reason),
+      { ...planned(PATTERN, "escalate", reason), sources: reflections(world).map((r) => r.id) },
       planned("quiet-pattern", "observing", "current version seen in 3/20 reflected sessions"),
       planned("idle-pattern", "retire-candidate", "never used"),
     ];
+    return { world, repo, base, actions, prior, reason };
+  }
 
-    for (const apply of [false, true]) {
-      const report = await run(world, makeCfg(), opts({ apply, chat: chat.fn, actions }));
-      expect(report.escalations).toEqual([{ pattern: "stuck-pattern", reason, options: ["split", "convert-to-hook", "retire"] }]);
-      expect(report.staged).toEqual([]);
-      expect(report.gated_out).toEqual({});
-    }
-    expect(chat.calls).toEqual([]);
+  function escalationRefineChat(): ChatFn {
+    return async (role, messages) => {
+      if (role === "drafter") return JSON.stringify(ruleDraftFor(`- Before changing code, ${QUOTE}.`));
+      if (!messages.at(-1)!.content.includes("Retrospective coverage")) return JSON.stringify({ verdict: "yes", reason: "grounded" });
+      return JSON.stringify({ coverage: Array.from({ length: 5 }, () => ({ parent: true, children: [PATTERN] })) });
+    };
+  }
+
+  test("stages an escalated improvement for human review without moving the live base even with auto_merge", async () => {
+    const { world, repo, base, actions, reason } = escalationFixture();
+    const cfg = makeCfg({ auto_merge: true });
+    const chat = escalationRefineChat();
+    const report = await run(world, cfg, opts({ apply: true, chat, actions }));
+
+    expect(report.gated_out).toEqual({});
+    expect(report.staged).toEqual([PATTERN]);
+    expect(report.merged).toEqual([]);
+    const branch = branchName(world.name, PATTERN);
+    expect(report.escalations).toEqual([{ pattern: PATTERN, reason, options: ["split", "convert-to-hook", "retire"], proposal: { pattern: PATTERN, branch, kind: "refine" } }]);
+    expect(git.git(repo, ["rev-parse", "main"])).toBe(base);
+    expect(git.show(repo, branch, world.layout.rules_file).text).toContain(QUOTE);
+    expect(detail(world, cfg, PATTERN).proposal_evaluation).toMatchObject({ kind: "refine", children: [PATTERN], recurring_sessions: 5 });
+  });
+
+  test("a drafting failure is visible and does not create a staged or live change", async () => {
+    const { world, repo, base, actions } = escalationFixture();
+    const chat: ChatFn = async () => { throw new Error("fixture model unavailable"); };
+    const report = await run(world, makeCfg(), opts({ apply: true, chat, actions }));
+
+    expect(report.gated_out[PATTERN]).toContain("draft failed: Error: fixture model unavailable");
+    expect(report.staged).toEqual([]);
+    expect(git.git(repo, ["rev-parse", "main"])).toBe(base);
+    expect(git.refExists(repo, `refs/heads/${branchName(world.name, PATTERN)}`)).toBe(false);
+  });
+
+  test("a repeated escalation reports the same pending branch without redrafting it", async () => {
+    const { world, repo, actions } = escalationFixture();
+    const chat = escalationRefineChat();
+    const cfg = makeCfg();
+    await run(world, cfg, opts({ apply: true, chat, actions }));
+    const branch = branchName(world.name, PATTERN);
+    expect(git.refExists(repo, `refs/heads/${branch}`)).toBe(true);
+    const sha = git.git(repo, ["rev-parse", branch]);
+    const report = await run(world, cfg, opts({ apply: true, chat: async () => { throw new Error("must not redraft"); }, actions }));
+
+    expect(report.staged).toEqual([]);
+    expect(report.escalations[0]).toMatchObject({ proposal: { pattern: PATTERN, branch, kind: "refine" } });
+    expect(git.git(repo, ["rev-parse", branch])).toBe(sha);
+  });
+
+  const childA = `${PATTERN}-search`;
+  const childB = `${PATTERN}-graph`;
+  function splitChat(): ChatFn {
+    return async (role, messages) => {
+      if (role === "drafter") return JSON.stringify({ split: [
+        { suffix: "search", artifact: "- Run `rg` over every call site of the changed symbol and inspect each unguarded consumer." },
+        { suffix: "graph", artifact: "- Read the graphify inventory before relying on extraction coverage; inspect any unguarded consumer the graph misses." },
+      ] });
+      const task = messages.at(-1)!.content;
+      if (!task.includes("Retrospective coverage")) return JSON.stringify({ verdict: "yes", reason: "grounded" });
+      return JSON.stringify({ coverage: [
+        { parent: true, children: [childA, childB] },
+        { parent: true, children: [] },
+        { parent: false, children: [childA] },
+        { parent: false, children: [] },
+        { parent: false, children: [] },
+      ] });
+    };
+  }
+
+  test("stages a rule split with frozen comparison and no live parent or child changes", async () => {
+    const { world, repo, base, actions, prior } = escalationFixture();
+    const report = await run(world, makeCfg({ auto_merge: true }), opts({ apply: true, chat: splitChat(), actions }));
+    const branch = branchName(world.name, PATTERN);
+    expect(report.gated_out).toEqual({});
+    expect(report.escalations[0]).toMatchObject({ proposal: { pattern: PATTERN, branch, kind: "split" } });
+    const staged = parseLedger(git.show(repo, branch, world.layout.ledger).text).entries;
+    const live = parseLedger(git.show(repo, "main", world.layout.ledger).text).entries;
+    expect(live[PATTERN]).toMatchObject(prior);
+    expect(Object.keys(live)).toEqual([PATTERN]);
+    expect(git.git(repo, ["rev-parse", "main"])).toBe(base);
+    expect(staged[PATTERN]?.proposal_evaluation).toMatchObject({
+      kind: "split", parent: PATTERN, children: [childA, childB], recurring_sessions: 2,
+    });
+    expect(staged[PATTERN]?.proposal_evaluation?.overlaps).toHaveLength(1);
+    expect(staged[PATTERN]?.proposal_evaluation?.misses).toHaveLength(1);
+    expect(staged[childA]?.status).toBe("staged");
+    expect(staged[childB]?.status).toBe("staged");
+  });
+
+  test("reviewing and accepting a split replaces one live parent with both children in one update", async () => {
+    const { world, repo, actions, prior } = escalationFixture();
+    const cfg = makeCfg();
+    await run(world, cfg, opts({ apply: true, chat: splitChat(), actions }));
+    const preview = detail(world, cfg, PATTERN);
+    expect(preview.accept_blocked).toBeNull();
+    expect(preview.proposal_evaluation?.children).toEqual([childA, childB]);
+    expect(preview.body).toContain(`Replace ${PATTERN}`);
+    expect(accept(world, cfg, PATTERN, preview.reviewed_state).merged).toBe(true);
+    const published = parseLedger(git.show(repo, "main", world.layout.ledger).text).entries;
+    expect(published[PATTERN]).toMatchObject({ status: "retired", served_by: null, promoted_at: prior.promoted_at, revised_at: prior.revised_at, revisions: prior.revisions });
+    expect(published[childA]?.status).toBe("promoted");
+    expect(published[childB]?.status).toBe("promoted");
+    expect(published[childA]?.promoted_at).not.toBeNull();
+    expect(published[PATTERN]?.split_accepted_at).toBe(published[childA]?.promoted_at ?? undefined);
+    expect(published[PATTERN]?.proposal_evaluation?.children).toEqual([childA, childB]);
+    expect(artifacts.ruleBulletInManagedBlock(world, PATTERN)).toBe("");
+    expect(artifacts.ruleBulletInManagedBlock(world, childA)).toContain("unguarded consumer");
+    expect(artifacts.ruleBulletInManagedBlock(world, childB)).toContain("graphify inventory");
+  });
+
+  test("rejecting a split leaves the live base and parent history unchanged and suppresses the same evidence", async () => {
+    const { world, repo, base, actions, prior } = escalationFixture();
+    const cfg = makeCfg();
+    await run(world, cfg, opts({ apply: true, chat: splitChat(), actions }));
+    const branch = branchName(world.name, PATTERN);
+    reject(world, cfg, PATTERN);
+    expect(git.show(repo, "main", world.layout.rules_file).text).toBe(git.show(repo, base, world.layout.rules_file).text);
+    const live = parseLedger(git.show(repo, "main", world.layout.ledger).text).entries;
+    expect(live[PATTERN]).toMatchObject({ promoted_at: prior.promoted_at, revised_at: prior.revised_at, revisions: prior.revisions, feedback: prior.feedback });
+    expect(Object.keys(live)).toEqual([PATTERN]);
+    expect(git.refExists(repo, `refs/heads/${branch}`)).toBe(false);
+    const result = await run(world, cfg, opts({ apply: true, chat: splitChat(), actions }));
+    expect(result.staged).toEqual([]);
+    expect(git.refExists(repo, `refs/heads/${branch}`)).toBe(false);
+  });
+
+  test("new recurrence tagged with a replaced parent does not stage the parent again", async () => {
+    const { world, repo, actions } = escalationFixture();
+    const cfg = makeCfg();
+    await run(world, cfg, opts({ apply: true, chat: splitChat(), actions }));
+    const preview = detail(world, cfg, PATTERN);
+    accept(world, cfg, PATTERN, preview.reviewed_state);
+    addReflections(world, PATTERN, 3, { startDay: 15 });
+    const result = await run(world, cfg, opts({ apply: true, chat: escalationRefineChat() }));
+    expect(result.staged).toEqual([]);
+    expect(git.refExists(repo, `refs/heads/${branchName(world.name, PATTERN)}`)).toBe(false);
+  });
+
+  test("a split refuses to stage after its live input changed during drafting", async () => {
+    const { world, repo, actions } = escalationFixture();
+    const chat = splitChat();
+    const report = await run(world, makeCfg(), opts({ apply: true, actions, chat: async (role, messages, options) => {
+      if (role === "drafter") commitFile(repo, "unrelated.txt", "changed during drafting\n");
+      return chat(role, messages, options);
+    } }));
+    expect(report.gated_out[PATTERN]).toContain("base changed during drafting");
+    expect(report.staged).toEqual([]);
+    expect(git.refExists(repo, `refs/heads/${branchName(world.name, PATTERN)}`)).toBe(false);
+  });
+
+  test("a stale split review cannot publish either child", async () => {
+    const { world, repo, actions } = escalationFixture();
+    const cfg = makeCfg();
+    await run(world, cfg, opts({ apply: true, chat: splitChat(), actions }));
+    const preview = detail(world, cfg, PATTERN);
+    commitFile(repo, "unrelated.txt", "new base\n");
+    expect(() => accept(world, cfg, PATTERN, preview.reviewed_state)).toThrow("reviewed state changed");
+    expect(artifacts.ruleBulletInManagedBlock(world, PATTERN)).toContain("graphify inventory");
+    expect(artifacts.ruleBulletInManagedBlock(world, childA)).toBe("");
+    expect(artifacts.ruleBulletInManagedBlock(world, childB)).toBe("");
   });
 
   test("a report written before escalations existed still parses, with none", () => {

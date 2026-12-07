@@ -12,6 +12,7 @@ import {
   curriculumBudget,
   eligible,
   Lock,
+  listOperatorRequests,
   MAX_ATTEMPTS,
   moveToTerminal,
   pruneQueueBucket,
@@ -19,6 +20,7 @@ import {
   runOnce,
   status as workerStatus,
   STATUS_SUMMARY_IDS,
+  submitOperatorRequest,
 } from "../src/index.ts";
 import { setSilDirs, restoreEnv, writeSampleTranscript } from "../../transcript/test/fixture.ts";
 import { sessionLock, upsertStopQueue } from "../../../apps/hook/src/queue.ts";
@@ -26,6 +28,7 @@ import { cmdQueueRequeue } from "../../../apps/cli/src/commands/queue.ts";
 import { enqueueStoreSession } from "../../openclaw/src/queue.ts";
 import { agentStoreFile } from "../../openclaw/src/store.ts";
 import { buildStore } from "../../openclaw/test/fixtures/store.ts";
+import { initTarget } from "../../curriculum/test/fixtures.ts";
 
 let tmpDir: string;
 let savedEnv: Record<string, string | undefined>;
@@ -129,6 +132,24 @@ describe("curriculum budget", () => {
 });
 
 // --- run_once: eligible entry ------------------------------------------------
+
+test("operator requests do not take every turn before reflection work", async () => {
+  prepareEnv();
+  initTarget(world());
+  writePending("sess-first", { ended: true });
+  writePending("sess-second", { ended: true });
+  for (let i = 0; i < 6; i++) {
+    submitOperatorRequest({ id: `11111111-2222-4333-8444-55555555555${i}`, world: "default", pattern: "absent", kind: "retire", live_state: "a".repeat(64) });
+  }
+  const queuedDuringReflection: number[] = [];
+  const summary = await runOnce(cfg(), { curriculum: false, chat: async () => {
+    queuedDuringReflection.push(listOperatorRequests("default").filter((row) => row.state === "queued").length);
+    return goodAnswer();
+  } });
+  expect(summary.reflected).toEqual(["sess-first", "sess-second"]);
+  expect(queuedDuringReflection).toEqual([4, 2]);
+  expect(listOperatorRequests("default").map((row) => row.state)).toEqual(Array(6).fill("stale"));
+});
 
 describe("runOnce eligible entry", () => {
   test("moves an eligible entry to done", async () => {

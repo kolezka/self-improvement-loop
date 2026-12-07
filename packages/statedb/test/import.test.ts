@@ -393,7 +393,7 @@ describe("importAll", () => {
     let result = { outcomes: [] as { store: Stream }[], failures: [] as unknown[] };
     expect(caught(() => (result = importAll() as unknown as typeof result))).toBeNull();
     expect(result.failures).toEqual([{ store: "reflect_runs", world: null, message: "the reflect runs log cannot be imported (EIO)" }]);
-    const others: Stream[] = ["critic", "human", "proposal_events", "usage_events", "nudge_fires", "hook_runs"];
+    const others: Stream[] = ["critic", "human", "proposal_events", "usage_events", "openclaw_rule_deliveries", "nudge_fires", "hook_runs"];
     expect(result.outcomes.map((o) => o.store)).toEqual(others);
     for (const stream of others) expect(rowCount(stream)).toBe(1);
     expect(importRows("reflect_runs").map((r) => [r.state, r.failure])).toEqual([["failed", "EIO"]]);

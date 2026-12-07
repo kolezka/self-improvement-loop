@@ -40,6 +40,10 @@ const OPS = [
   { name: "worlds.list", tier: "read" },
   { name: "skill.accept", tier: "remote" },
   { name: "router.retire", tier: "local" },
+  { name: "requests.list", tier: "read" },
+  { name: "requests.refine", tier: "local" },
+  { name: "requests.retire", tier: "local" },
+  { name: "requests.cancel", tier: "local" },
   { name: "llm.use", tier: "local" },
   { name: "queue.list", tier: "read" },
   { name: "queue.detail", tier: "read" },
@@ -109,6 +113,24 @@ test("sil.get forwards a read op as GET with the query and the local token", asy
     expect(JSON.parse(result.result!.body)).toEqual({
       method: "GET", path: "/api/review/queue", query: { world: "demo" }, local: "1", token: "fixture-token", contentType: null, body: null,
     });
+  } finally {
+    await up.server.stop(true);
+  }
+});
+
+test.each(["list", "refine", "retire", "cancel"])("requests.%s is forwarded only for the gateway world", async (op) => {
+  writeFileSync(tokenFile, "fixture-token\n", { mode: 0o600 });
+  const up = upstream();
+  try {
+    const read = op === "list";
+    const action = read ? "sil.get" : "sil.post";
+    const path = `api/requests/${op}`;
+    const payload = (world: string) => ({ path, [read ? "query" : "body"]: { world } });
+    const actions = register(up.port);
+    expect(await call(actions, action, payload("other"))).toEqual({ ok: false, error: 'this gateway serves world "demo", not "other"' });
+    expect(up.seen).toEqual([]);
+    expect((await call(actions, action, payload("demo"))).ok).toBe(true);
+    expect(up.seen).toMatchObject([{ path: `/${path}`, method: read ? "GET" : "POST" }]);
   } finally {
     await up.server.stop(true);
   }

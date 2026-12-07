@@ -178,6 +178,23 @@ session under `<sil state dir>/openclaw/delivered/`. The receipt is written
 before the counter, so a crash between the two can only miss a count, never
 count twice. Five deliveries archive a lesson, as on Claude Code.
 
+For promoted managed rules, the cache also lists revisions of complete bullets
+that fit the budget. The prompt hook records which revisions it supplied, at the
+turn's timestamp. Artifacts counts distinct sessions with receipts for the
+currently accepted revision. A receipt does not prove that the model used the
+rule or that the model request finished. Missing receipts are unavailable, not
+zero; old caches and legacy workspace injection do not record them.
+
+The recurrence rate windows count distinct reflected sessions with session IDs,
+including recorded no-hit runs in the denominator. The separate 30-day Recurred
+count keeps legacy reflections without session IDs as individual observations;
+they do not enter the rate windows. Neither metric requires a delivery receipt.
+
+Rule receipts are in the loop state database. `sil state export --legacy-paths`
+can export them to `<sil state dir>/openclaw/rule-deliveries.jsonl` for
+`sil state migrate` to reimport. The `sil export` migration bundle does not carry
+the receipt stream; copying only that bundle cannot rebuild delivery counts.
+
 ## Skills
 
 A world gets two config keys in `config.yaml`:

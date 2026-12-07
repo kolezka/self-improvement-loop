@@ -34,6 +34,22 @@ function window(allSessions: readonly SessionDayRow[], hits: readonly SessionDay
   return { sessions, hits: hitCount, rate: sessions >= observeMinSessions ? hitCount / sessions : null };
 }
 
+export function splitRate(
+  acceptedAt: string,
+  allSessions: readonly SessionDayRow[],
+  hits: readonly SessionDayRow[],
+  observeMinSessions: number,
+  now: Date,
+): RateWindow {
+  const start = Date.parse(acceptedAt);
+  const end = now.getTime();
+  // Day-only evidence cannot establish which side of a midday split it fell on.
+  return window(allSessions, hits, (row) => {
+    const at = row.at === undefined ? NaN : Date.parse(row.at);
+    return at >= start && at <= end;
+  }, observeMinSessions);
+}
+
 /** The three rate windows for one pattern, or all null when it has never
  * been promoted: with no promoted_at there is no boundary to window from.
  *

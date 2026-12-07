@@ -74,6 +74,24 @@ test("reads rules verbatim and lessons in their own channel, counting only one d
   expect(calls).toEqual([{ cmd: "/test/sil", args: ["openclaw", "delivered", "--world", "demo", "--session", "s1", "--lessons", "l1,l2"], opts: { detached: true, stdio: "ignore" } }]);
 });
 
+test("reports each prompt-supplied rule revision once per session, separately from lesson delivery", () => {
+  const { hooks } = fixture();
+  const prompt = hooks.get("before_prompt_build")!;
+  const initial = `check-callers:${"a".repeat(64)}`;
+  const revised = `check-callers:${"b".repeat(64)}`;
+  writeCache({ lessons: [], rule_revisions: [initial] });
+  expect(prompt({}, side)).toEqual({ appendSystemContext: RULES });
+  prompt({}, side);
+  writeCache({ lessons: [], rule_revisions: [revised] });
+  prompt({}, side);
+  prompt({}, { ...side, sessionId: "s2" });
+  expect(calls.map(({ args }) => args.slice(0, 8))).toEqual([
+    ["openclaw", "rule-delivered", "--world", "demo", "--session", "s1", "--revisions", initial],
+    ["openclaw", "rule-delivered", "--world", "demo", "--session", "s1", "--revisions", revised],
+    ["openclaw", "rule-delivered", "--world", "demo", "--session", "s2", "--revisions", revised],
+  ]);
+});
+
 test("counts a new lesson mid-session and counts the same lesson for another session", () => {
   const { hooks } = fixture();
   writeCache();

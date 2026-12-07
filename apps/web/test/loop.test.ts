@@ -2,7 +2,20 @@
 // actually happened since a "run once" was triggered.
 
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { noRunHeadline, runAdvanced, worldsBlurb } from "../src/lib/loop.ts";
+
+const LOOP_SRC = readFileSync(join(import.meta.dir, "../src/panes/Loop.svelte"), "utf8");
+
+describe("curriculum plan presentation", () => {
+  test("keeps detailed evidence collapsed and links completed proposals to Review", () => {
+    expect(LOOP_SRC).toContain("<details class=\"plan-detail\">");
+    expect(LOOP_SRC).toContain('a.proposal.kind === "split"');
+    expect(LOOP_SRC).toContain("appState.openReviewPattern = a.proposal!.pattern");
+    expect(LOOP_SRC).toContain("a.sources.join(\", \")");
+  });
+});
 
 describe("runAdvanced", () => {
   test("a run appears where there was none before", () => {

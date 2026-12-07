@@ -13,7 +13,7 @@ import { ledgerPath, LockHeld, type PlanAction, ReviewError, targetRoot, type Pr
 import { branchName, git, plan, run, type RunOptions } from "@sil/curriculum";
 import * as feedback from "@sil/feedback";
 import { saveLedger } from "@sil/store";
-import { Lock } from "@sil/worker";
+import { Lock } from "@sil/core/worker-lock";
 import * as review from "../src/index.ts";
 import {
   addReflections,

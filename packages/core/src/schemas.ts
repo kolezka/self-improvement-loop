@@ -309,6 +309,13 @@ export const RateWindow = z.object({
 });
 export type RateWindow = z.infer<typeof RateWindow>;
 
+export const OpenClawRuleDelivery = z.object({
+  world: World.shape.name,
+  session_id: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/).refine((id) => id !== "." && id !== ".."),
+  ts: z.string().datetime(),
+  revisions: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,127}:[0-9a-f]{64}$/)).min(1).max(128),
+});
+
 export const Scorecard = z.object({
   ref: z.string(),
   type: z.string(),
@@ -322,8 +329,11 @@ export const Scorecard = z.object({
   misfired: z.number().int().default(0),
   human_good: z.number().int().default(0),
   human_bad: z.number().int().default(0),
-  // Reflections of this pattern written since its promotion, inside the window.
-  recurrence_30d: z.number().int().default(0),
+  // Distinct recurring sessions since promotion. Legacy session-less
+  // reflections contribute individually. Null means the count was not saved.
+  recurrence_30d: z.number().int().nonnegative().nullable().default(null),
+  // Only proof supplied by the OpenClaw prompt hook, never inferred use.
+  confirmed_delivery_since_revision: z.object({ sessions: z.number().int().positive() }).nullable().optional(),
   last_used: isoTs.nullable().default(null),
   proposal: Proposal.default("keep"),
   reason: z.string().default(""),
@@ -335,6 +345,8 @@ export const Scorecard = z.object({
   rate_baseline: RateWindow.nullable().default(null),
   rate_since_promotion: RateWindow.nullable().default(null),
   rate_since_revision: RateWindow.nullable().default(null),
+  // Distinct sessions across the accepted split's children, not parent history.
+  split_recurrence: RateWindow.extend({ parent: slug }).optional(),
 });
 export type Scorecard = z.infer<typeof Scorecard>;
 
@@ -391,6 +403,17 @@ export type ArtifactRef = z.infer<typeof ArtifactRef>;
 export const PromotionStatus = z.enum(["staged", "promoted", "rejected", "retired", "deleted"]);
 export type PromotionStatus = z.infer<typeof PromotionStatus>;
 
+export const ProposalEvaluation = z.object({
+  kind: z.enum(["refine", "split"]),
+  parent: slug,
+  children: z.array(slug),
+  examples: z.array(z.object({ id: z.string(), session_id: z.string().nullable(), parent: z.boolean(), children: z.array(slug) })),
+  overlaps: z.array(z.string()),
+  misses: z.array(z.string()),
+  recurring_sessions: z.number().int().nonnegative(),
+});
+export type ProposalEvaluation = z.infer<typeof ProposalEvaluation>;
+
 export const PromotionEntry = z.object({
   pattern: slug,
   promoted_at_count: z.number().int().default(0),
@@ -432,6 +455,9 @@ export const PromotionEntry = z.object({
   // The judge's reason for the draft on this row, so the reviewer sees what was
   // checked. Optional for the same reason as origin.
   judge_reason: z.string().optional(),
+  escalation_proposal: z.enum(["refine", "split"]).optional(),
+  proposal_evaluation: ProposalEvaluation.optional(),
+  split_accepted_at: z.string().datetime().optional(),
 });
 export type PromotionEntry = z.infer<typeof PromotionEntry>;
 
@@ -458,6 +484,11 @@ export function servedType(entry: Pick<PromotionEntry, "artifact_type" | "served
   return entry.artifact_type;
 }
 
+/** Match an explicit managed file, without the legacy declared-type fallback. */
+export function servesFile(entry: Pick<PromotionEntry, "served_by">, type: ArtifactType, path: string): boolean {
+  return entry.served_by?.type === type && entry.served_by.path === path;
+}
+
 export const Ledger = z.object({
   version: z.number().int().default(1),
   entries: z.record(z.string(), PromotionEntry).default({}),
@@ -478,8 +509,7 @@ export const PlanActionKind = z.enum([
   // executed: no redraft, no cap spent.
   "observing",
   // A promoted pattern that has used up its redraft budget and is still
-  // recurring nearly as often as before. Surfaced for a human to change the
-  // artifact's type or split the pattern; never executed, no cap spent.
+  // recurring nearly as often as before. May stage a candidate for review.
   "escalate",
 ]);
 export type PlanActionKind = z.infer<typeof PlanActionKind>;
@@ -528,13 +558,14 @@ export const RouteRecord = z.object({
 });
 export type RouteRecord = z.infer<typeof RouteRecord>;
 
-/** What a human can do about an escalated pattern; the run never does any of them. */
+/** Options for an escalated pattern; a staged candidate still needs review. */
 export const ESCALATION_OPTIONS = ["split", "convert-to-hook", "retire"] as const;
 
 export const Escalation = z.object({
   pattern: slug,
   reason: z.string(),
   options: z.array(z.enum(ESCALATION_OPTIONS)).default([...ESCALATION_OPTIONS]),
+  proposal: z.object({ pattern: slug, branch: z.string(), kind: z.enum(["refine", "split"]) }).optional(),
 });
 export type Escalation = z.infer<typeof Escalation>;
 
@@ -546,8 +577,7 @@ export const RunReport = z.object({
   routed: z.record(z.string(), RouteRecord).default({}),
   gated_out: z.record(z.string(), z.string()).default({}),
   dropped: z.record(z.string(), z.number().int()).default({}),
-  // Patterns the planner escalated: redraft budget spent, still recurring.
-  // Never executed here; listed so a human sees them. Absent on old reports.
+  // Patterns the planner escalated, with a review link if a proposal exists.
   escalations: z.array(Escalation).default([]),
   started: isoTs,
   finished: isoTs.nullable().default(null),
@@ -583,6 +613,7 @@ export const ReviewDetail = ReviewItem.extend({
   // The default branch serves this pattern from the loop, so delete refuses it
   // and only reject or retire can answer the branch.
   live: z.boolean().default(false),
+  proposal_evaluation: ProposalEvaluation.optional(),
 });
 export type ReviewDetail = z.infer<typeof ReviewDetail>;
 
@@ -624,6 +655,7 @@ export const RouterRow = z.object({
   reflections: z.number().int().default(0),
   scorecard: Scorecard.nullable().default(null),
   origin: z.enum(["loop", "inline"]).optional(),
+  live_state: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 export type RouterRow = z.infer<typeof RouterRow>;
 

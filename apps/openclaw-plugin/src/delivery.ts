@@ -5,11 +5,13 @@ const MAX_BYTES = 64 * 1024;
  * retired ones, so the hook injects nothing. The timer runs well inside it. */
 export const DELIVERY_MAX_AGE_MS = 24 * 3_600_000;
 const LESSON_ID = /^[A-Za-z0-9._-]{1,128}$/;
+const RULE_REVISION = /^[a-z0-9][a-z0-9-]{0,127}:[0-9a-f]{64}$/;
 
 export interface Delivery {
   appendSystemContext?: string;
   prependContext?: string;
   lessonIds: string[];
+  ruleRevisions: string[];
 }
 
 interface Lesson {
@@ -54,13 +56,15 @@ export function createDeliveryReader(log: (message: string) => void, now: () => 
       if (cache?.version !== 1) throw new Error("expected version 1");
       if (cache.world !== world) throw new Error("unexpected world");
       if (typeof cache.generated_at !== "string" || !Number.isFinite(Date.parse(cache.generated_at)) ||
-          typeof cache.rules !== "string" || !Array.isArray(cache.lessons) || !cache.lessons.every(validLesson)) {
+          typeof cache.rules !== "string" || !Array.isArray(cache.lessons) || !cache.lessons.every(validLesson) ||
+          (cache.rule_revisions !== undefined && (!cache.rules || !Array.isArray(cache.rule_revisions) ||
+            !cache.rule_revisions.every((item: unknown) => typeof item === "string" && RULE_REVISION.test(item))))) {
         throw new Error("invalid cache fields");
       }
       if (now() - Date.parse(cache.generated_at) > DELIVERY_MAX_AGE_MS) {
         if (!warnedStale) log(`sil delivery cache is stale (generated ${cache.generated_at}): is the sil deliver timer running?`);
         warnedStale = true;
-        return { lessonIds: [] };
+        return { lessonIds: [], ruleRevisions: [] };
       }
       warnedStale = false;
       const lessons: Lesson[] = cache.lessons;
@@ -68,6 +72,7 @@ export function createDeliveryReader(log: (message: string) => void, now: () => 
         ...(cache.rules && { appendSystemContext: cache.rules as string }),
         ...(lessons.length > 0 && { prependContext: lessons.map(({ text }) => `- ${text}`).join("\n") }),
         lessonIds: lessons.map(({ id }) => id),
+        ruleRevisions: cache.rule_revisions ?? [],
       };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -79,7 +84,7 @@ export function createDeliveryReader(log: (message: string) => void, now: () => 
         const reason = err instanceof SyntaxError ? "invalid JSON" : code ?? (err as Error).message;
         log(`sil delivery cache could not be read: ${reason}`);
       }
-      return { lessonIds: [] };
+      return { lessonIds: [], ruleRevisions: [] };
     }
   };
 }

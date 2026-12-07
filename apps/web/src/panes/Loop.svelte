@@ -19,6 +19,8 @@
     sources: string[];
     reason: string;
     feedback: string | null;
+    escalation_proposal?: "refine" | "split";
+    proposal?: { pattern: string; branch: string; kind: "refine" | "split" };
   }
 
   interface PlanReport {
@@ -321,6 +323,21 @@
               </div>
               {#if a.reason}<div class="muted">{a.reason}</div>{/if}
               {#if a.feedback}<div class="muted">Feedback: {a.feedback}</div>{/if}
+              {#if a.proposal}
+                <a class="chip accent" href="#/review" onclick={() => (appState.openReviewPattern = a.proposal!.pattern)}>
+                  Open staged {a.proposal.kind === "split" ? "split" : "proposal"}
+                </a>
+              {:else if a.action === "refine" || a.action === "escalate"}
+                <span class="chip">Decision pending</span>
+              {/if}
+              {#if a.action === "promote" || a.action === "refine" || a.action === "escalate"}
+                <details class="plan-detail">
+                  <summary>Evidence and decision details</summary>
+                  <div><strong>Decision:</strong> {actionLabel(a.action)}{a.escalation_proposal ? `, candidate ${a.escalation_proposal}` : ""}</div>
+                  <div><strong>Sources:</strong> {a.sources.length ? a.sources.join(", ") : "unavailable"}</div>
+                  {#if a.feedback}<div><strong>Feedback:</strong> {a.feedback}</div>{/if}
+                </details>
+              {/if}
             </li>
           {/each}
         </ul>

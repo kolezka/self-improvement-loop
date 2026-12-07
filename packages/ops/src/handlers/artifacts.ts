@@ -1,6 +1,7 @@
 import { fsx, HumanFeedback } from "@sil/core";
 import { listLessonsStrict } from "@sil/store";
-import type { FeedbackArgs, PatternArgs, RefineArgs, WorldArgs } from "../args.ts";
+import type { FeedbackArgs, PatternArgs, RefineArgs, RefineRequestArgs, WorldArgs } from "../args.ts";
+import { submitRequest } from "./requests.ts";
 import { cfgWorld } from "../cfg-world.ts";
 import { deps } from "../deps.ts";
 
@@ -50,4 +51,6 @@ export function artifactsRefine(args: RefineArgs) {
   const [cfg, world] = cfgWorld(args.world);
   return deps.review.refine(world, cfg, args.pattern, args.instruction, { reason: args.reason });
 }
-// end: web console: refine and escalated review
+export function requestsRefine(args: RefineRequestArgs) {
+  return submitRequest("refine", args);
+}

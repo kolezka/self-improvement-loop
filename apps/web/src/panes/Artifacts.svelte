@@ -9,6 +9,10 @@
   import { appState, toast } from "../lib/state.svelte.ts";
   import { isCurrentVerifyPattern } from "../lib/verify-guard.ts";
   import { ARTIFACT_COLUMNS } from "../lib/artifact-columns.ts";
+  import { pageItems } from "../lib/artifact-pagination.ts";
+  import { formatOptionalCount } from "../lib/scorecard-display.ts";
+  import { requestStateLabel, requestStateTone, type OperatorRequestState } from "../lib/operator-requests.ts";
+  import { uuid } from "../lib/uuid.ts";
   import {
     canVoteExternal,
     externalSources,
@@ -29,7 +33,8 @@
     uses_30d: number;
     helpful: number;
     misfired: number;
-    recurrence_30d?: number;
+    recurrence_30d?: number | null;
+    split_recurrence?: RateWindow & { parent: string };
     human_good: number;
     human_bad: number;
     proposal: string;
@@ -37,6 +42,7 @@
     rate_baseline?: RateWindow | null;
     rate_since_promotion?: RateWindow | null;
     rate_since_revision?: RateWindow | null;
+    confirmed_delivery_since_revision?: { sessions: number } | null;
   }
 
   interface InventoryRow {
@@ -47,6 +53,20 @@
     reflections: number;
     scorecard: Scorecard | null;
     origin?: string;
+    live_state?: string;
+  }
+
+  interface OperatorRequest {
+    id: string;
+    kind: "refine" | "retire";
+    pattern: string;
+    state: OperatorRequestState;
+    submitted_at: string;
+    updated_at: string;
+    live_state: string;
+    instruction?: string;
+    result?: { pattern: string; branch: string; commit: string; disposition: "staged" | "merged" };
+    error?: string;
   }
 
   interface Lesson {
@@ -55,6 +75,9 @@
   }
 
   let rows = $state<InventoryRow[]>([]);
+  let operatorRequests = $state<OperatorRequest[]>([]);
+  let requestError = $state<string | null>(null);
+  let requestBusy = $state<Set<string>>(new Set());
   let lessons = $state<Lesson[]>([]);
   let loaded = $state(false);
   let refInput = $state("");
@@ -63,7 +86,13 @@
   let lessonQuery = $state("");
   let allLessonsOpen = $state(false);
 
-  const liveCount = $derived(rows.filter((row) => LIVE_STATUSES.includes(row.status)).length);
+  const pageSize = 5;
+  let promotedPage = $state(0);
+  let hostPage = $state(0);
+  const promoted = $derived(rows.filter((row) => LIVE_STATUSES.includes(row.status)));
+  const liveCount = $derived(promoted.length);
+  const promotedPageView = $derived(pageItems(promoted, promotedPage, pageSize));
+  const promotedStart = $derived(promotedPageView.start);
   const filteredLessons = $derived(filterLessons(lessons, lessonQuery));
   const lessonGroups = $derived(groupByPattern(filteredLessons));
   const visibleLessonGroups = $derived(lessonGroups.slice(0, 8));
@@ -100,7 +129,57 @@
     } catch (e) {
       toast(`Could not load lessons: ${(e as Error).message}`);
     }
+    await loadRequests();
   }
+
+  async function loadRequests() {
+    requestError = null;
+    try {
+      const result = (await call("requests.list", { world: appState.world })) as { requests: OperatorRequest[] };
+      operatorRequests = result.requests;
+    } catch (e) {
+      requestError = (e as Error).message;
+    }
+  }
+
+  async function submitOperatorAction(row: InventoryRow, kind: "refine" | "retire", instruction?: string) {
+    if (!row.live_state) {
+      toast(`${row.pattern}: the live revision is unavailable; refresh before submitting.`);
+      return;
+    }
+    const busy = new Set(requestBusy).add(row.pattern);
+    requestBusy = busy;
+    try {
+      const result = (await call(`requests.${kind}`, {
+        world: appState.world,
+        request_id: uuid(),
+        pattern: row.pattern,
+        live_state: row.live_state,
+        ...(kind === "retire" ? { confirm: true } : {}),
+        ...(instruction ? { instruction } : {}),
+      })) as { request: OperatorRequest };
+      operatorRequests = [result.request, ...operatorRequests.filter((request) => request.id !== result.request.id)];
+      toast(`${row.pattern}: request ${requestStateLabel(result.request.state).toLowerCase()}.`, "ok");
+      await loadRequests();
+    } catch (e) {
+      toast(`Could not queue ${kind} for ${row.pattern}: ${(e as Error).message}`);
+    } finally {
+      const next = new Set(requestBusy);
+      next.delete(row.pattern);
+      requestBusy = next;
+    }
+  }
+
+  async function cancelOperatorAction(request: OperatorRequest) {
+    try {
+      const result = (await call("requests.cancel", { world: appState.world, request_id: request.id })) as { request: OperatorRequest };
+      operatorRequests = operatorRequests.map((row) => row.id === request.id ? result.request : row);
+    } catch (e) {
+      toast(`Could not cancel request for ${request.pattern}: ${(e as Error).message}`);
+    }
+  }
+
+  const visibleOperatorRequests = $derived([...operatorRequests].reverse().slice(0, 10));
 
   async function rebuild() {
     try {
@@ -112,17 +191,9 @@
     }
   }
 
-  async function retire(pattern: string) {
-    if (!window.confirm(`Retire ${pattern}? The retirement is staged for review, not applied yet.`)) return;
-    try {
-      await call("router.retire", { world: appState.world, pattern, confirm: true });
-      // Staged only: the artifact keeps serving until the branch is accepted in
-      // the review queue.
-      toast(`${pattern}: retirement staged. Accept it in Review to remove the artifact.`, "ok");
-      await loadInventory();
-    } catch (e) {
-      toast(`Could not retire ${pattern}: ${(e as Error).message}`);
-    }
+  async function retire(row: InventoryRow) {
+    if (!window.confirm(`Queue retirement of ${row.pattern}? The artifact stays live until a proposal is reviewed and accepted.`)) return;
+    await submitOperatorAction(row, "retire");
   }
 
   async function remove(pattern: string, inline: boolean) {
@@ -189,70 +260,25 @@
 
   const MAX_REFINE_INSTRUCTION = 4000;
   let refineOpen = $state(false);
-  let refinePattern = $state<string | null>(null);
+  let refineRow = $state<InventoryRow | null>(null);
   let refineInstruction = $state("");
-  let refineBusy = $state(false);
-  let refineError = $state<string | null>(null);
-  // Bumped by every open or cancel, so a request dispatched under one of
-  // them is provably stale once another happens before it resolves.
-  let refineSeq = 0;
 
-  function openRefine(pattern: string) {
-    refinePattern = pattern;
+  function openRefine(row: InventoryRow) {
+    refineRow = row;
     refineInstruction = "";
-    refineError = null;
     refineOpen = true;
-    refineSeq += 1;
   }
 
   function cancelRefine() {
     refineOpen = false;
-    refinePattern = null;
-    refineSeq += 1;
+    refineRow = null;
   }
 
-  /** Captures the world and the generation at dispatch. Both can move before
-   * the request resolves: switching worlds remounts this whole pane (the
-   * dead instance's closure still reads the live, shared appState.world),
-   * and opening or cancelling another row's drawer bumps refineSeq. Either
-   * one means the operator has moved on, so a stale completion still gets a
-   * toast, just never a navigation or a global review target nobody asked
-   * for any more. */
   async function submitRefine() {
-    const pattern = refinePattern;
-    if (!pattern) return;
-    const requestWorld = appState.world;
-    const mySeq = refineSeq;
-    refineBusy = true;
-    refineError = null;
-    try {
-      const instruction = refineInstruction.trim();
-      const result = (await call("artifacts.refine", {
-        world: requestWorld,
-        pattern,
-        ...(instruction.length > 0 ? { instruction } : {}),
-      })) as RefineResult;
-      const stale = mySeq !== refineSeq || appState.world !== requestWorld;
-      if (stale) {
-        toast(`${pattern}: proposal ${result.created ? "staged" : "already staged"} in ${requestWorld}.`, "ok");
-      } else {
-        toast(result.created ? `${pattern}: proposal staged. Opening it in Review.` : `${pattern}: a proposal was already staged. Opening it.`, "ok");
-        refineOpen = false;
-        refinePattern = null;
-        // Review re-opens this same proposal in its own detail view (Accept,
-        // Reject, Request changes), the same controls every other staged
-        // proposal uses.
-        appState.openReviewPattern = pattern;
-        window.location.hash = "#/review";
-      }
-    } catch (e) {
-      const stale = mySeq !== refineSeq || appState.world !== requestWorld;
-      const message = (e as Error).message;
-      if (stale) toast(`could not refine ${pattern} in ${requestWorld}: ${message}`);
-      else refineError = message;
-    } finally {
-      refineBusy = false;
-    }
+    if (!refineRow) return;
+    await submitOperatorAction(refineRow, "refine", refineInstruction.trim() || undefined);
+    refineOpen = false;
+    refineRow = null;
   }
 
   const verifyUpgradeType = $derived.by((): string | null => {
@@ -298,6 +324,8 @@
   let externalSource = $state("");
   const externalSourceList = $derived(externalSources(external));
   const visibleExternal = $derived(filterExternal(external, externalQuery, externalSource));
+  const hostPageView = $derived(pageItems(visibleExternal, hostPage, pageSize));
+  const hostStart = $derived(hostPageView.start);
 
   async function loadExternal() {
     externalError = null;
@@ -360,27 +388,40 @@
   </tr>
 {/snippet}
 
-<!-- Reflections through Reason: the columns both tables fill the same way. -->
-{#snippet statCells(reflections: number, card: Scorecard | null)}
+<!-- Compact table cells keep full scorecard metrics available in disclosures. -->
+{#snippet statCells(reflections: number, card: Scorecard | null, confirmedDelivery?: { sessions: number } | null)}
   <td class="num">{reflections}</td>
   {#if card}
-    <td class="num">{card.uses_30d}</td>
-    <td class="num">{card.helpful}</td>
-    <td class="num">{card.misfired}</td>
-    <td>{votesText(card)}</td>
-    <td class="num">{card.recurrence_30d ?? 0}</td>
-    <td class="mono">{formatRate(card.rate_baseline)}</td>
-    <td class="mono">{formatRate(card.rate_since_promotion)}</td>
-    <td class="mono">{formatRate(card.rate_since_revision)}</td>
+    <td>
+      <details>
+        <summary>Activity</summary>
+        <dl class="compact-stats">
+          <dt>Uses, 30 days</dt><dd>{card.uses_30d}</dd>
+          <dt>Recurred, 30 days</dt><dd>{formatOptionalCount(card.recurrence_30d)}</dd>
+          <dt>Rate, baseline</dt><dd>{formatRate(card.rate_baseline)}</dd>
+          <dt>Rate, since promotion day (UTC)</dt><dd>{formatRate(card.rate_since_promotion)}</dd>
+          <dt>Rate, since revision</dt><dd>{formatRate(card.rate_since_revision)}</dd>
+          <dt>Confirmed delivery</dt><dd>{formatOptionalCount(confirmedDelivery?.sessions)}</dd>
+          {#if card.split_recurrence}
+            <dt>Split recurrence since {card.split_recurrence.parent}</dt>
+            <dd>{formatRate(card.split_recurrence)}</dd>
+          {/if}
+        </dl>
+      </details>
+    </td>
+    <td>
+      <details>
+        <summary>Feedback</summary>
+        <dl class="compact-stats">
+          <dt>Helpful</dt><dd>{card.helpful}</dd>
+          <dt>Misfired</dt><dd>{card.misfired}</dd>
+          <dt>Human votes</dt><dd>{votesText(card)}</dd>
+        </dl>
+      </details>
+    </td>
     <td>{card.proposal}</td>
     <td>{card.reason}</td>
   {:else}
-    <td class="num muted">-</td>
-    <td class="num muted">-</td>
-    <td class="num muted">-</td>
-    <td class="muted">-</td>
-    <td class="num muted">-</td>
-    <td class="muted">-</td>
     <td class="muted">-</td>
     <td class="muted">-</td>
     <td class="muted">-</td>
@@ -393,20 +434,30 @@
   <button onclick={rebuild}>Rebuild scorecards</button>
 </div>
 
+{#snippet pagination(label: string, start: number, total: number, go: (page: number) => void)}
+  {#if total > pageSize}
+    <nav class="toolbar" aria-label={label}>
+      <button class="small" disabled={start === 0} onclick={() => go(start / pageSize - 1)}>Previous</button>
+      <span>{start + 1} to {Math.min(start + pageSize, total)} of {total}</span>
+      <button class="small" disabled={start + pageSize >= total} onclick={() => go(start / pageSize + 1)}>Next</button>
+    </nav>
+  {/if}
+{/snippet}
+
 <div class="panel">
   <div class="panel__head">
     <h3>Promoted artifacts</h3>
-    {#if loaded && rows.length > 0}
-      <span class="chip"><strong>{rows.length}</strong> in the ledger</span>
+    {#if loaded}
+      {@render pagination("Promoted artifacts pages", promotedStart, liveCount, (page) => promotedPage = page)}
       <span class="chip ok"><strong>{liveCount}</strong> serving</span>
     {/if}
   </div>
   <div class="panel__body">
     {#if !loaded}
       <p class="muted">Loading the inventory for {appState.world}.</p>
-    {:else if rows.length === 0}
+    {:else if liveCount === 0}
       <div class="empty">
-        <strong>No artifacts yet.</strong>
+        <strong>No active promoted artifacts.</strong>
         Accept a proposal in Review and it appears here with its scorecard.
       </div>
     {:else}
@@ -414,7 +465,7 @@
         <table>
           <thead>{@render columnHeads()}</thead>
           <tbody>
-            {#each rows as row (row.pattern)}
+            {#each promotedPageView.items as row (row.pattern)}
               <tr>
                 <td class="mono">{row.pattern}</td>
                 <td>{row.artifact_type}</td>
@@ -426,7 +477,7 @@
                   {/if}
                 </td>
                 <td><span class={statusChipClass(row.status)}>{row.status}</span></td>
-                {@render statCells(row.reflections, row.scorecard)}
+                {@render statCells(row.reflections, row.scorecard, row.scorecard?.confirmed_delivery_since_revision)}
                 <td>
                   <div class="row-actions">
                     <button class="small" onclick={() => openPreview(row.pattern)}>Preview</button>
@@ -434,10 +485,10 @@
                       <button class="small" onclick={() => openVerify(row.pattern)}>Verify</button>
                     {/if}
                     {#if canRefine(row)}
-                      <button class="small" onclick={() => openRefine(row.pattern)}>Refine</button>
+                      <button class="small" disabled={requestBusy.has(row.pattern)} onclick={() => openRefine(row)}>Queue refine</button>
                     {/if}
                     {#if canRetire(row)}
-                      <button class="small danger" onclick={() => retire(row.pattern)}>Retire</button>
+                      <button class="small danger" disabled={requestBusy.has(row.pattern)} onclick={() => retire(row)}>Queue retire</button>
                     {/if}
                     {#if canDelete(row)}
                       <button class="small danger" onclick={() => remove(row.pattern, row.origin === "inline")}>Delete</button>
@@ -475,11 +526,11 @@
       <div class="toolbar">
         <div class="field">
           <label for="external-filter">Filter</label>
-          <input id="external-filter" type="search" placeholder="Name, ref or path" bind:value={externalQuery} />
+          <input id="external-filter" type="search" placeholder="Name, ref or path" bind:value={externalQuery} oninput={() => hostPage = 0} />
         </div>
         <div class="field">
           <label for="external-source">Source</label>
-          <select id="external-source" bind:value={externalSource}>
+          <select id="external-source" bind:value={externalSource} onchange={() => hostPage = 0}>
             <option value="">All sources</option>
             {#each externalSourceList as src (src)}
               <option value={src}>{src}</option>
@@ -487,6 +538,7 @@
           </select>
         </div>
       </div>
+      {@render pagination("Host artifacts pages", hostStart, visibleExternal.length, (page) => hostPage = page)}
       {#if visibleExternal.length === 0}
         <p class="muted">No row matches the filter.</p>
       {:else}
@@ -494,7 +546,7 @@
           <table>
             <thead>{@render columnHeads()}</thead>
             <tbody>
-              {#each visibleExternal as row (row.ref)}
+              {#each hostPageView.items as row (row.ref)}
                 <tr>
                   <td class="mono">{row.name}</td>
                   <td>{row.artifact_type}</td>
@@ -556,6 +608,44 @@
           </div>
         {/if}
       {/if}
+    {/if}
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel__head">
+    <h3>Operator requests</h3>
+    <button class="small" onclick={loadRequests}>Refresh status</button>
+  </div>
+  <div class="panel__body">
+    {#if requestError}
+      <div class="notice error">Could not load operator requests: {requestError}</div>
+    {:else if visibleOperatorRequests.length === 0}
+      <p class="muted">No operator requests yet.</p>
+    {:else}
+      <ul class="list" aria-label="Operator requests">
+        {#each visibleOperatorRequests as request (request.id)}
+          <li>
+            <div class="row__title">
+              <span class="mono grow">{request.pattern}</span>
+              <span class="chip {requestStateTone(request.state)}">{requestStateLabel(request.state)}</span>
+            </div>
+            <div class="meta">
+              <span>{request.kind === "refine" ? "Refinement" : "Retirement"}</span>
+              <span>{new Date(request.updated_at).toLocaleString()}</span>
+              {#if request.result?.disposition === "staged"}
+                <a href="#/review" onclick={() => (appState.openReviewPattern = request.result!.pattern)}>Open staged proposal</a>
+              {:else if request.result?.disposition === "merged"}
+                <span>Already merged: <code>{request.result.commit.slice(0, 12)}</code></span>
+              {/if}
+              {#if request.error}<span class="notice error">{request.error}</span>{/if}
+              {#if request.state === "queued"}
+                <button class="small" onclick={() => cancelOperatorAction(request)}>Cancel request</button>
+              {/if}
+            </div>
+          </li>
+        {/each}
+      </ul>
     {/if}
   </div>
 </div>
@@ -623,11 +713,10 @@
   {/if}
 </Drawer>
 
-<Drawer bind:open={refineOpen} title="Refine">
-  {#if refinePattern}
+<Drawer bind:open={refineOpen} title="Queue refinement">
+  {#if refineRow}
     <p class="muted">
-      Drafts a new staged proposal for <strong class="mono">{refinePattern}</strong> from an optional instruction, through the
-      same pipeline a promotion uses. It never applies automatically; review it in Review afterwards.
+      Queue a version-bound request for <strong class="mono">{refineRow.pattern}</strong>. The worker stages a proposal; it does not change the live artifact. Review the result before accepting it.
     </p>
     <div class="field">
       <label for="refine-instruction">Instruction, optional</label>
@@ -636,19 +725,16 @@
         maxlength={MAX_REFINE_INSTRUCTION}
         placeholder="Describe what should change. Leave blank to let the drafter redraft on its own judgment."
         bind:value={refineInstruction}
-        disabled={refineBusy}
+        disabled={requestBusy.has(refineRow.pattern)}
       ></textarea>
       <span class="hint">{refineInstruction.length} / {MAX_REFINE_INSTRUCTION}</span>
     </div>
-    {#if refineError}
-      <div class="notice error">Could not refine {refinePattern}: {refineError}</div>
-    {/if}
     <div class="toolbar">
-      {#if refineBusy}
-        <span class="muted">Drafting...</span>
+      {#if requestBusy.has(refineRow.pattern)}
+        <span class="muted">Saving request...</span>
       {:else}
         <button onclick={cancelRefine}>Cancel</button>
-        <button class="primary" onclick={submitRefine}>Create proposal</button>
+        <button class="primary" onclick={submitRefine}>Queue request</button>
       {/if}
     </div>
   {/if}

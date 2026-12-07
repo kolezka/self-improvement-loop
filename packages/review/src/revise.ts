@@ -55,6 +55,7 @@ export async function revise(
   }
 
   const current = detail(world, cfg, pattern);
+  if (current.proposal_evaluation) throw new ReviewError("an evaluated proposal cannot be revised in place; reject and regenerate it");
   if (current.status === "retired") {
     // A staged retirement's branch deletes the artifact; its body is empty.
     // Revising it asks the drafter for a fresh one and commits that onto the

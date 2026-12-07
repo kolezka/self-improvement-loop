@@ -112,12 +112,13 @@ export async function refine(
   return withWorkerLockAsync(() => refineInner(world, cfg, pattern, instruction, opts));
 }
 
-async function refineInner(
+export async function refineInner(
   world: World,
   cfg: Config,
   pattern: string,
   instruction: string | undefined,
   opts: RefineOptions,
+  operatorRequest?: RunOptions["operatorRequest"],
 ): Promise<RefineResult> {
   const repo = targetRoot(world);
   if (!git.isRepo(repo)) throw new ReviewError(`${repo} is not a git repository`);
@@ -130,7 +131,7 @@ async function refineInner(
       // into the default branch; the ref left behind is a leftover, not a
       // pending proposal (review.queue excludes it the same way). Drop it and
       // fall through to draft a fresh one.
-      git.git(repo, ["branch", "-q", "-D", branch], { check: false });
+      if (!operatorRequest) git.git(repo, ["branch", "-q", "-D", branch], { check: false });
     } else {
       // A proposal already exists for this pattern, whatever it carries (an
       // ordinary refine, a rehome stub or a retirement): open it, never
@@ -180,10 +181,12 @@ async function refineInner(
     gateRunner: opts.gateRunner,
     extraDirs: opts.extraDirs,
     manualRefine: true,
+    operatorRequest,
   };
   const report = await curriculumRun(world, refineCfg, runOpts);
 
   if (!report.staged.includes(pattern)) {
+    operatorRequest?.beforeStage();
     throw new ReviewError(report.gated_out[pattern] ?? report.error ?? `refine of ${JSON.stringify(pattern)} failed for an unknown reason`);
   }
 

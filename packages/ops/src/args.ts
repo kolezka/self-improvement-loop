@@ -7,6 +7,7 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { ARTIFACT_REF_RE, LOG_NAMES, ROLES, SLUG_RE, slug, WORLD_NAME_RE } from "@sil/core";
 import { CURATION_MAX_SEARCH_CHARS } from "@sil/core/curation-read";
+import { LiveState, OperatorRequestId } from "@sil/worker";
 import {
   CURATION_REQUEST_ID_RE,
   MAX_ENCODED_KEY_CHARS,
@@ -134,6 +135,14 @@ export const RefineArgs = PatternArgs.extend({
   reason: z.string().trim().min(1).max(4000).optional(),
 });
 export type RefineArgs = z.infer<typeof RefineArgs>;
+
+const versionedRequest = { request_id: OperatorRequestId, live_state: LiveState };
+export const RefineRequestArgs = RefineArgs.extend(versionedRequest);
+export type RefineRequestArgs = z.infer<typeof RefineRequestArgs>;
+export const RetireRequestArgs = RetireArgs.extend(versionedRequest);
+export type RetireRequestArgs = z.infer<typeof RetireRequestArgs>;
+export const CancelRequestArgs = WorldArgs.extend({ request_id: OperatorRequestId });
+export type CancelRequestArgs = z.infer<typeof CancelRequestArgs>;
 
 // Lesson curation reads. Flat string args, one schema for HTTP query strings
 // and control reads, so both transports decode the same way.

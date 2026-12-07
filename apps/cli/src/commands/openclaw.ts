@@ -8,8 +8,9 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { ConfigError, fsx, loadConfig, ValidationError, worldNamed } from "@sil/core";
+import { ConfigError, fsx, loadConfig, OpenClawRuleDelivery, ValidationError, worldNamed } from "@sil/core";
 import { appendUsage } from "@sil/feedback";
+import { appendRecord } from "@sil/statedb";
 import {
   agentStoreFile,
   enqueueSession,
@@ -189,6 +190,16 @@ export function cmdOpenclawDelivered(opts: { world: string; session: string; les
   if (ids.some((id) => id.length === 0)) throw new ValidationError("--lessons requires comma-separated lesson ids");
   const counted = recordSessionDelivery(world.name, opts.session, ids);
   console.log(`counted ${counted.length} lesson deliveries`);
+  return 0;
+}
+
+export function cmdOpenclawRuleDelivered(opts: { world: string; session: string; revisions: string; at: string }): number {
+  const world = worldNamed(loadConfig(), opts.world);
+  const event = OpenClawRuleDelivery.safeParse({
+    world: world.name, session_id: opts.session, ts: opts.at, revisions: [...new Set(opts.revisions.split(","))],
+  });
+  if (!event.success || !Number.isFinite(Date.parse(opts.at))) throw new ValidationError("invalid OpenClaw rule delivery receipt");
+  appendRecord("openclaw_rule_deliveries", event.data);
   return 0;
 }
 

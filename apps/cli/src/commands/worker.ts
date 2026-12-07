@@ -9,11 +9,13 @@ export interface WorkerOptions {
   intervalS?: number;
   world?: string;
   noCurriculum?: boolean;
+  requestsOnly?: boolean;
 }
 
 export async function cmdWorker(opts: WorkerOptions, deps: Deps = defaultDeps): Promise<number> {
   if (!opts.once && !opts.loop) throw new ValidationError("sil worker needs --once or --loop");
   if (opts.once && opts.loop) throw new ValidationError("sil worker takes only one of --once or --loop");
+  if (opts.requestsOnly && !opts.once) throw new ValidationError("--requests-only requires --once");
 
   const cfg = loadConfig();
   if (opts.loop) {
@@ -24,6 +26,7 @@ export async function cmdWorker(opts: WorkerOptions, deps: Deps = defaultDeps): 
     worldName: opts.world,
     reflect: true,
     curriculum: !opts.noCurriculum,
+    ...(opts.requestsOnly ? { requestsOnly: true } : {}),
   });
   console.log(JSON.stringify(result, null, 2));
   return 0;

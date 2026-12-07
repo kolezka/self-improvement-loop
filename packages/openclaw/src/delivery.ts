@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { dirname, join } from "node:path";
-import { fsx, paths, StateReadError, ValidationError, type World } from "@sil/core";
-import { listLessonsStrict, markDelivered } from "@sil/store";
+import { fsx, ledgerPath, paths, StateReadError, ValidationError, type World } from "@sil/core";
+import { listLessonsStrict, loadLedger, managedRuleRevisions, markDelivered } from "@sil/store";
 import { DEFAULT_LESSON_LIMIT, fitRules, MAX_BLOCK_CHARS, renderBlock, rulesText } from "./workspace.ts";
 
 export interface DeliveryCache {
@@ -10,6 +10,7 @@ export interface DeliveryCache {
   generated_at: string;
   rules: string;
   lessons: Array<{ id: string; text: string }>;
+  rule_revisions?: string[];
 }
 
 export function deliveryCacheFile(world: string): string {
@@ -17,7 +18,15 @@ export function deliveryCacheFile(world: string): string {
 }
 
 export function buildDeliveryCache(world: World, limit = DEFAULT_LESSON_LIMIT): DeliveryCache {
-  const rules = fitRules(world.name, rulesText(world), MAX_BLOCK_CHARS);
+  const fullRules = rulesText(world);
+  const rules = fitRules(world.name, fullRules, MAX_BLOCK_CHARS);
+  const ruleRevisions = [];
+  if (rules.includes("<!--rule:")) {
+    const deliveredLines = new Set(rules.split("\n"));
+    for (const revision of managedRuleRevisions(fullRules, loadLedger(ledgerPath(world)).entries).values()) {
+      if (deliveredLines.has(revision.line)) ruleRevisions.push(revision.token);
+    }
+  }
   const lessons: DeliveryCache["lessons"] = [];
   const lines: string[] = [];
   // Strict: a tolerant read would turn one unreadable lesson into an empty
@@ -29,7 +38,7 @@ export function buildDeliveryCache(world: World, limit = DEFAULT_LESSON_LIMIT): 
     lines.push(next);
     lessons.push({ id, text });
   }
-  return { version: 1, world: world.name, generated_at: fsx.nowIso(), rules, lessons };
+  return { version: 1, world: world.name, generated_at: fsx.nowIso(), rules, lessons, ...(ruleRevisions.length && { rule_revisions: ruleRevisions }) };
 }
 
 export function writeDeliveryCache(world: World, limit?: number): string {

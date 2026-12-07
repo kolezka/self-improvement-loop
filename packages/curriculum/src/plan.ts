@@ -383,8 +383,7 @@ function daysSince(iso: string, now: Date): number {
  * recurring nearly as often as before promotion (`escalate`). Null means
  * redraft as today.
  *
- * Both are proposals, exactly like `retire-candidate`: surfaced for a human,
- * never executed, and neither spends the per-run cap.
+ * Observing holds new drafts back. Escalation may stage a candidate for review.
  *
  * `now` is injectable for tests; production leaves it at the real clock. */
 export function redraftPolicy(
@@ -477,6 +476,10 @@ export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanRep
     const entry = ledger.entries[pattern];
     const card = byPattern.get(pattern);
     const sources = items.map((r) => r.id);
+    if (entry?.status === "retired" && entry.proposal_evaluation?.kind === "split") {
+      actions.push({ pattern, count, watermark: mark, action: "done", sources, reason: `replaced by ${entry.proposal_evaluation.children.join(", ")}`, feedback: null });
+      continue;
+    }
     if (entry && entry.origin === "inline") {
       actions.push({ pattern, count, watermark: mark, action: "done", sources, reason: inlineReason(entry, card), feedback: null });
       continue;
@@ -570,7 +573,7 @@ export function plan(world: World, cfg: Config, opts: PlanOptions = {}): PlanRep
   if (opts.enforceCap ?? true) {
     let budget = cap;
     for (const item of actions) {
-      if (item.action === "promote" || item.action === "refine") {
+      if (item.action === "promote" || item.action === "refine" || item.action === "escalate") {
         if (budget > 0) budget -= 1;
         else {
           item.action = "over-cap";

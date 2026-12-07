@@ -145,7 +145,7 @@ describe("module load order", () => {
     const script = `const m = await import(${JSON.stringify(streams)}); const s = await import(${JSON.stringify(join(import.meta.dir, "..", "src", "stores.ts"))}); console.log(Object.keys(m.STREAMS).length, s.STORES.payload_samples.perWorld);`;
     const p = Bun.spawnSync(["bun", "-e", script], { env, stdout: "pipe", stderr: "pipe" });
     expect(p.stderr.toString()).toBe("");
-    expect(p.stdout.toString().trim()).toBe("8 true");
+    expect(p.stdout.toString().trim()).toBe("9 true");
     expect(p.exitCode).toBe(0);
   });
 });

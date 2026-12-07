@@ -107,7 +107,7 @@ function registerHooks(api: PluginApi, settings: Settings, warn: Warn): void {
 
   api.on("before_prompt_build", protect("before_prompt_build", (event, ctx) => {
     if (!settings.cacheFile) return;
-    const { lessonIds, ...contribution } = readDelivery(settings.cacheFile, world);
+    const { lessonIds, ruleRevisions, ...contribution } = readDelivery(settings.cacheFile, world);
     const session = ctx.sessionId ?? event?.sessionId;
     if (validSession(session)) {
       // Per lesson: a long session sees lessons added to the cache later, and
@@ -119,6 +119,13 @@ function registerHooks(api: PluginApi, settings: Settings, warn: Warn): void {
         const fresh = keys.map((key) => key.slice(session.length + 1));
         runSil(sil, ["openclaw", "delivered", "--world", world, "--session", session, "--lessons", fresh.join(",")], warn,
           () => { for (const key of keys) seen.delete(key); });
+      }
+      const freshRules = [...new Set(ruleRevisions)].filter((revision) => !seen.has(`${session}\0${revision}`));
+      if (freshRules.length > 0) {
+        for (const revision of freshRules) seen.add(`${session}\0${revision}`);
+        while (seen.size > MAX_SEEN) seen.delete(seen.values().next().value!);
+        runSil(sil, ["openclaw", "rule-delivered", "--world", world, "--session", session, "--revisions", freshRules.join(","), "--at", new Date().toISOString()], warn,
+          () => { for (const revision of freshRules) seen.delete(`${session}\0${revision}`); });
       }
     }
     if (contribution.appendSystemContext || contribution.prependContext) return contribution;

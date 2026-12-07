@@ -45,6 +45,11 @@ export interface PlanActionLike {
   sources: readonly string[];
 }
 
+export interface LiveStateRow {
+  pattern: string;
+  live_state?: string;
+}
+
 export interface EscalationRow {
   pattern: string;
   reason: string;
@@ -52,17 +57,29 @@ export interface EscalationRow {
   /** True when a proposal is already staged for this pattern: Create
    * proposal then just opens it, never redrafting or overwriting it. */
   hasProposal: boolean;
+  liveState?: string;
 }
 
 /** Escalated curriculum plan actions (recurring almost as often after a
  * redraft as before it), joined with the staged queue so a pattern that
  * already has a proposal is marked rather than invited to draft a second
  * one. Sorted by pattern, for a stable list across reloads. */
-export function escalationRows(actions: readonly PlanActionLike[], stagedPatterns: readonly string[]): EscalationRow[] {
+export function escalationRows(
+  actions: readonly PlanActionLike[],
+  stagedPatterns: readonly string[],
+  liveRows: readonly LiveStateRow[] = [],
+): EscalationRow[] {
   const staged = new Set(stagedPatterns);
+  const liveStateByPattern = new Map(liveRows.map((row) => [row.pattern, row.live_state]));
   return actions
     .filter((a) => a.action === "escalate")
-    .map((a) => ({ pattern: a.pattern, reason: a.reason, evidenceCount: a.sources.length, hasProposal: staged.has(a.pattern) }))
+    .map((a) => ({
+      pattern: a.pattern,
+      reason: a.reason,
+      evidenceCount: a.sources.length,
+      hasProposal: staged.has(a.pattern),
+      ...(liveStateByPattern.get(a.pattern) ? { liveState: liveStateByPattern.get(a.pattern) } : {}),
+    }))
     .sort((a, b) => (a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0));
 }
 

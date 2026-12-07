@@ -20,6 +20,7 @@ import {
   type ArtifactType,
   type Config,
   declaredType,
+  servesFile,
   ESCALATION_OPTIONS,
   fsx,
   GitError,
@@ -48,8 +49,10 @@ import {
 import * as artifacts from "./artifacts.ts";
 import * as context from "./context.ts";
 import type { GateRunner } from "./deps.ts";
+import { evaluateProposal, parseSplit, splitRulesText, stageRuleSplit } from "./escalation.ts";
+import { skillSplitChildProblem, skillSplitParentProblem, stageSkillSplit } from "./skill-split.ts";
 import * as git from "./git.ts";
-import { lint } from "./lint.ts";
+import { distinctSkillDrafts, lint } from "./lint.ts";
 import {
   branchEntry,
   cluster,
@@ -85,6 +88,7 @@ export interface RunOptions {
    * (the human's instruction) instead of refusing. Every other caller leaves
    * this unset, so the two gates it narrows keep refusing exactly as before. */
   manualRefine?: boolean;
+  operatorRequest?: { id: string; liveState: string; beforeStage: () => void };
   /** Most patterns this run may draft for. 0 or unset means no count bound. */
   maxAttempts?: number;
   /** Epoch ms after which no further draft starts. A per-pattern provider
@@ -231,15 +235,17 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
   const planned = opts.actions ? { actions: opts.actions } : plan(world, cfg, { extraDirs: opts.extraDirs ?? [], cards, items, enforceCap: false });
   const cap = cfg.promotion.per_run_cap;
 
-  const actionable = [];
+  const actionable: PlanAction[] = [];
+  const escalationByPattern = new Map<string, RunReport["escalations"][number]>();
   for (const action of planned.actions) {
     if (action.action === "below-threshold") report.dropped[action.pattern] = action.count;
     else if (action.action === "promote" || action.action === "refine") actionable.push(action);
-    // Never executed, but reported: an escalation has spent its redraft budget
-    // and only a human can move it, so a report without it hides the work.
-    else if (action.action === "escalate") report.escalations.push({ pattern: action.pattern, reason: action.reason, options: [...ESCALATION_OPTIONS] });
-    // `done` is silent; `retire-candidate` and `observing` are
-    // proposals for a human that this function deliberately never executes.
+    else if (action.action === "escalate" && !escalationByPattern.has(action.pattern)) {
+      const escalation = { pattern: action.pattern, reason: action.reason, options: [...ESCALATION_OPTIONS] };
+      escalationByPattern.set(action.pattern, escalation);
+      report.escalations.push(escalation);
+      actionable.push(action);
+    }
   }
 
   if (!opts.apply) {
@@ -299,6 +305,31 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
       continue;
     }
     const isRefine = action.action === "refine";
+    const escalation = action.action === "escalate" ? escalationByPattern.get(action.pattern) : undefined;
+    const branch = git.branchName(world.name, action.pattern);
+    const stagedRef = `refs/heads/${branch}`;
+    if (git.refExists(target, stagedRef)) {
+      const baseRef = `refs/heads/${defaultRef}`;
+      const operatorCommit = git.git(target, ["log", "--format=%H", "-1", "--grep=^Sil-Request: ", `${baseRef}..${stagedRef}`, "--"]);
+      if (operatorCommit) {
+        report.gated_out[action.pattern] = `an operator proposal is staged on ${branch} and waits for review`;
+        continue;
+      }
+      const pending = branchEntry(world, target, branch, action.pattern);
+      if (pending?.escalation_proposal && !git.isAncestor(target, stagedRef, defaultRef)) {
+        if (escalation) escalation.proposal = { pattern: action.pattern, branch, kind: pending.escalation_proposal };
+        else report.gated_out[action.pattern] = `an escalation proposal is staged on ${branch} and waits for review`;
+        continue;
+      }
+      if (escalation && !git.isAncestor(target, stagedRef, defaultRef)) {
+        report.gated_out[action.pattern] = `another proposal is staged on ${branch} and waits for review`;
+        continue;
+      }
+    }
+    if (escalation && (ledger.entries[action.pattern]?.rejected_at_count ?? 0) >= action.count) {
+      report.gated_out[action.pattern] = "an escalation at this evidence count was rejected; waiting for new evidence";
+      continue;
+    }
     const card = cardsByPattern.get(action.pattern) ?? null;
     // Before the cap check on purpose: a skipped refine must not look over-cap.
     // manualRefine skips this gate: a human explicitly asking for a redraft at
@@ -312,7 +343,7 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
     // redrafts the same evidence. Live, the same patterns failed the same gate
     // every tick, a drafter call each. Two tries per count, then wait for a new
     // reflection.
-    const promoteKey = PROMOTE_PREFIX + action.pattern;
+    const promoteKey = (escalation ? "escalate:" : PROMOTE_PREFIX) + action.pattern;
     const promoteFails = !opts.manualRefine && !isRefine ? promoteFailures(attempts[promoteKey], action.count) : 0;
     if (promoteFails >= PROMOTE_TRIES) {
       report.gated_out[action.pattern] =
@@ -354,6 +385,7 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
         judgeThreshold: judgeEndpoint?.decision_threshold ?? 0.5,
         proposalEvents,
         manualRefine: opts.manualRefine ?? false,
+        operatorRequest: opts.operatorRequest,
       });
     } catch (e) {
       // One pattern's failure is not the run's.
@@ -363,6 +395,10 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
     if (attempt.stop) stopped = attempt.stop;
     // Any stage answers a cached refusal, a promote included.
     if (report.staged.includes(action.pattern)) {
+      if (escalation) {
+        const entry = ledger.entries[action.pattern];
+        if (entry?.escalation_proposal) escalation.proposal = { pattern: action.pattern, branch, kind: entry.escalation_proposal };
+      }
       for (const key of [action.pattern, promoteKey]) {
         if (Object.hasOwn(attempts, key)) {
           delete attempts[key];
@@ -404,6 +440,7 @@ interface StageContext {
   proposalEvents: readonly ProposalEvent[];
   /** See `RunOptions.manualRefine`. */
   manualRefine: boolean;
+  operatorRequest?: RunOptions["operatorRequest"];
 }
 
 /** One field feeds both the budget the drafter is told and the cap the lint
@@ -456,6 +493,8 @@ async function stageOne(
     extra.push(`Artifact feedback: ${action.feedback}`);
     lessons.push(`Artifact feedback: ${action.feedback}`);
   }
+  const escalating = action.action === "escalate";
+  if (escalating) extra.push(`Prior redrafts did not resolve recurrence: ${action.reason}. Propose a concrete improvement, not a rewording.`);
   // A scorecard refine of a row with no reflections on disk.
   const ledgerOnly = action.sources.length === 0;
 
@@ -506,6 +545,14 @@ async function stageOne(
     !ledgerOnly &&
     !humanSetType(world, pattern, stagedEntry, prior, ctx.proposalEvents);
 
+  const draftBase = escalating ? git.git(ctx.target, ["rev-parse", ctx.defaultRef]) : null;
+  if (draftBase && forcedType === "skill" && prior?.status === "promoted") {
+    const problem = skillSplitParentProblem(world, ctx.target, draftBase, pattern);
+    if (problem) {
+      report.gated_out[pattern] = problem;
+      return;
+    }
+  }
   // `readArtifact` already strips the tag the writer appends, so a refine told
   // to keep the existing wording is not handed a line `lintRule` refuses.
   let existing: string | null = forcedType ? artifacts.readArtifact(world, forcedType, pattern) || null : null;
@@ -559,11 +606,19 @@ async function stageOne(
     extra,
   };
 
+  const splitType = escalating && prior?.status === "promoted" && existing && (forcedType === "rule" || forcedType === "skill") ? forcedType : null;
+  const messages = prompts.draftMessages(pattern, drafting, existing, forcedType, { ...draftOpts, wantRouteAnswer: rerouteEligible });
+  if (splitType) {
+    const shape = splitType === "skill"
+      ? `exactly two children. For each child: ${prompts.skillShape(`${pattern}-<suffix>`)} Use distinct triggers and self-contained bodies; do not assume the parent's support files are in the child directory.`
+      : "two or three children, each carrying one rule bullet";
+    messages.push({ role: "user", content: `If this ${splitType} combines distinct, separately evidenced mechanisms, return a JSON object with a split array instead of artifact. Supply ${shape} Each child has a short lowercase slug suffix in suffix and its full text in artifact. Split only if the children serve distinct mechanisms.` });
+  }
   let raw: string;
   try {
     raw = await chat(
       "drafter",
-      prompts.draftMessages(pattern, drafting, existing, forcedType, { ...draftOpts, wantRouteAnswer: rerouteEligible }),
+      messages,
       { world, jsonMode: true },
     );
   } catch (e) {
@@ -577,6 +632,73 @@ async function stageOne(
     return;
   }
   attempt.drafted = true;
+  const split = splitType ? parseSplit(raw, pattern) : null;
+  if (split && splitType && prior && existing && draftBase) {
+    if (splitType === "skill" && split.length !== 2) throw new Error("a skill split needs exactly two children");
+    const rel = artifacts.artifactRel(world, splitType, pattern);
+    if (git.git(ctx.target, ["rev-parse", ctx.defaultRef]) !== draftBase) throw new Error("split base changed during drafting");
+    const base = draftBase;
+    const { found, text } = git.showAtCommit(ctx.target, base, rel);
+    const baseLedger = parseLedger(git.showAtCommit(ctx.target, base, ctx.ledgerRel).text);
+    const originalParent = baseLedger.entries[pattern];
+    if (splitType === "skill") {
+      const problem = skillSplitParentProblem(world, ctx.target, base, pattern);
+      if (problem) throw new Error(problem);
+    }
+    const committed = splitType === "rule" ? artifacts.stripRuleTag(artifacts.ruleBulletInText(text, pattern), pattern) : text;
+    if (!found || originalParent?.pattern !== pattern || originalParent.status !== "promoted" || originalParent.origin === "inline" || originalParent.external_path || originalParent.artifact_type !== splitType || !servesFile(originalParent, splitType, rel) || committed !== existing) {
+      throw new Error(`the split parent is not the committed live ${splitType}`);
+    }
+    const dirty = git.dirtyPaths(ctx.target, [...artifacts.artifactPrefixes(world), ctx.ledgerRel]);
+    if (dirty.length > 0) throw new Error(`repo integrity: uncommitted changes under artifact paths (${dirty.join(", ")})`);
+    const reasons: string[] = [];
+    for (const child of split) {
+      if (Object.hasOwn(baseLedger.entries, child.pattern) || Object.hasOwn(ctx.ledger.entries, child.pattern) || (splitType === "rule" && artifacts.ruleBulletInText(text, child.pattern)) || git.refExists(ctx.target, `refs/heads/${git.branchName(world.name, child.pattern)}`)) {
+        throw new Error(`split child already exists: ${child.pattern}`);
+      }
+      if (splitType === "skill") {
+        const problem = skillSplitChildProblem(world, ctx.target, base, child.pattern);
+        if (problem) throw new Error(problem);
+      }
+      const problems = lint(splitType, child.body, child.pattern, sources, draftCaps(cfg));
+      if (problems.length) {
+        report.gated_out[pattern] = `artifact-lint (${child.pattern}): ${problems.join("; ")}`;
+        return;
+      }
+    }
+    if (splitType === "skill" && !distinctSkillDrafts(split.map((child) => child.body))) {
+      report.gated_out[pattern] = "split skills must have distinct triggers and bodies";
+      return;
+    }
+    const proposedRules = splitType === "rule" ? splitRulesText(text, pattern, split) : null;
+    const blockSize = (rules: string) => artifacts.splitManagedBlock(rules)[1].trim().length;
+    if (proposedRules !== null && caps.maxTotalRuleChars > 0 && blockSize(proposedRules) > Math.max(caps.maxTotalRuleChars, blockSize(text))) {
+      report.gated_out[pattern] = `rule budget: the split block would hold ${blockSize(proposedRules)} of ${caps.maxTotalRuleChars} chars`;
+      return;
+    }
+    for (const child of split) {
+      const why = await judgeArtifact(world, report, pattern, child.pattern, splitType, child.body, lessons, chat, attempt, ctx);
+      if (why === null) return;
+      reasons.push(why);
+    }
+    let evaluation;
+    try {
+      evaluation = await evaluateProposal(world, chat, "split", pattern, existing, split, items,
+        ctx.typedJudge ? { decide: ctx.decide, threshold: ctx.judgeThreshold } : undefined);
+    }
+    catch (e) {
+      report.gated_out[pattern] = `proposal evaluation failed: ${describe(e)}`;
+      return;
+    }
+    if (git.git(ctx.target, ["rev-parse", ctx.defaultRef]) !== base) throw new Error("split base changed during evaluation");
+    const entry: PromotionEntry = { ...originalParent, status: "staged", promoted_at_count: Math.max(prior.promoted_at_count, action.count), last_updated: fsx.nowIso(), escalation_proposal: "split", proposal_evaluation: evaluation };
+    if (proposedRules === null) stageSkillSplit(world, ctx.target, branch, ctx.defaultRef, base, ctx.ledgerRel, entry, split, reasons);
+    else stageRuleSplit(ctx.target, branch, ctx.defaultRef, base, ctx.ledgerRel, rel, text, entry, split, reasons, proposedRules);
+    ctx.ledger.entries[pattern] = entry;
+    report.staged.push(pattern);
+    recordProposalEvent(world.name, pattern, "staged");
+    return;
+  }
   let [body, answer] = prompts.parseDraft(raw, { forcedType, keepRouteAnswer: rerouteEligible });
 
   let routedType: string;
@@ -731,38 +853,20 @@ async function stageOne(
   if (routedFromAnswer && verified) lessons.push(`Evidence quoted verbatim from the sources: ${verified.trim()}`);
 
   const judgeBody = typeof body === "string" ? body : hookText(body);
-  let passed: boolean;
-  let why: string;
-  if (ctx.typedJudge) {
-    const { state, questions } = prompts.judgeQuestions(pattern, routedType, judgeBody, lessons);
-    let answers: Record<string, number>;
+  const why = await judgeArtifact(world, report, pattern, pattern, routedType, judgeBody, lessons, chat, attempt, ctx);
+  if (why === null) return;
+
+  let evaluation;
+  if (escalating) {
     try {
-      answers = await ctx.decide("judge", state, questions, { world });
+      if (!existing || prior?.status !== "promoted") throw new Error("no live parent to compare");
+      evaluation = await evaluateProposal(world, chat, "refine", pattern, existing,
+        [{ pattern, body: typeof body === "string" ? body : JSON.stringify(body) }], items,
+        ctx.typedJudge ? { decide: ctx.decide, threshold: ctx.judgeThreshold } : undefined);
     } catch (e) {
-      // A provider failure is not an approval.
-      report.gated_out[pattern] = `judge failed: ${describe(e)}`;
-      attempt.transient = true;
+      report.gated_out[pattern] = `proposal evaluation failed: ${describe(e)}`;
       return;
     }
-    [passed, why] = prompts.verdictFromNouls(answers, ctx.judgeThreshold);
-  } else {
-    let verdictRaw: string;
-    try {
-      verdictRaw = await chat("judge", prompts.judgeMessages(pattern, routedType, judgeBody, lessons), {
-        world,
-        jsonMode: true,
-      });
-    } catch (e) {
-      // A provider failure is not an approval.
-      report.gated_out[pattern] = `judge failed: ${describe(e)}`;
-      attempt.transient = true;
-      return;
-    }
-    [passed, why] = prompts.parseVerdict(verdictRaw);
-  }
-  if (!passed) {
-    report.gated_out[pattern] = `judge: ${why}`;
-    return;
   }
 
   const rel = artifacts.artifactRel(world, routedType, pattern);
@@ -773,7 +877,7 @@ async function stageOne(
   // ledger row's own `status` (and the promoted_at/revised_at/revisions that
   // follow from it) consistent with "staged" instead of recording a merge
   // that never happened.
-  const autoMerge = cfg.promotion.auto_merge && world.llm !== "local" && rerouteFrom === null;
+  const autoMerge = cfg.promotion.auto_merge && world.llm !== "local" && rerouteFrom === null && !escalating;
   const now = fsx.nowIso();
   // Only an auto-merge promotes here: it lands directly on the default branch
   // with no separate accept, so it is the other single write point (besides
@@ -799,6 +903,7 @@ async function stageOne(
     revised_at: autoMerge ? (wasPromoted ? now : promotedAt) : (prior?.revised_at ?? null),
     revisions: autoMerge ? (wasPromoted ? (prior!.revisions ?? 0) + 1 : 0) : (prior?.revisions ?? 0),
     judge_reason: why,
+    ...(evaluation ? { escalation_proposal: "refine" as const, proposal_evaluation: evaluation } : {}),
     commit: null,
     // The scorecard as the drafter saw it: a refine proposal counts only new
     // complaints past this snapshot, and recurrence waits out a cooldown from it.
@@ -810,6 +915,8 @@ async function stageOne(
     ...(stagedEntry?.type_set_by === "human" || prior?.type_set_by === "human" ? { type_set_by: "human" as const } : {}),
   };
 
+  ctx.operatorRequest?.beforeStage();
+
   // An ordinary redraft resets its branch onto the default branch, so a staged
   // pattern is always exactly one commit. That is safe because the new commit
   // reproduces everything the old one carried: the artifact and this pattern's
@@ -819,7 +926,7 @@ async function stageOne(
   // branch's commit also DELETED the old type's file, which a reset would
   // silently restore, and the re-home commit a human already looked at would be
   // reachable from nothing but the reflog.
-  if (git.refExists(ctx.target, `refs/heads/${branch}`) && !migrating(stagedEntry, prior)) {
+  if (!ctx.operatorRequest && git.refExists(ctx.target, `refs/heads/${branch}`) && !migrating(stagedEntry, prior)) {
     git.git(ctx.target, ["branch", "-q", "-f", branch, ctx.defaultRef]);
   }
 
@@ -830,8 +937,10 @@ async function stageOne(
 
   const verb =
     rerouteFrom !== null ? `re-route ${pattern} from ${rerouteFrom}` : `${action.action === "refine" ? "refine" : "promote"} ${pattern}`;
-  const message = `feat(${routedType}): ${verb} (auto, gated)`;
-  const sha = git.withScratchWorktree(ctx.target, branch, ctx.defaultRef, (tree) => {
+  const message = `feat(${routedType}): ${verb} (auto, gated)`
+    + (ctx.operatorRequest ? `\n\nSil-Request: ${ctx.operatorRequest.id}\nSil-Request-Target: ${ctx.operatorRequest.liveState}\nSil-Request-Kind: refine` : "");
+  const stage = ctx.operatorRequest ? git.withNewProposal : git.withScratchWorktree;
+  const sha = stage(ctx.target, branch, ctx.defaultRef, (tree) => {
     let removedRel = "";
     if (oldType && oldType !== "none" && oldType !== routedType) {
       removedRel = artifacts.removeArtifact(world, oldType, pattern, tree);
@@ -873,6 +982,32 @@ async function stageOne(
   if (autoMerge) autoMergeBranch(report, ctx.target, ctx.defaultRef, branch, pattern);
 }
 
+async function judgeArtifact(
+  world: World, report: RunReport, pattern: string, subject: string, type: string,
+  body: string, lessons: string[], chat: ChatFn,
+  attempt: { transient: boolean }, ctx: StageContext,
+): Promise<string | null> {
+  let verdict: [boolean, string];
+  try {
+    if (ctx.typedJudge) {
+      const { state, questions } = prompts.judgeQuestions(subject, type, body, lessons);
+      verdict = prompts.verdictFromNouls(await ctx.decide("judge", state, questions, { world }), ctx.judgeThreshold);
+    } else {
+      verdict = prompts.parseVerdict(await chat("judge", prompts.judgeMessages(subject, type, body, lessons), { world, jsonMode: true }));
+    }
+  } catch (e) {
+    report.gated_out[pattern] = `judge failed: ${describe(e)}`;
+    attempt.transient = true;
+    return null;
+  }
+  const [passed, why] = verdict;
+  if (!passed) {
+    report.gated_out[pattern] = `judge: ${why}`;
+    return null;
+  }
+  return why;
+}
+
 /** A lint problem that only says the artifact is too long. Matches the wording
  * of `lintRule`, the nudge lint's text cap and `lintDescriptionCap`. */
 export function isCapProblem(problem: string): boolean {
@@ -888,7 +1023,7 @@ type Attempts = Record<string, string>;
 /** The scorecard fields a refine answers. uses_30d and last_used drift daily and
  * say nothing new about what is wrong, so they would re-open every refused draft. */
 function attemptKey(card: Scorecard, prior: PromotionEntry | null): string {
-  const delta = Math.max(0, card.recurrence_30d - (prior?.feedback?.recurrence_30d ?? 0));
+  const delta = card.recurrence_30d === null ? null : Math.max(0, card.recurrence_30d - (prior?.feedback?.recurrence_30d ?? 0));
   return JSON.stringify([card.misfired, card.human_bad, card.helpful, card.human_good, delta]);
 }
 
@@ -899,7 +1034,8 @@ function stillRefused(cached: string, current: string): boolean {
     const was: unknown = JSON.parse(cached);
     const now: unknown = JSON.parse(current);
     if (!Array.isArray(was) || !Array.isArray(now)) return false;
-    return was.slice(0, 4).every((v, i) => v === now[i]) && Number(now[4]) <= Number(was[4] ?? 0);
+    const sameFeedback = was.slice(0, 4).every((v, i) => v === now[i]);
+    return sameFeedback && (now[4] === null ? was[4] === null : typeof was[4] === "number" && Number(now[4]) <= was[4]);
   } catch {
     return false;
   }

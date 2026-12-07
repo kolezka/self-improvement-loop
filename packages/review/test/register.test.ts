@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { ledgerPath, type PromotionEntry, targetRoot, type World } from "@sil/core";
 import { artifacts, branchName, git } from "@sil/curriculum";
 import { loadLedger } from "@sil/store";
-import { Lock } from "@sil/worker";
+import { Lock } from "@sil/core/worker-lock";
 import * as review from "../src/index.ts";
 import { ledgerRel } from "../src/snapshot.ts";
 import { addReflections, cleanupEnv, commitFile, hookBody, initTarget, makeCfg, makeWorld, silEnv, type TestEnv } from "../../curriculum/test/fixtures.ts";

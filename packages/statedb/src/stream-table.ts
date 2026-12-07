@@ -9,6 +9,7 @@ export type Stream =
   | "human"
   | "proposal_events"
   | "usage_events"
+  | "openclaw_rule_deliveries"
   | "nudge_fires"
   | "hook_runs"
   | "payload_samples";
@@ -35,6 +36,7 @@ export const STREAMS: Readonly<Record<Stream, StreamSpec>> = {
   human: globalStream(() => paths.humanFeedbackFile(), "the human feedback log"),
   proposal_events: globalStream(() => paths.proposalEventsFile(), "the proposal events log"),
   usage_events: globalStream(() => paths.usageEventsFile(), "the usage log"),
+  openclaw_rule_deliveries: globalStream(() => `${paths.stateDir()}/openclaw/rule-deliveries.jsonl`, "the OpenClaw rule delivery log"),
   nudge_fires: globalStream(() => paths.nudgeFiresFile(), "the nudge fires log"),
   hook_runs: globalStream(() => paths.hookRunsFile(), "the hook runs log"),
   payload_samples: {

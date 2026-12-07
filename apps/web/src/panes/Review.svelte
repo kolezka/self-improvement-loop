@@ -4,6 +4,7 @@
   import { call } from "../lib/api.ts";
   import { readOnly } from "../lib/embed.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
+  import { uuid } from "../lib/uuid.ts";
   import { formatTime, plural } from "../lib/format.ts";
   import {
     acceptOutcome,
@@ -13,6 +14,7 @@
     instructionTitle,
     summariseSources,
     type EscalationRow,
+    type LiveStateRow,
     type PlanActionLike,
   } from "../lib/review.ts";
   import type { RefineResult, ReviewDetail, ReviseResult } from "../lib/api-types.ts";
@@ -39,12 +41,13 @@
   }
 
   let items = $state<QueueItem[]>([]);
+  let liveRows = $state<LiveStateRow[]>([]);
   // Raw curriculum.plan actions; escalationRows (joined with `items` below)
   // is what the Escalated section actually renders, recomputed whenever
   // either changes so accepting or rejecting a staged proposal updates which
   // escalated rows already have one.
   let escalateActions = $state<PlanActionLike[]>([]);
-  const escalations = $derived<EscalationRow[]>(escalationRows(escalateActions, items.map((i) => i.pattern)));
+  const escalations = $derived<EscalationRow[]>(escalationRows(escalateActions, items.map((i) => i.pattern), liveRows));
   // Per-pattern optional instruction for Create proposal, and which patterns
   // currently have a create request in flight (disables that row's button
   // without disabling the whole section). A Map, not a plain object: a
@@ -122,9 +125,15 @@
   // escalated pattern is never staged by the planner itself, only ever by a
   // human choosing to Create proposal for it.
   async function loadEscalations() {
+    const requestWorld = appState.world;
     try {
-      const plan = (await call("curriculum.plan", { world: appState.world })) as { actions: PlanActionLike[] };
+      const [plan, inventory] = await Promise.all([
+        call("curriculum.plan", { world: requestWorld }) as Promise<{ actions: PlanActionLike[] }>,
+        call("router.inventory", { world: requestWorld }) as Promise<LiveStateRow[]>,
+      ]);
+      if (appState.world !== requestWorld) return;
       escalateActions = plan.actions;
+      liveRows = inventory;
     } catch (e) {
       toast(`could not load escalations: ${(e as Error).message}`);
     }
@@ -312,50 +321,46 @@
     escalationInstructions.set(pattern, value);
   }
 
-  /** Create proposal on an escalated row, or just open it if one is already
-   * staged (artifacts.refine decides which; a row's own `hasProposal` only
-   * changes the button label). Reuses the same detail/diff/Accept/Reject
-   * controls every other staged proposal uses: the result is just another
-   * pattern to openPattern.
-   *
-   * Captures the world and the shared `seq` generation at dispatch. `seq` is
-   * bumped by `openPattern`, so if the operator selects a different staged
-   * proposal while this request is in flight, the comparison below catches
-   * it; a world switch remounts this whole pane, but the dead instance's
-   * closure still reads the live, shared `appState.world`, which is how it
-   * notices too. Either way, a stale completion still gets a toast, just
-   * never a refresh, a selection or a navigation nobody asked for any more. */
+  /** A staged proposal opens locally; a new refinement is queued against the
+   * exact live revision displayed in the inventory row. */
   async function createOrOpenEscalation(pattern: string) {
     if (escalationBusy.has(pattern) || revising) return;
+    const row = escalations.find((candidate) => candidate.pattern === pattern);
+    if (!row) return;
+    if (row.hasProposal) {
+      await openPattern(pattern);
+      return;
+    }
+    if (!row.liveState) {
+      toast(`${pattern}: the live revision is unavailable; refresh before submitting.`);
+      return;
+    }
     escalationBusy = new Set(escalationBusy).add(pattern);
-    const row = escalations.find((r) => r.pattern === pattern);
     const text = escalationInstructionFor(escalationInstructions, pattern).trim();
     const requestWorld = appState.world;
     const mySeq = seq;
     try {
-      const result = (await call("artifacts.refine", {
+      const result = (await call("requests.refine", {
         world: requestWorld,
+        request_id: uuid(),
         pattern,
-        ...(row?.reason ? { reason: row.reason } : {}),
+        live_state: row.liveState,
+        ...(row.reason ? { reason: row.reason } : {}),
         ...(text.length > 0 ? { instruction: text } : {}),
-      })) as RefineResult;
+      })) as { request: { state: string; error?: string } };
       if (mySeq !== seq || appState.world !== requestWorld) {
-        toast(`${pattern}: proposal ${result.created ? "staged" : "already staged"} in ${requestWorld}.`, "ok");
+        toast(`${pattern}: request ${result.request.state} in ${requestWorld}.`, "ok");
         return;
       }
-      toast(result.created ? `${pattern}: proposal staged.` : `${pattern}: a proposal was already staged.`, "ok");
       setEscalationInstruction(pattern, "");
+      toast(`${pattern}: request ${result.request.state}.`, "ok");
       await refresh();
-      // The operator may have selected a different proposal, or switched
-      // world, while refresh() itself was in flight: recheck before
-      // yanking them into this pattern's detail view.
       if (mySeq !== seq || appState.world !== requestWorld) return;
-      await openPattern(pattern);
       appState.statusSeq += 1;
     } catch (e) {
       const stale = mySeq !== seq || appState.world !== requestWorld;
       const message = (e as Error).message;
-      toast(stale ? `could not create a proposal for ${pattern} in ${requestWorld}: ${message}` : `could not create a proposal for ${pattern}: ${message}`);
+      toast(stale ? `could not queue a proposal for ${pattern} in ${requestWorld}: ${message}` : `could not queue a proposal for ${pattern}: ${message}`);
     } finally {
       const next = new Set(escalationBusy);
       next.delete(pattern);
@@ -488,6 +493,31 @@
             <div class="notice">
               This branch retires {detail.pattern}. Accepting it deletes the {detail.artifact_type} and records the pattern as
               retired, so the body below is empty on purpose. Read the diff.
+            </div>
+          {/if}
+          {#if detail.proposal_evaluation}
+            <div class="panel proposal-evaluation">
+              <div class="panel__head"><h3>{detail.proposal_evaluation.kind === "split" ? "Split evaluation" : "Proposal evaluation"}</h3></div>
+              <div class="panel__body">
+                {#if detail.proposal_evaluation.kind === "split"}
+                  <p>This proposal replaces <strong class="mono">{detail.proposal_evaluation.parent}</strong> with {detail.proposal_evaluation.children.join(", ")}.</p>
+                {:else}
+                  <p>This proposal revises <strong class="mono">{detail.proposal_evaluation.parent}</strong>.</p>
+                {/if}
+                <p>{detail.proposal_evaluation.overlaps.length} frozen example(s) matched parent and child; {detail.proposal_evaluation.misses.length} missed by all children. {detail.proposal_evaluation.recurring_sessions} distinct recurring session(s).</p>
+                <details>
+                  <summary>Per-example results</summary>
+                  <ul class="list">
+                    {#each detail.proposal_evaluation.examples as example (example.id)}
+                      <li>
+                        <span class="mono">{example.id}</span>
+                        <span class="chip">{example.parent ? "Parent matched" : "Parent missed"}</span>
+                        <span>{example.children.length ? `Children: ${example.children.join(", ")}` : "No child matched"}</span>
+                      </li>
+                    {/each}
+                  </ul>
+                </details>
+              </div>
             </div>
           {/if}
           {#if detail.accept_blocked}
@@ -658,9 +688,9 @@
                 placeholder="Optional instruction for the redraft"
                 value={escalationInstructionFor(escalationInstructions, row.pattern)}
                 oninput={(e) => setEscalationInstruction(row.pattern, (e.currentTarget as HTMLInputElement).value)}
-                disabled={escalationBusy.has(row.pattern)}
+                disabled={escalationBusy.has(row.pattern) || row.hasProposal}
               />
-              <button disabled={escalationBusy.has(row.pattern) || revising} onclick={() => createOrOpenEscalation(row.pattern)}>
+              <button disabled={escalationBusy.has(row.pattern) || revising || (!row.hasProposal && !row.liveState)} title={!row.hasProposal && !row.liveState ? "The displayed live revision is unavailable; refresh before requesting changes." : undefined} onclick={() => createOrOpenEscalation(row.pattern)}>
                 {#if escalationBusy.has(row.pattern)}
                   Working...
                 {:else if row.hasProposal}

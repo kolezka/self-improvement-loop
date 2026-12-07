@@ -223,6 +223,28 @@ export function withScratchWorktree<T>(repo: string, branch: string, base: strin
   }
 }
 
+// A queued request can die anywhere, including while Git writes its commit.
+// Detach the scratch checkout so an interrupted attempt never pins the proposal
+// branch. Publish the commit and its trailer in one compare-and-swap ref update.
+export function withNewProposal<T>(repo: string, branch: string, base: string, fn: (tree: string) => T): T {
+  const ref = `refs/heads/${branch}`;
+  const baseSha = git(repo, ["rev-parse", "--verify", `refs/heads/${base}^{commit}`]);
+  const existing = git(repo, ["rev-parse", "--verify", ref], { check: false });
+  if (existing && !isAncestor(repo, existing, baseSha)) throw new GitError(`another proposal is staged on ${branch}`);
+  const tmp = mkdtempSync(join(tmpdir(), "sil-request-wt-"));
+  const tree = join(tmp, "wt");
+  try {
+    git(repo, [...hooksOff(tmp), "worktree", "add", "-q", "--detach", tree, baseSha]);
+    const result = fn(tree);
+    const sha = git(tree, ["rev-parse", "HEAD"]);
+    git(repo, ["update-ref", ref, sha, existing || "0".repeat(sha.length)]);
+    return result;
+  } finally {
+    git(repo, ["worktree", "remove", "--force", tree], { check: false });
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 export interface DirtyOptions {
   includeUntracked?: boolean;
 }

@@ -23,7 +23,7 @@ import {
 import { artifacts as artifactsMod, branchName, git, plan, run, type RunOptions } from "@sil/curriculum";
 import * as feedback from "@sil/feedback";
 import { loadLedger, parseLedger, readProposalEvents, saveLedger } from "@sil/store";
-import { Lock } from "@sil/worker";
+import { Lock } from "@sil/core/worker-lock";
 import * as review from "../src/index.ts";
 import { foreignChanges } from "../src/snapshot.ts";
 import {

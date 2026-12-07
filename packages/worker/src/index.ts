@@ -1,7 +1,7 @@
 // Background worker: reflect, curriculum, feedback, outline export. Runs
 // under a single-instance lock; a queue entry's failure never stops the run.
 
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, utimesSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, utimesSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import {
   ConfigError,
@@ -29,7 +29,11 @@ import { DirLockTimeout, withDirLock } from "@sil/nudges";
 import { readDoc, readRecords, saveDoc } from "@sil/statedb";
 import { countToolUses } from "@sil/transcript";
 import { run as curriculumRun } from "@sil/curriculum";
+import { pidAlive, withLock } from "@sil/core/worker-lock";
+export { Lock, withLock } from "@sil/core/worker-lock";
 import { exportNew } from "./outline.ts";
+import { claimOperatorRequest, finishOperatorRequest, listOperatorRequests, relinquishRequestWake, type OperatorRequest } from "./requests.ts";
+export { cancelOperatorRequest, listOperatorRequests, LiveState, OperatorRequestId, submitOperatorRequest, wakeOperatorRequests, type OperatorRequest } from "./requests.ts";
 
 export interface RunCounts { reflected: number; failed: number; skipped: number }
 // `counts` holds the full totals when the id lists are a sample; it is absent
@@ -39,183 +43,9 @@ export interface RunCounts { reflected: number; failed: number; skipped: number 
  * finalize-deferred.json). Absent when there were none. */
 export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string> }
 export interface WorkerStatus { lock_held: boolean; lock_pid: number | null; pending: number; done: number; failed: number; last_run: string | null; last_summary: RunSummary | null; last_curriculum: Record<string, string>; world?: string }
-export interface RunOnceOptions { worldName?: string; reflect?: boolean; curriculum?: boolean; chat?: ChatFn }
+export interface RunOnceOptions { worldName?: string; reflect?: boolean; curriculum?: boolean; chat?: ChatFn; requestsOnly?: boolean }
 
 export const MAX_ATTEMPTS = 3;
-
-// --- lock --------------------------------------------------------------------
-
-function readPid(path: string): number | null {
-  const text = fsx.readTextOr(path, "").trim();
-  if (!text) return null;
-  const pid = Number.parseInt(text, 10);
-  return Number.isFinite(pid) ? pid : null;
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    const err = e as NodeJS.ErrnoException;
-    return err.code === "EPERM"; // exists, owned by someone else
-  }
-}
-
-// The file is created empty and its pid written a moment later, so an empty lock
-// file can be a live acquire microseconds old. Re-read before calling it a
-// leftover; a crash between the two writes costs this long, once.
-const PID_SETTLE_TRIES = 5;
-const PID_SETTLE_MS = 10;
-// A reclaim mutex is held across a read, an unlink and a create, so a file older
-// than this is a leftover from a process that died inside that section. Set far
-// above any plausible stall: taking a mutex that is still live is what produces
-// two holders, and the only cost of waiting too long is one skipped worker run.
-const RECLAIM_MUTEX_STALE_MS = 60_000;
-
-/** Create `path` holding `text`, or return false when it already exists.
- *
- * The exclusive create is the only way ownership is ever taken: it is one
- * atomic operation, so two processes racing for the same free path cannot both
- * win. Reading and then writing left a window in which both read "free". */
-function createExclusive(path: string, text: string): boolean {
-  let fd: number;
-  try {
-    fd = openSync(path, "wx");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw e;
-  }
-  try {
-    writeSync(fd, text);
-  } finally {
-    closeSync(fd);
-  }
-  return true;
-}
-
-/** The pid in the lock file once it has stopped being empty, or null.
- *
- * Reclaiming on the first empty read is how two processes both end up holding
- * the lock: one is between its create and its write, the other calls the file
- * abandoned and takes it. */
-function settledPid(path: string): number | null {
-  for (let i = 0; i < PID_SETTLE_TRIES; i++) {
-    const pid = readPid(path);
-    if (pid !== null) return pid;
-    if (!fsx.exists(path)) return null;
-    Bun.sleepSync(PID_SETTLE_MS);
-  }
-  return readPid(path);
-}
-
-/** Take the right to reclaim a crashed lock, or return false.
- *
- * A reclaimer that loses this does not get the lock. Losing is the correct
- * answer: the winner is about to become the holder. */
-function takeReclaimMutex(mutex: string): boolean {
-  if (createExclusive(mutex, String(process.pid))) return true;
-  let ageMs: number;
-  try {
-    ageMs = Date.now() - statSync(mutex).mtimeMs;
-  } catch {
-    return createExclusive(mutex, String(process.pid)); // vanished between the two calls
-  }
-  if (ageMs < RECLAIM_MUTEX_STALE_MS) return false;
-  try {
-    unlinkSync(mutex);
-  } catch {
-    // another reclaimer cleared it first
-  }
-  return createExclusive(mutex, String(process.pid));
-}
-
-/** Single-instance guard on `paths.workerLockFile()`. A lock file whose
- * recorded pid is no longer alive, missing, or empty is reclaimed. */
-export class Lock {
-  private readonly path: string;
-
-  constructor() {
-    this.path = paths.workerLockFile();
-  }
-
-  /** Take the lock, or throw LockHeld.
-   *
-   * Ownership is only ever taken by the exclusive create, on both the fast path
-   * and the reclaim path, so it is never decided by timing. */
-  acquire(): void {
-    fsx.ensureDir(dirname(this.path));
-    if (createExclusive(this.path, String(process.pid))) return;
-    const pid = settledPid(this.path);
-    if (pid !== null && pidAlive(pid)) throw new LockHeld(`worker lock held: ${this.path}`);
-
-    // A crashed worker's file: no pid, an unparsable one, or a dead one.
-    // Removing it is the one step that must never run twice at once, so the
-    // reclaim runs behind a second exclusive create. Before this, every
-    // reclaimer wrote its own pid and slept a fixed 60ms to see whose write
-    // came last; a process descheduled for longer than that sleep wrote after
-    // the earlier winner had already checked, and both held the lock. Measured
-    // on CI, 8 racing processes, 2 holders.
-    const mutex = `${this.path}.reclaim`;
-    if (!takeReclaimMutex(mutex)) throw new LockHeld(`worker lock held: ${this.path}`);
-    try {
-      // Re-read under the mutex: the holder may have changed since the check
-      // above, and a live lock must never be unlinked.
-      const current = settledPid(this.path);
-      if (current !== null && pidAlive(current)) throw new LockHeld(`worker lock held: ${this.path}`);
-      // A mutex old enough to look abandoned can be taken from under us. Check
-      // it here so a stalled reclaimer cannot unlink the new holder's lock.
-      if (readPid(mutex) !== process.pid) throw new LockHeld(`worker lock held: ${this.path}`);
-      try {
-        unlinkSync(this.path);
-      } catch {
-        // already gone
-      }
-      // A process on the fast path can create the lock in the moment between
-      // the unlink and this create. It then owns it and this one does not.
-      if (!createExclusive(this.path, String(process.pid))) throw new LockHeld(`worker lock held: ${this.path}`);
-    } finally {
-      // Only ours. Clearing a mutex another process now holds would let a third
-      // one into the reclaim alongside it.
-      if (readPid(mutex) === process.pid) {
-        try {
-          unlinkSync(mutex);
-        } catch {
-          // already gone
-        }
-      }
-    }
-  }
-
-  release(): void {
-    // Truncate first. If the unlink then fails, what is left reads as free.
-    try {
-      writeFileSync(this.path, "", "utf8");
-    } catch {
-      // no lock file to truncate
-    }
-    try {
-      unlinkSync(this.path);
-    } catch {
-      // already gone
-    }
-  }
-
-  static held(): boolean {
-    const pid = readPid(paths.workerLockFile());
-    return pid !== null && pidAlive(pid);
-  }
-}
-
-export async function withLock<T>(fn: () => Promise<T> | T): Promise<T> {
-  const lock = new Lock();
-  lock.acquire();
-  try {
-    return await fn();
-  } finally {
-    lock.release();
-  }
-}
 
 // --- queue helpers -------------------------------------------------------------
 
@@ -471,21 +301,71 @@ export function sampleSummary(summary: RunSummary): RunSummary {
   };
 }
 
+const REQUEST_BATCH_SIZE = 2;
+
+function pendingRequests(worlds: World[]): [World, OperatorRequest][] {
+  return worlds.flatMap((world): [World, OperatorRequest][] => listOperatorRequests(world.name)
+    .filter((row) => row.state === "queued" || row.state === "running")
+    .map((row) => [world, row]))
+    .sort(([, a], [, b]) => a.submitted_at.localeCompare(b.submitted_at) || a.id.localeCompare(b.id));
+}
+
+async function drainRequests(worlds: World[], cfg: Config, chat?: ChatFn): Promise<void> {
+  const batch = pendingRequests(worlds).slice(0, REQUEST_BATCH_SIZE);
+  if (batch.length === 0) return;
+  const { executeOperatorRequest, StaleOperatorRequest } = await import("@sil/review");
+  for (const [world, candidate] of batch) {
+    const request = claimOperatorRequest(world.name, candidate.id);
+    if (!request) continue;
+    let outcome: Parameters<typeof finishOperatorRequest>[1];
+    try {
+      outcome = { state: "done", result: await executeOperatorRequest(world, cfg, request, { chat }) };
+    } catch (err) {
+      outcome = { state: err instanceof StaleOperatorRequest ? "stale" : "failed", error: (err as Error).message };
+    }
+    finishOperatorRequest(request, outcome);
+  }
+}
+
+async function runRequestsOnly(worlds: World[], cfg: Config, chat?: ChatFn): Promise<void> {
+  while (pendingRequests(worlds).length > 0 || !relinquishRequestWake(() => pendingRequests(worlds).length > 0)) {
+    try {
+      await withLock(() => drainRequests(worlds, cfg, chat));
+    } catch (err) {
+      if (!(err instanceof LockHeld)) throw err;
+      await Bun.sleep(500);
+    }
+  }
+}
+
 export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<RunSummary> {
   const config = cfg ?? loadConfig();
   const started = Date.now();
   const summary: RunSummary = { reflected: [], failed: [], skipped: [], curriculum: {}, duration_s: 0 };
   const sessionWorlds = new Map<string, string>();
+  const worlds = config.worlds.filter((w) => opts.worldName === undefined || w.name === opts.worldName);
+  if (opts.requestsOnly) {
+    await runRequestsOnly(worlds, config, opts.chat);
+    summary.duration_s = (Date.now() - started) / 1000;
+    return summary;
+  }
+  const drain = async () => {
+    try {
+      await drainRequests(worlds, config, opts.chat);
+    } catch (err) {
+      if (!(err instanceof StateReadError)) throw err;
+      log({ action: "operator_requests", result: `failed: ${err.message}` });
+    }
+  };
 
   try {
     await withLock(async () => {
       writeHookSnapshot(config);
       const now = new Date();
-      const worlds = config.worlds.filter((w) => opts.worldName === undefined || w.name === opts.worldName);
       const worldByName = new Map(config.worlds.map((w) => [w.name, w]));
-
+      await drain();
       if (opts.reflect ?? true) {
-        await reflectPending(config, worldByName, opts.worldName, now, opts.chat, summary, sessionWorlds);
+        await reflectPending(config, worldByName, opts.worldName, now, opts.chat, summary, sessionWorlds, drain);
       }
 
       reapStaleSessionDirs(now);
@@ -508,6 +388,7 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
       }
 
       for (const world of worlds) {
+        await drain();
         await runCurriculumIfDue(world, config, opts.curriculum ?? true, now, summary);
         try {
           rebuildScorecards(world, config);
@@ -523,6 +404,7 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
         }
       }
 
+      await drain();
       summary.duration_s = Math.round(((Date.now() - started) / 1000) * 1000) / 1000;
       const lastRun = fsx.nowIso();
       saveDoc("worker_status", null, {
@@ -578,6 +460,7 @@ async function reflectPending(
   chat: ChatFn | undefined,
   summary: RunSummary,
   sessionWorlds: Map<string, string>,
+  drainRequests: () => Promise<void>,
 ): Promise<void> {
   // Per world, read once and only when an entry gets as far as reflecting: a
   // full listing of the reflections directory is not free, and most runs walk
@@ -755,6 +638,7 @@ async function reflectPending(
       log({ action: "reflect", result: "over the reflection time budget; the rest wait for the next pass" });
       break;
     }
+    if (attempted > 0) await drainRequests();
     attempted += 1;
     try {
       const result = await reflectSession(entry, { cfg, world, chat });
@@ -850,7 +734,7 @@ function log(payload: Record<string, unknown>): void {
 // What status() reports is shown as the worker's state, so each input is read
 // once and either answers truly or raises StateReadError. Absence (no status
 // file, no lock, no state dir) is a real answer. The lock itself keeps the
-// tolerant readPid above: acquire and release race other writers on purpose.
+// tolerant worker lock reader: acquire and release race other writers on purpose.
 
 /** The lock's pid, read once: null when there is no lock file, or when it is
  * still empty (an acquire between its create and its write). */

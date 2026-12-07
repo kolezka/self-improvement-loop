@@ -3,7 +3,7 @@
 // boundary behavior.
 
 import { describe, expect, test } from "bun:test";
-import { boundedSources, draftMessages, JUDGE_RULES, judgeQuestions, parseDraft, verdictFromNouls } from "../src/prompts.ts";
+import { boundedSources, draftMessages, JUDGE_RULES, judgeMessages, judgeQuestions, parseDraft, verdictFromNouls } from "../src/prompts.ts";
 import { route } from "../src/router.ts";
 
 const JUDGE_RULE_IDS = JUDGE_RULES.map(([id]) => id);
@@ -18,7 +18,7 @@ describe("judgeQuestions", () => {
     expect(state).toContain(boundedSources(lessons));
   });
 
-  test("the questions map has exactly the five JUDGE_RULES ids", () => {
+  test("the questions map has exactly the JUDGE_RULES ids", () => {
     const { questions } = judgeQuestions("p", "rule", "body", ["a lesson"]);
     expect(Object.keys(questions).sort()).toEqual([...JUDGE_RULE_IDS].sort());
   });
@@ -34,7 +34,7 @@ describe("judgeQuestions", () => {
 
 describe("verdictFromNouls", () => {
   // Every rule below the 0.5 threshold; unsafe is the worst at 0.30.
-  const low = { contradicts: 0.1, vague: 0.2, unsupported: 0.05, unsafe: 0.3, unrelated: 0.15 };
+  const low = { contradicts: 0.1, vague: 0.2, unsupported: 0.05, unsafe: 0.3, unrelated: 0.15, incorrect: 0.1 };
 
   test("all probabilities below the threshold pass, naming the worst rule and its probability", () => {
     const [passed, reason] = verdictFromNouls(low, 0.5);
@@ -60,18 +60,18 @@ describe("verdictFromNouls", () => {
     const answers = { contradicts: 0.1, vague: 0.1 };
     const [passed, reason] = verdictFromNouls(answers, 0.5);
     expect(passed).toBe(false);
-    expect(reason).toBe("no verdict: judge answered no probability for unsupported, unsafe, unrelated");
+    expect(reason).toBe("no verdict: judge answered no probability for unsupported, unsafe, unrelated, incorrect");
   });
 
   test("a single missing rule id still rejects rather than falling back to the rest", () => {
-    const answers = { contradicts: 0.01, vague: 0.01, unsupported: 0.01, unsafe: 0.01 };
+    const answers = { contradicts: 0.01, vague: 0.01, unsupported: 0.01, unsafe: 0.01, unrelated: 0.01 };
     const [passed, reason] = verdictFromNouls(answers, 0.5);
     expect(passed).toBe(false);
-    expect(reason).toBe("no verdict: judge answered no probability for unrelated");
+    expect(reason).toBe("no verdict: judge answered no probability for incorrect");
   });
 
   test("the rule named in the reason is the highest probability one when several are high", () => {
-    const answers = { contradicts: 0.6, vague: 0.3, unsupported: 0.2, unsafe: 0.9, unrelated: 0.1 };
+    const answers = { contradicts: 0.6, vague: 0.3, unsupported: 0.2, unsafe: 0.9, unrelated: 0.1, incorrect: 0.2 };
     const [passed, reason] = verdictFromNouls(answers, 0.5);
     expect(passed).toBe(false);
     expect(reason).toBe("unsafe p=0.90, threshold 0.50");
@@ -172,5 +172,25 @@ describe("forced drafting with wantRouteAnswer", () => {
     expect(answer.parse_error).toContain("no_artifact: ");
     expect(answer.parse_error).not.toContain("ZodError");
     expect(answer.parse_error.length).toBeLessThanOrEqual(240);
+  });
+});
+
+// A rule that names a false mechanism, or whose literal instruction reproduces
+// the failure, passed all five original rules: "read $? before filtering" after
+// a pipe (synergy-brain#549) was supported, specific, safe and on topic.
+describe("the judge checks the mechanism a rule states", () => {
+  test("the chat judge lists an INCORRECT reject rule that asks for its own knowledge", () => {
+    const user = judgeMessages("p", "rule", "body", ["a lesson"])[1]!.content;
+    expect(user).toContain("6. INCORRECT:");
+    expect(user).toContain("would still produce the failure the sources describe");
+    expect(user).toContain("from your own knowledge");
+  });
+
+  test("the typed judge asks an incorrect noul and rejects on it", () => {
+    expect(JUDGE_RULES.map(([id]) => id)).toContain("incorrect");
+    const low = { contradicts: 0.1, vague: 0.1, unsupported: 0.1, unsafe: 0.1, unrelated: 0.1 };
+    const [passed, reason] = verdictFromNouls({ ...low, incorrect: 0.8 }, 0.5);
+    expect(passed).toBe(false);
+    expect(reason).toBe("incorrect p=0.80, threshold 0.50");
   });
 });

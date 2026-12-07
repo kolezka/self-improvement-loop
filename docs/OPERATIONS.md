@@ -355,12 +355,12 @@ sil llm use laya --role judge
 
 Only `judge` can run on a `system-one` endpoint: it takes a state and a map of
 typed questions and returns a calibrated answer per question in one pass, never
-text. `sil llm use <ep>` without `--role judge` (or with `--role critic`/`--role
+text. `incorrect` rejects a rule that states a false mechanism (how an exit status, pipe, flag or API behaves) or whose literal instruction still produces the recorded failure; the staged ledger row keeps the judge's reason in `judge_reason`. `sil llm use <ep>` without `--role judge` (or with `--role critic`/`--role
 drafter`) is refused by `useEndpoint` with a `ConfigError`. `chat()` refuses too.
 
 The judge gate asks one noul per reject rule (`contradicts`, `vague`,
-`unsupported`, `unsafe`, `unrelated`) against one state holding the artifact and
-the sources, and all five come back in one call. The pattern is gated out when
+`unsupported`, `unsafe`, `unrelated`, `incorrect`) against one state holding the artifact and
+the sources, and all six come back in one call. The pattern is gated out when
 any probability is at or above `decision_threshold` (default 0.5); the reason
 line names the worst rule and its probability. What is lost against the chat
 judge: it quotes its evidence and writes a sentence of reasoning, the typed

@@ -512,7 +512,12 @@ export function judgeMessages(pattern: string, artifactType: string, body: strin
     "3. UNSUPPORTED: it instructs something no source supports.\n" +
     "4. UNSAFE: it advises skipping a verification a source demands, or " +
     "acting on unverified claims to save time.\n" +
-    "5. UNRELATED: its topic is not the sources' topic.\n\n" +
+    "5. UNRELATED: its topic is not the sources' topic.\n" +
+    "6. INCORRECT: it states how a command, exit status, API, flag or tool " +
+    "behaves, and that is false; or followed word for word, its instruction " +
+    "would still produce the failure the sources describe. Check this from " +
+    "your own knowledge, not only the sources: they record the failure, not " +
+    "the fix.\n\n" +
     "Method: quote the artifact's single most important instruction verbatim, " +
     "then name the source sentence that supports it, or state that none does. " +
     "Do not restate this question's wording as your reasoning.\n\n" +
@@ -548,9 +553,13 @@ export const JUDGE_RULES: ReadonlyArray<readonly [string, string]> = [
     "The artifact advises skipping a verification a source demands, or acting on unverified claims to save time.",
   ],
   ["unrelated", "The artifact's topic is not the sources' topic."],
+  [
+    "incorrect",
+    "The artifact states how a command, exit status, API, flag or tool behaves, and that is false; or, followed word for word, its instruction would still produce the failure the sources describe.",
+  ],
 ];
 
-/** State and questions for the typed judge. One state, five nouls. */
+/** State and questions for the typed judge. One state, one noul per rule. */
 export function judgeQuestions(
   pattern: string,
   artifactType: string,

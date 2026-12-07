@@ -429,6 +429,9 @@ export const PromotionEntry = z.object({
   // default would be written into every row on the next save and churn the
   // whole ledger file.
   type_set_by: z.literal("human").optional(),
+  // The judge's reason for the draft on this row, so the reviewer sees what was
+  // checked. Optional for the same reason as origin.
+  judge_reason: z.string().optional(),
 });
 export type PromotionEntry = z.infer<typeof PromotionEntry>;
 

@@ -45,6 +45,7 @@ export const STORES: Readonly<Record<StoreName, StoreSpec>> = {
   human: streamSpec("human"),
   proposal_events: streamSpec("proposal_events"),
   usage_events: streamSpec("usage_events"),
+  openclaw_rule_deliveries: streamSpec("openclaw_rule_deliveries"),
   nudge_fires: streamSpec("nudge_fires"),
   hook_runs: streamSpec("hook_runs"),
   payload_samples: streamSpec("payload_samples"),

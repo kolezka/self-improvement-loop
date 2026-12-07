@@ -90,26 +90,34 @@ underneath you, accept fails and asks you to reload.
 
 ### Escalated patterns, and Refine
 
-A promoted artifact that has used up its redraft budget and is still
-recurring almost as often as before shows up as escalated: `sil curriculum
-plan` reports it with `action: escalate`, and the Review pane's Escalated
-section lists it with its reason and how many reflections back it. Neither
-place drafts anything by itself; a human decides to change the artifact's
-type (rehome), split the pattern, or try one more redraft.
+When a pattern keeps recurring after its redraft budget is exhausted, `sil
+curriculum plan` can report `action: escalate`. Reading the plan does not
+change anything. Applying the plan can now stage an improvement for Review.
+If a proposal already exists, the run keeps it rather than redrafting it. A
+drafting failure is reported separately and does not change the live artifact.
+Escalation proposals require human acceptance even with `promotion.auto_merge`
+enabled.
 
-"Create proposal" on an escalated row, and the Artifacts pane's **Refine**
-button on any live, non-inline row, both call the same `artifacts.refine` op
-with an optional instruction. It drafts through the same lint, judge and hook
-gates a promotion uses, always stages for review (never auto-merges, even
-with `promotion.auto_merge: true`), and opens the Review detail view on the
-result. If a proposal is already staged for that pattern (an ordinary
-refine, a staged rehome, or a staged retirement), it opens that proposal
-instead of redrafting or overwriting it.
+For an explicit refinement, supply an optional instruction describing the
+change you want. Refinement uses the same lint, judge and hook checks as a
+promotion. A staged change is a proposal, not a published replacement. If a
+proposal already exists for the pattern, inspect it in Review before asking
+for another change.
 
 ### Artifacts pane: Preview, Verify, Refine, Retire, Delete
 
-The web console's Artifacts pane lists every ledger row with up to five row
-actions. Rows deleted with `sil review delete` are not listed.
+The Promoted artifacts table shows active promotions, not rejected proposals or
+retired entries. It shows at most five rows per page. Already on this host has
+its own page controls; its name and source filters apply before pagination.
+Changing pages in one table does not change the other table's page.
+
+Read recurrence as an observation, not a usage count. Two reflections for the
+same pattern in one session count as one recurring session. Each rate compares
+sessions with a hit against distinct reflected sessions in that window. A
+session can be reflected without a hit. Below the minimum sample size the
+rate is unavailable; that is not evidence that the problem stopped recurring.
+A prompt delivery receipt is a separate signal: it identifies the rule version
+supplied to a session, not whether the model followed that rule.
 
 Below it, "Already on this host" (`artifacts.external`) lists skills, agents,
 hooks and rules files the host loads that are not in the ledger: on a Claude
@@ -139,15 +147,16 @@ cannot be voted on. No refine, retire or delete.
   different from the current type), the drawer offers "Rehome to `<type>`",
   which calls `router.rehome` after a confirmation and stages the move for
   review like any other rehome.
-- **Refine** (live, non-inline rows) opens a drawer for an optional
-  instruction, then calls `artifacts.refine` (see "Escalated patterns, and
-  Refine" above) and opens the result in Review.
-- **Retire** now shows only on a live, non-inline row. It used to show on
-  every row and failed with `"<pattern>" is already retired` when clicked on
-  one already retired.
-- **Delete** shows on every row Retire does not: retired, rejected and inline
-  rows. It calls `router.delete` after a confirmation. An inline file outside
-  the target repo is left in place and the toast names it.
+- **Refine** requests a proposal for a live, non-inline artifact. An optional
+  instruction travels with the request. **Retire** requests a retirement
+  proposal for the version shown; submission does not withdraw it from use.
+- The request API (`requests.refine` and `requests.retire`) persists the
+  intent before acknowledging it. Use `requests.list` to distinguish queued,
+  running, done, stale, cancelled and failed. A queued request can be
+  cancelled with `requests.cancel`. A stale result means the live artifact
+  changed; inspect its new version before requesting another change.
+- Rejected and retired rows do not appear in the active promotions table.
+  The `router.delete` operation is separate from retiring a live artifact.
 
 The Review pane has **Discard** next to Reject. It calls `router.delete` on the
 selected proposal and is disabled when the pattern is live on the default

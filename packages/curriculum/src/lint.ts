@@ -279,6 +279,23 @@ export function lintHook(payload: unknown): string[] {
   return problems;
 }
 
+/** Compare the trigger and instructions without giving different names credit. */
+export function distinctSkillDrafts(texts: string[]): boolean {
+  const normalize = (text: string) => text.toLowerCase().trim().replace(/\s+/g, " ");
+  const triggers = new Set<string>();
+  const bodies = new Set<string>();
+  for (const text of texts) {
+    const match = FRONTMATTER.exec(text);
+    if (!match) return false;
+    const trigger = normalize(field("description", match[1]!) ?? "");
+    const body = normalize(match[2]!);
+    if (!trigger || !body || triggers.has(trigger) || bodies.has(body)) return false;
+    triggers.add(trigger);
+    bodies.add(body);
+  }
+  return true;
+}
+
 export interface LintOptions {
   /** `promotion.max_rule_chars`; MAX_RULE_CHARS when absent. */
   maxRuleChars?: number;

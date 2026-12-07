@@ -8,8 +8,8 @@
 // block and OpenClaw injects it for free.
 
 import { join } from "node:path";
-import { RULE_END, RULE_START, StateReadError, fsx, targetRoot, type World } from "@sil/core";
-import { listLessons, markDelivered } from "@sil/store";
+import { StateReadError, fsx, targetRoot, type World } from "@sil/core";
+import { listLessons, managedRuleText, markDelivered } from "@sil/store";
 
 export const BLOCK_START = "<!--sil:start-->";
 export const BLOCK_END = "<!--sil:end-->";
@@ -40,15 +40,12 @@ export interface SyncResult {
 
 /** The managed part of the world's rules file, without the markers. */
 export function rulesText(world: World): string {
-  if (!world.rules_inject) return "";
-  const path = join(targetRoot(world), world.layout.rules_file);
-  // Only a missing file means no rules. Any other read error must fail the
-  // run: an empty result would replace the delivered rules with none.
-  const text = readOrThrow(path) ?? "";
-  const start = text.indexOf(RULE_START);
-  const end = text.indexOf(RULE_END);
-  if (start === -1 || end === -1 || end < start) return "";
-  return text.slice(start + RULE_START.length, end).trim();
+  try {
+    return managedRuleText(world);
+  } catch (err) {
+    const path = join(targetRoot(world), world.layout.rules_file);
+    throw new StateReadError(`cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 function readOrThrow(path: string): string | null {

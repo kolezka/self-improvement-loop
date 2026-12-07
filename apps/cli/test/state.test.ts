@@ -440,7 +440,7 @@ describe("sil state", () => {
     const out = JSON.parse(p.stdout.toString()) as { db: string; counts: Record<string, number> };
     // Positive control: the child read the tmp DB.
     expect(out.db).toBe(join(env["SIL_STATE_DIR"]!, "loop-state.sqlite"));
-    expect(out.counts).toEqual({ reflect_runs: 0, critic: 2, human: 1, proposal_events: 0, usage_events: 0, nudge_fires: 0, hook_runs: 0 });
+    expect(out.counts).toEqual({ reflect_runs: 0, critic: 2, human: 1, proposal_events: 0, usage_events: 0, openclaw_rule_deliveries: 0, nudge_fires: 0, hook_runs: 0 });
     expect(readFileSync(paths.criticFeedbackFile(), "utf8")).toBe(critic);
     expect(readFileSync(paths.humanFeedbackFile(), "utf8")).toBe(human);
   });

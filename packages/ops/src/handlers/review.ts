@@ -1,4 +1,5 @@
-import type { AcceptArgs, DeleteArgs, PatternArgs, RehomeArgs, ReviseArgs, RetireArgs, WorldArgs } from "../args.ts";
+import type { AcceptArgs, DeleteArgs, PatternArgs, RehomeArgs, ReviseArgs, RetireArgs, RetireRequestArgs, WorldArgs } from "../args.ts";
+import { submitRequest } from "./requests.ts";
 import { cfgWorld } from "../cfg-world.ts";
 import { deps } from "../deps.ts";
 
@@ -35,6 +36,10 @@ export function routerRehome(args: RehomeArgs) {
 export function routerRetire(args: RetireArgs) {
   const [cfg, world] = cfgWorld(args.world);
   return deps.review.retire(world, cfg, args.pattern);
+}
+
+export function requestsRetire(args: RetireRequestArgs) {
+  return submitRequest("retire", args);
 }
 
 export function routerDelete(args: DeleteArgs) {

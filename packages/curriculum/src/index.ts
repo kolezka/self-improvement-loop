@@ -8,6 +8,8 @@ export * as git from "./git.ts";
 export * as artifacts from "./artifacts.ts";
 export * as prompts from "./prompts.ts";
 export * as context from "./context.ts";
+export { splitChildBodies, splitRulesText } from "./escalation.ts";
+export { isRegularSkillFile, preservedSkillFiles, skillSplitChildProblem, skillSplitParentProblem } from "./skill-split.ts";
 
 export {
   artifactGist,
@@ -25,7 +27,7 @@ export {
 } from "./context.ts";
 
 export { artifactRel, allowedPaths, artifactPrefixes, ensureRulesFile, foreignRuleTags, HOOK_KEYS, isPlaceholderBody, placeholderBody, readArtifact, removeArtifact, ruleBulletInText, rulesDiffOwnedBy, rulesProblem, stripRuleTag, writeArtifact } from "./artifacts.ts";
-export { distinctiveTerms, lint, lintDescriptionCap, lintGrounding, lintHook, type LintOptions, lintRule, lintSkill, MAX_DESCRIPTION, MAX_RULE_CHARS, MIN_BODY_CHARS, MIN_SHARED_TERMS, ruleBudget, SECRET_RE } from "./lint.ts";
+export { distinctSkillDrafts, distinctiveTerms, lint, lintDescriptionCap, lintGrounding, lintHook, type LintOptions, lintRule, lintSkill, MAX_DESCRIPTION, MAX_RULE_CHARS, MIN_BODY_CHARS, MIN_SHARED_TERMS, ruleBudget, SECRET_RE } from "./lint.ts";
 export {
   emptyAnswer,
   GATE_TIMEOUT_MS,

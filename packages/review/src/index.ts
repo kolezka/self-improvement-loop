@@ -13,6 +13,7 @@
 
 import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import {
   type ArtifactType,
@@ -35,10 +36,10 @@ import {
   worldSkillsLinkDir,
 } from "@sil/core";
 import { isWithin } from "@sil/core/layout";
-import { artifacts, branchName, git, loadLedger, reflectionHeads, reflectionHeadsStrict, scorecardByPattern } from "@sil/curriculum";
+import { artifacts, branchName, git, loadLedger, readLiveBody, reflectionHeads, reflectionHeadsStrict, scorecardByPattern } from "@sil/curriculum";
 import { loadLedger as loadLedgerFile, parseLedger, recordProposalEvent, saveLedger } from "@sil/store";
 import * as feedback from "@sil/feedback";
-import * as worker from "@sil/worker";
+import { Lock } from "@sil/core/worker-lock";
 import { publish, type RemoteOps, setRemoteOps } from "./remote.ts";
 import { readRecord, SKILL_PATCH, type SkillPatchView, validatePatch } from "./skill-patch.ts";
 import {
@@ -52,9 +53,12 @@ import {
   snapshot,
 } from "./snapshot.ts";
 
+import { publishSplitChildren, reviewedSplit } from "./split.ts";
+
 export { DIGEST_PREFIX, type Snapshot, snapshot };
 export { revise, type ReviseOptions, type ReviseResult } from "./revise.ts";
 export { refine, type RefineOptions, type RefineResult } from "./refine.ts";
+export { executeOperatorRequest, StaleOperatorRequest } from "./requests.ts";
 export {
   applyRepair,
   computeRepair,
@@ -128,7 +132,7 @@ export function withTree<T>(repo: string, branch: string, base: string, fn: (tre
  * lock is what the worker already takes, so taking it here makes the review path
  * and the run mutually exclusive rather than merely unlikely to overlap. */
 export function withWorkerLock<T>(fn: () => T): T {
-  const lock = new worker.Lock();
+  const lock = new Lock();
   try {
     lock.acquire();
   } catch (e) {
@@ -151,7 +155,7 @@ export function withWorkerLock<T>(fn: () => T): T {
  * inside the `try`, so the lock covers the whole operation and is always
  * released, success or failure. */
 export async function withWorkerLockAsync<T>(fn: () => Promise<T>): Promise<T> {
-  const lock = new worker.Lock();
+  const lock = new Lock();
   try {
     lock.acquire();
   } catch (e) {
@@ -337,7 +341,7 @@ function alreadyMergedProblem(repo: string, snap: Snapshot): string | null {
 }
 
 /** The body on the branch, its evidence, and whether accept is blocked. */
-export function detail(world: World, _cfg: Config, pattern: string, opts: ReviewOptions = {}): ReviewDetail {
+export function detail(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): ReviewDetail {
   const repo = targetRoot(world);
   const defaultRef = git.defaultBranch(repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
@@ -362,7 +366,10 @@ export function detail(world: World, _cfg: Config, pattern: string, opts: Review
       blocked = blocked ?? patchProblem(world, record.patch);
     }
   }
-  if (!blocked && artifacts.isPlaceholderBody(atype, body)) {
+  if (!blocked && entry?.escalation_proposal === "split") {
+    try { shown = reviewedSplit(world, cfg, snap, entry).body; }
+    catch (e) { if (!(e instanceof ReviewError)) throw e; blocked = e.message; }
+  } else if (!blocked && artifacts.isPlaceholderBody(atype, body)) {
     blocked =
       `${snap.branch} still carries the re-home placeholder for ${JSON.stringify(pattern)} (${atype}); ` +
       "no real draft has been written yet. Wait for the next run to redraft it, or reject and re-route.";
@@ -387,6 +394,7 @@ export function detail(world: World, _cfg: Config, pattern: string, opts: Review
     accept_blocked: blocked,
     live: liveOnDefault(world, pattern),
     ...(patchTarget ? { patch_target: patchTarget } : {}),
+    ...(entry?.proposal_evaluation ? { proposal_evaluation: entry.proposal_evaluation } : {}),
   };
 }
 
@@ -464,6 +472,15 @@ export function diff(world: World, _cfg: Config, pattern: string): ReviewDiff {
   return { world: world.name, pattern, diff: text, reviewed_state: snap.reviewed_state };
 }
 
+export function liveArtifactState(world: World, pattern: string, entry = loadLedger(world).entries[pattern]): string | undefined {
+  if (!entry || !isLiveLoop(entry)) return undefined;
+  const type = entryType(entry);
+  if (type === "none" || type === SKILL_PATCH) return undefined;
+  const { path, body } = readLiveBody(world, pattern, type, null);
+  if (!body) return undefined;
+  return createHash("sha256").update(JSON.stringify([world.name, targetRoot(world), pattern, type, path, entry, body])).digest("hex");
+}
+
 /** Every pattern the ledger knows, joined with live counts and scorecards. */
 export function inventory(world: World, cfg: Config, opts: ReviewOptions = {}): RouterRow[] {
   const ledger = loadLedger(world);
@@ -478,6 +495,7 @@ export function inventory(world: World, cfg: Config, opts: ReviewOptions = {}): 
   for (const pattern of Object.keys(ledger.entries).sort()) {
     const entry = ledger.entries[pattern]!;
     if (entry.status === "deleted") continue;
+    const liveState = liveArtifactState(world, pattern, entry);
     rows.push({
       pattern,
       artifact_type: entry.artifact_type,
@@ -486,6 +504,7 @@ export function inventory(world: World, cfg: Config, opts: ReviewOptions = {}): 
       reflections: counts.get(pattern) ?? 0,
       scorecard: cards.get(pattern) ?? null,
       ...(entry.origin ? { origin: entry.origin } : {}),
+      ...(liveState ? { live_state: liveState } : {}),
     });
   }
   return rows;
@@ -527,7 +546,7 @@ export function accept(world: World, cfg: Config, pattern: string, reviewedState
   return withWorkerLock(() => acceptInner(world, cfg, pattern, reviewedState));
 }
 
-function acceptInner(world: World, _cfg: Config, pattern: string, reviewedState: string): AcceptResult {
+function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: string): AcceptResult {
   const repo = targetRoot(world);
   if (!git.isRepo(repo)) throw new ReviewError(`${repo} is not a git repository`);
   const defaultRef = git.defaultBranch(repo);
@@ -547,20 +566,23 @@ function acceptInner(world: World, _cfg: Config, pattern: string, reviewedState:
     `; run \`sil review reject ${pattern} --world ${world.name}\` to clear the stale proposal`,
   );
 
-  const entry = branchEntry(world, repo, snap.branch_sha, pattern);
+  const entry = branchEntry(world, repo, snap.branch_sha, pattern, { strict: true });
+  const split = entry?.escalation_proposal === "split" ? reviewedSplit(world, cfg, snap, entry) : null;
   const atype = entryType(entry);
   // A retirement is an accept too: the branch deletes the artifact and the row
   // it carries already says "retired". What the merge records is that decision,
   // not a promotion.
-  const retiring = entry?.status === "retired";
+  const retiring = split !== null || entry?.status === "retired";
   const { body } = artifactBody(world, repo, snap.branch_sha, atype, pattern);
   if (artifacts.isPlaceholderBody(atype, body)) {
     throw new ReviewError(
       `${snap.branch} still carries the re-home placeholder for ${JSON.stringify(pattern)} (${atype}); no real draft has been written yet`,
     );
   }
-  const problem = foreignProblem(world, repo, snap, pattern, atype);
-  if (problem) throw new ReviewError(problem);
+  if (!split) {
+    const problem = foreignProblem(world, repo, snap, pattern, atype);
+    if (problem) throw new ReviewError(problem);
+  }
   const isPatch = atype === SKILL_PATCH;
   if (isPatch) {
     const record = readRecord(world, repo, snap.branch_sha, pattern);
@@ -623,11 +645,14 @@ function acceptInner(world: World, _cfg: Config, pattern: string, reviewedState:
         // they were on the row it retired.
         revised_at: retiring ? row.revised_at : wasPromoted ? now : promotedAt,
         revisions: retiring ? row.revisions : wasPromoted ? (liveRow!.revisions ?? 0) + 1 : 0,
+        ...(split ? { split_accepted_at: now } : {}),
       };
+      if (split) publishSplitChildren(merged, split.children, now, snap.branch_sha.slice(0, 12));
     }
     saveLedger(join(tree, rel), merged);
     git.git(tree, ["add", "--", rel]);
-    const subject = retiring ? `feat(${atype}): retire ${pattern} (reviewed)` : `feat(${atype}): ${pattern} (reviewed)`;
+    const verb = split ? `split ${pattern}` : retiring ? `retire ${pattern}` : pattern;
+    const subject = `feat(${atype}): ${verb} (reviewed)`;
     git.git(tree, ["commit", "-q", "-m", subject]);
     return git.git(tree, ["rev-parse", "HEAD"]);
   });
@@ -663,12 +688,21 @@ function acceptInner(world: World, _cfg: Config, pattern: string, reviewedState:
   // reaches the host through that repo's own pull request, so nothing is
   // linked and nothing is pushed or opened from here.
   if (!isPatch) {
-    try {
-      out.link = relinkAll(world, pattern, atype);
-    } catch (e) {
-      // Merged already; a link problem is a warning.
-      out.link = null;
-      out.link_error = (e as Error).message;
+    if (split && atype === "skill") {
+      const problems: string[] = [];
+      for (const name of [pattern, ...split.children.map((child) => child.pattern)]) {
+        try { relink(world, name, "skill"); }
+        catch (e) { problems.push(`${name}: ${(e as Error).message}`); }
+      }
+      if (problems.length) out.link_error = problems.join("; ");
+    } else {
+      try {
+        out.link = relinkAll(world, pattern, atype);
+      } catch (e) {
+        // Merged already; a link problem is a warning.
+        out.link = null;
+        out.link_error = (e as Error).message;
+      }
     }
     Object.assign(out, publish(world, snap, prepared, atype, retiring));
   }
@@ -823,8 +857,8 @@ function rejectInner(world: World, cfg: Config, pattern: string, opts: ReviewOpt
       // this rejection just threw away.
       // Never lowered: a scorecard refine can be refused with fewer reflections on
       // disk than the mark already records.
-      recorded = Math.max(prior.rejected_at_count, at);
-      ledger.entries[pattern] = { ...prior, rejected_at_count: recorded, last_updated: fsx.nowIso(), feedback: card };
+      recorded = Math.max(prior.rejected_at_count, at, branchRow?.escalation_proposal ? branchRow.promoted_at_count : 0);
+      ledger.entries[pattern] = { ...prior, rejected_at_count: recorded, last_updated: fsx.nowIso(), feedback: branchRow?.escalation_proposal ? prior.feedback : card };
     } else {
       // Never promoted, so nothing serves this pattern now. `served_by` is
       // deliberately not recovered from the branch: `run()` reads it as a forced
@@ -912,10 +946,15 @@ function stageOnBranch(
   repo: string,
   pattern: string,
   mutate: (tree: string) => [string[], string],
+  newProposal = false,
 ): string {
   const defaultRef = git.defaultBranch(repo);
   const branch = branchName(world.name, pattern);
-  withTree(repo, branch, defaultRef, (tree) => {
+  const stage = newProposal ? git.withNewProposal : withTree;
+  stage(repo, branch, defaultRef, (tree) => {
+    if (!newProposal && !git.isAncestor(repo, branch, defaultRef) && branchEntry(world, repo, branch, pattern)?.proposal_evaluation) {
+      throw new ReviewError("an evaluated proposal is pending; accept or reject it first");
+    }
     const [touched, message] = mutate(tree);
     if (touched.length === 0) throw new ReviewError(`${JSON.stringify(pattern)}: nothing to commit on ${branch}`);
     git.git(tree, ["add", "--", ...touched]);
@@ -1009,7 +1048,7 @@ export function retire(world: World, cfg: Config, pattern: string, opts: ReviewO
   return withWorkerLock(() => retireInner(world, cfg, pattern, opts));
 }
 
-function retireInner(world: World, _cfg: Config, pattern: string, opts: ReviewOptions = {}): RetireResult {
+export function retireInner(world: World, _cfg: Config, pattern: string, opts: ReviewOptions = {}, request?: { id: string; liveState: string }): RetireResult {
   const repo = targetRoot(world);
   const rel = ledgerRel(world);
   // A retirement costs a watermark, exactly as a rejection does. The promotion
@@ -1039,8 +1078,9 @@ function retireInner(world: World, _cfg: Config, pattern: string, opts: ReviewOp
       last_updated: fsx.nowIso(),
     };
     saveLedger(join(tree, rel), ledger);
-    return [[...(removed ? [removed] : []), rel], `feat(${oldType}): retire ${pattern} (auto, gated)`];
-  });
+    const trailer = request ? `\n\nSil-Request: ${request.id}\nSil-Request-Target: ${request.liveState}\nSil-Request-Kind: retire` : "";
+    return [[...(removed ? [removed] : []), rel], `feat(${oldType}): retire ${pattern} (auto, gated)${trailer}`];
+  }, request !== undefined);
 
   recordProposalEvent(world.name, pattern, "retired");
   return { branch, pattern, removed };

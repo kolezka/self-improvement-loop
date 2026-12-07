@@ -10,6 +10,7 @@
     "./config": "./src/config.ts",
     "./consts": "./src/consts.ts",
     "./errors": "./src/errors.ts",
+    "./worker-lock": "./src/worker-lock.ts",
     "./fsx": "./src/fsx.ts",
     "./fs-probe": "./src/fs-probe.ts",
     "./samples": "./src/samples.ts",

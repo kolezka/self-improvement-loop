@@ -2,7 +2,31 @@
 // day and turning a revise instruction into a short title.
 
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { acceptOutcome, actionTarget, escalationInstructionFor, escalationRows, instructionTitle, summariseSources } from "../src/lib/review.ts";
+
+const REVIEW_SRC = readFileSync(join(import.meta.dir, "../src/panes/Review.svelte"), "utf8");
+
+describe("review proposal evidence", () => {
+  test("renders split replacement, overlap and misses with per-example details", () => {
+    expect(REVIEW_SRC).toContain("detail.proposal_evaluation.children.join(\", \")");
+    expect(REVIEW_SRC).toContain("detail.proposal_evaluation.overlaps.length");
+    expect(REVIEW_SRC).toContain("detail.proposal_evaluation.misses.length");
+    expect(REVIEW_SRC).toContain("<summary>Per-example results</summary>");
+    expect(REVIEW_SRC).toContain("example.children.length ?");
+  });
+
+  test("uses queued version-bound refine and opens existing staged proposals without submitting", () => {
+    const handler = REVIEW_SRC.match(/async function createOrOpenEscalation\([\s\S]*?\n  }/);
+    expect(handler).not.toBeNull();
+    expect(handler![0]).toContain('call("requests.refine"');
+    expect(handler![0]).toContain("live_state: row.liveState");
+    expect(handler![0]).toContain("if (row.hasProposal)");
+    expect(handler![0]).toContain("await openPattern(pattern)");
+    expect(handler![0]).not.toContain('call("artifacts.refine"');
+  });
+});
 
 describe("summariseSources", () => {
   test("groups ids by the day encoded in their prefix and counts each day", () => {
@@ -97,6 +121,12 @@ describe("escalationRows", () => {
     const rows = escalationRows(actions, ["flaky-test"]);
     expect(rows.find((r) => r.pattern === "flaky-test")?.hasProposal).toBe(true);
     expect(rows.find((r) => r.pattern === "no-grep")?.hasProposal).toBe(false);
+  });
+
+  test("attaches the matching row's displayed live state for version-bound refine", () => {
+    const rows = escalationRows(actions, [], [{ pattern: "flaky-test", live_state: "a".repeat(64) }]);
+    expect(rows.find((row) => row.pattern === "flaky-test")?.liveState).toBe("a".repeat(64));
+    expect(rows.find((row) => row.pattern === "no-grep")?.liveState).toBeUndefined();
   });
 
   test("returns an empty list when nothing is escalated", () => {

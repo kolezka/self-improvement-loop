@@ -16,6 +16,7 @@ import * as lessons from "./handlers/lessons.ts";
 import * as queue from "./handlers/queue.ts";
 import * as reflections from "./handlers/reflections.ts";
 import * as review from "./handlers/review.ts";
+import * as requests from "./handlers/requests.ts";
 import * as worlds from "./handlers/worlds.ts";
 import { ValidationError } from "@sil/core";
 import { register } from "./registry.ts";
@@ -74,6 +75,11 @@ register({ name: "artifacts.verify", tier: "local", gate: "none", args: Args.Pat
 
 // web console: refine and escalated review
 register({ name: "artifacts.refine", tier: "local", gate: "none", args: Args.RefineArgs, fn: artifacts.artifactsRefine, doc: "Draft (or open an existing) staged proposal to refine a live artifact from an optional human instruction and/or an escalation reason; never auto-merges, always waits for review." });
+
+register({ name: "requests.refine", tier: "local", gate: "none", args: Args.RefineRequestArgs, fn: artifacts.requestsRefine, doc: "Queue a refinement proposal for the exact live_state shown to the operator." });
+register({ name: "requests.retire", tier: "local", gate: "confirm", args: Args.RetireRequestArgs, fn: review.requestsRetire, doc: "Queue a retirement proposal for the exact live_state shown; confirm: true required." });
+register({ name: "requests.list", tier: "read", gate: "none", args: Args.WorldArgs, fn: requests.requestsList, doc: "Durable operator request statuses for one world." });
+register({ name: "requests.cancel", tier: "local", gate: "none", args: Args.CancelRequestArgs, fn: requests.requestsCancel, doc: "Cancel an operator request before the worker claims it." });
 
 // lesson capture: curated lessons. Reads run through invoke and control reads;
 // mutations run only through the mutation dispatcher (mutation.ts), so their

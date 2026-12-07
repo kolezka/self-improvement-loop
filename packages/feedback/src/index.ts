@@ -4,23 +4,25 @@
 import {
   fsx,
   ledgerPath,
+  OpenClawRuleDelivery,
   paths,
   servedType,
+  StateReadError,
   StateWriteError,
   type Config,
   type HumanFeedback,
   type Ledger,
   type RateWindow,
   type ReflectRunEvent,
-  type Scorecard,
+  Scorecard,
   type UsageEvent,
   type World,
 } from "@sil/core";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { appendRecord, ensureImported, legacyWorlds, openState, readRecords, type Stream, STREAMS } from "@sil/statedb";
-import { listReflectionHeads, listReflectionHeadsStrict, loadAliases, loadAliasesStrict, loadLedger } from "@sil/store";
+import { listReflectionHeads, listReflectionHeadsStrict, loadAliases, loadAliasesStrict, loadLedger, managedRuleRevisions, managedRuleText } from "@sil/store";
 import { installedArtifacts } from "@sil/critic";
-import { patternRates, type RateWindows, type SessionDayRow } from "./rates.ts";
+import { patternRates, splitRate, type RateWindows, type SessionDayRow } from "./rates.ts";
 
 export { patternRates, type RateWindows, type SessionDayRow } from "./rates.ts";
 
@@ -236,7 +238,7 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
     else if (ev["vote"] === "bad") bump(humanBadByRef, r);
   }
 
-  const createdByPattern = new Map<string, string[]>();
+  const createdByPattern = new Map<string, { created: string; session_id: string | null }[]>();
   // Every reflected session of the world (source 1) and, per pattern, the
   // sessions that reflected it: the rate windows' denominator and numerator.
   // No 30 day cap, unlike createdByPattern above: these describe a pattern's
@@ -249,9 +251,10 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
     // is an ordinary pattern, not an alias of an inherited function.
     const pattern = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
     if (within(r.created, windowStart, now)) {
+      const hit = { created: r.created, session_id: r.session_id };
       const bucket = createdByPattern.get(pattern);
-      if (bucket) bucket.push(r.created);
-      else createdByPattern.set(pattern, [r.created]);
+      if (bucket) bucket.push(hit);
+      else createdByPattern.set(pattern, [hit]);
     }
     if (r.session_id) {
       const row: SessionDayRow = { session_id: r.session_id, day: r.created.slice(0, 10), ...(r.created_at ? { at: r.created_at } : {}) };
@@ -272,6 +275,26 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
     }
   }
 
+  const delivered = confirmedRuleSessions(world, ledger, strict, now);
+  const splitRates = new Map<string, NonNullable<Scorecard["split_recurrence"]>>();
+  for (const entry of Object.values(ledger.entries)) {
+    const evaluation = entry.proposal_evaluation;
+    if (entry.status !== "retired" || !entry.split_accepted_at || evaluation?.kind !== "split" || evaluation.parent !== entry.pattern) continue;
+    const type = servedType(entry);
+    if (type === "none" || type === "skill-patch") continue;
+    const ref = `${type}:${entry.pattern}`;
+    const hits = evaluation.children.flatMap((child) => hitsByPattern.get(child) ?? []);
+    const group = { parent: entry.pattern, ...splitRate(entry.split_accepted_at, allSessionRows, hits, cfg.promotion.observe_min_sessions, now) };
+    splitRates.set(ref, group);
+    refs.add(ref);
+    for (const child of evaluation.children) {
+      if (!Object.hasOwn(ledger.entries, child)) continue;
+      const row = ledger.entries[child]!;
+      const childType = servedType(row);
+      if (row.status !== "promoted" || childType === "none" || childType === "skill-patch") continue;
+      splitRates.set(`${childType}:${child}`, group);
+    }
+  }
   const out: Scorecard[] = [];
   for (const ref of [...refs].sort()) {
     const sep = ref.indexOf(":");
@@ -288,6 +311,7 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
     const entry = ledger.entries[name];
     const recurrence = recurrenceSince(entry, createdByPattern.get(name) ?? []);
     const rates = patternRates(entry, allSessionRows, hitsByPattern.get(name) ?? [], cfg.promotion.observe_min_sessions, now);
+    const splitRecurrence = splitRates.get(ref);
     const [proposal, reason] = propose(entry, { uses, injected, fires, helpful, misfired, humanGood, humanBad }, recurrence, rates, lastUsed, now, retireCutoff, cfg);
     out.push({
       ref,
@@ -301,6 +325,9 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
       human_good: humanGood,
       human_bad: humanBad,
       recurrence_30d: recurrence,
+      ...(atype === "rule" && entry?.status === "promoted" && servedType(entry) === "rule"
+        ? { confirmed_delivery_since_revision: delivered.get(name) ?? null }
+        : {}),
       last_used: lastUsed,
       proposal,
       reason,
@@ -308,6 +335,7 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
       rate_baseline: rates.rate_baseline,
       rate_since_promotion: rates.rate_since_promotion,
       rate_since_revision: rates.rate_since_revision,
+      ...(splitRecurrence && { split_recurrence: splitRecurrence }),
     });
   }
   return { cards: out, diagnostics: { unresolved_critic_refs: unresolvedCriticRefs } };
@@ -322,15 +350,50 @@ export function scorecardDiagnostics(world: World, cfg: Config, opts: ScorecardO
   return buildScorecards(world, cfg, opts).diagnostics;
 }
 
-/** Reflections in the window created on or after the promotion day. With no
- * promoted_at the whole window counts: a reject bumps last_updated, and read as
- * the clock it zeroed the count while the snapshot kept the old one. */
-function recurrenceSince(entry: Ledger["entries"][string] | undefined, created: string[]): number {
+function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, now: Date): Map<string, { sessions: number }> {
+  const none = new Map<string, { sessions: number }>();
+  if (!world.rules_inject || !Object.values(ledger.entries).some((entry) => entry.status === "promoted" && servedType(entry) === "rule")) return none;
+  try {
+    const live = managedRuleRevisions(managedRuleText(world), ledger.entries);
+    if (live.size === 0) return none;
+    const sessionsByPattern = new Map<string, Set<string>>();
+    for (const raw of readRecords("openclaw_rule_deliveries", "strict").records) {
+      if (raw["world"] !== world.name) continue;
+      const event = OpenClawRuleDelivery.safeParse(raw);
+      const deliveredAt = event.success ? parseTs(event.data.ts) : null;
+      if (!event.success || deliveredAt === null) throw new StateReadError("invalid OpenClaw rule delivery receipt");
+      if (deliveredAt > now) continue;
+      for (const token of event.data.revisions) {
+        const pattern = token.slice(0, token.indexOf(":"));
+        const revision = live.get(pattern);
+        const acceptedAt = parseTs(revision?.acceptedAt);
+        if (revision?.token !== token || acceptedAt === null || deliveredAt < acceptedAt) continue;
+        const sessions = sessionsByPattern.get(pattern) ?? new Set<string>();
+        sessions.add(event.data.session_id);
+        sessionsByPattern.set(pattern, sessions);
+      }
+    }
+    return new Map([...sessionsByPattern].map(([pattern, sessions]) => [pattern, { sessions: sessions.size }]));
+  } catch (error) {
+    if (strict) throw new StateReadError(`the OpenClaw rule delivery evidence cannot be read (${reasonOf(error)})`);
+    return none;
+  }
+}
+
+/** Distinct recurring sessions in the window since the promotion day. Legacy
+ * reflections without a session ID remain individual observations. */
+function recurrenceSince(entry: Ledger["entries"][string] | undefined, hits: readonly { created: string; session_id: string | null }[]): number {
   if (entry === undefined) return 0;
-  if (parseTs(entry.promoted_at ?? null) === null) return created.length;
-  // By day, since `created` is date-only; counting the promotion day in full errs high.
-  const day = entry.promoted_at!.slice(0, 10);
-  return created.filter((c) => c >= day).length;
+  // A reject changes last_updated, not the start of the recurrence window.
+  const day = parseTs(entry.promoted_at ?? null) === null ? null : entry.promoted_at!.slice(0, 10);
+  const sessions = new Set<string>();
+  let legacy = 0;
+  for (const hit of hits) {
+    if (day !== null && hit.created < day) continue;
+    if (hit.session_id) sessions.add(hit.session_id);
+    else legacy++;
+  }
+  return sessions.size + legacy;
 }
 
 /** Reflected sessions since promotion before a measured refine or retire may
@@ -423,13 +486,15 @@ function propose(
   // for. Only growth past the last snapshot counts, and half the snapshot again
   // at least, so a steady rate does not refine once a week for ever.
   if (entry !== undefined && entry.status === "promoted" && uses + injected > 0) {
-    const snapRecurrence = entry.feedback?.recurrence_30d ?? 0;
-    const need = Math.max(cfg.promotion.threshold, Math.ceil(0.5 * snapRecurrence));
-    const snapDt = parseTs(entry.feedback?.snapshot_at ?? null);
-    const cooling = snapDt !== null && snapDt.getTime() > now.getTime() - REFINE_COOLDOWN_DAYS * 86_400_000;
-    if (!cooling && recurrence - snapRecurrence >= need) {
-      const span = entry.promoted_at ? "since promotion" : "in the last 30 days";
-      return ["refine", `served ${uses + injected} times, failure reflected ${recurrence} times ${span}`];
+    const snapRecurrence = entry.feedback === null ? 0 : entry.feedback.recurrence_30d;
+    if (snapRecurrence !== null) {
+      const need = Math.max(cfg.promotion.threshold, Math.ceil(0.5 * snapRecurrence));
+      const snapDt = parseTs(entry.feedback?.snapshot_at ?? null);
+      const cooling = snapDt !== null && snapDt.getTime() > now.getTime() - REFINE_COOLDOWN_DAYS * 86_400_000;
+      if (!cooling && recurrence - snapRecurrence >= need) {
+        const span = entry.promoted_at ? "since promotion" : "in the last 30 days";
+        return ["refine", `served ${uses + injected} times, failure reflected ${recurrence} times ${span}`];
+      }
     }
   }
 
@@ -621,14 +686,19 @@ export function rebuild(world: World, cfg: Config, opts: ScorecardOptions = {}):
  * `scorecards()` instead, live, every time. */
 export function load(world: World, cfg: Config): Scorecard[] {
   const path = paths.scorecardsFile(world.name);
-  const raw = fsx.readJsonOr<unknown>(path, null);
-  if (!Array.isArray(raw)) return [];
-  const out: Scorecard[] = [];
-  for (const item of raw) {
-    const parsed = validateScorecard(item);
-    if (parsed) out.push(parsed);
+  try {
+    const text = fsx.readTextIfPresent(path);
+    if (text === null) return [];
+    const raw: unknown = JSON.parse(text);
+    if (!Array.isArray(raw)) throw new Error("expected a scorecard list");
+    return raw.map((item, index) => {
+      const card = validateScorecard(item);
+      if (card === null) throw new Error(`invalid scorecard at index ${index}`);
+      return card;
+    });
+  } catch (error) {
+    throw new StateReadError(`the saved scorecards cannot be read (${reasonOf(error)})`);
   }
-  return out;
 }
 
 function parseRateWindow(v: unknown): RateWindow | null {
@@ -642,6 +712,12 @@ function validateScorecard(item: unknown): Scorecard | null {
   if (!item || typeof item !== "object") return null;
   const o = item as Record<string, unknown>;
   if (typeof o["ref"] !== "string" || typeof o["type"] !== "string" || typeof o["name"] !== "string") return null;
+  const recurrence = Scorecard.shape.recurrence_30d.safeParse(o["recurrence_30d"]);
+  if (!recurrence.success) throw new Error("invalid recurrence_30d");
+  const delivery = Scorecard.shape.confirmed_delivery_since_revision.safeParse(o["confirmed_delivery_since_revision"]);
+  if (!delivery.success) throw new Error("invalid confirmed_delivery_since_revision");
+  const split = Scorecard.shape.split_recurrence.safeParse(o["split_recurrence"]);
+  if (!split.success) throw new Error("invalid split_recurrence");
   return {
     ref: o["ref"],
     type: o["type"],
@@ -654,7 +730,8 @@ function validateScorecard(item: unknown): Scorecard | null {
     misfired: Number(o["misfired"] ?? 0),
     human_good: Number(o["human_good"] ?? 0),
     human_bad: Number(o["human_bad"] ?? 0),
-    recurrence_30d: Number(o["recurrence_30d"] ?? 0),
+    recurrence_30d: recurrence.data,
+    ...(delivery.data !== undefined && { confirmed_delivery_since_revision: delivery.data }),
     last_used: o["last_used"] ? String(o["last_used"]) : null,
     proposal: (o["proposal"] as Scorecard["proposal"]) ?? "keep",
     reason: o["reason"] ? String(o["reason"]) : "",
@@ -662,6 +739,7 @@ function validateScorecard(item: unknown): Scorecard | null {
     rate_baseline: parseRateWindow(o["rate_baseline"]),
     rate_since_promotion: parseRateWindow(o["rate_since_promotion"]),
     rate_since_revision: parseRateWindow(o["rate_since_revision"]),
+    ...(split.data !== undefined && { split_recurrence: split.data }),
   };
 }
 

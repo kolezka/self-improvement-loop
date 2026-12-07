@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AliasSemanticConfig, fsx, ledgerPath, paths, Scorecard, type Config, type Ledger, type UsageEvent, type World } from "@sil/core";
+import { AliasSemanticConfig, fsx, ledgerPath, paths, Scorecard, StateReadError, type Config, type Ledger, type UsageEvent, type World } from "@sil/core";
 import { closeState, readRecords } from "@sil/statedb";
 import { saveAliases, saveLedger, writeReflection } from "@sil/store";
 import { appendUsage, complaints, compactUsageEvents, INEFFECTIVE_MIN_SESSIONS, listHuman, load, rebuild, recordHuman, REFINE_COOLDOWN_DAYS, scorecardDiagnostics, scorecards } from "../src/index.ts";
@@ -624,6 +624,28 @@ describe("recurrence since promotion", () => {
     expect(cardOf().recurrence_30d).toBe(2);
   });
 
+  function duplicateSessionEvidence() {
+    row({ promoted_at: iso(daysAgo(10)) });
+    saveAliases("default", { "recurring-old-name": "recurring" });
+    for (const [id, session, pattern] of [
+      ["hit-1", "s1", "recurring"],
+      ["duplicate-hit-1", "s1", "recurring-old-name"],
+      ["hit-2", "s2", "recurring"],
+    ]) {
+      writeReflection("default", { id, created: iso(daysAgo(2)), session_id: session }, `Pattern: ${pattern}\n\n## Reusable lesson\nx\n`);
+    }
+    use();
+    return cardOf();
+  }
+
+  test("duplicate aliased reflections from one session count once", () => {
+    expect(duplicateSessionEvidence().recurrence_30d).toBe(2);
+  });
+
+  test("a repeated hit from the same session cannot trip the refine threshold", () => {
+    expect(duplicateSessionEvidence().proposal).toBe("keep");
+  });
+
   test("used and reflected past the threshold proposes refine", () => {
     row();
     use();
@@ -669,6 +691,35 @@ describe("recurrence since promotion", () => {
     const later = new Date(NOW.getTime() + 2 * 86_400_000);
     fsx.appendJsonl(paths.usageEventsFile(), { ts: iso(later), session_id: "s2", world: "default", kind: "rule", ref: "rule:recurring" });
     expect(cardOf(later).proposal).toBe("refine");
+  });
+
+  test("a saved legacy scorecard without recurrence loads as unknown, not observed zero", () => {
+    const w = world();
+    const legacy = { ref: "rule:legacy", type: "rule", name: "legacy" };
+    fsx.writeJson(paths.scorecardsFile(w.name), [legacy, { ...legacy, ref: "rule:observed", recurrence_30d: 0 }]);
+    expect(load(w, cfg(w)).map((card) => card.recurrence_30d)).toEqual([null, 0]);
+  });
+
+  test.each([
+    ["recurrence_30d", "0"],
+    ["confirmed_delivery_since_revision", { sessions: "1" }],
+  ])("a saved scorecard with malformed %s reports a read error", (field, malformed) => {
+    const w = world();
+    const positive = { ref: "rule:known", type: "rule", name: "known", recurrence_30d: 0, confirmed_delivery_since_revision: { sessions: 1 } };
+    fsx.writeJson(paths.scorecardsFile(w.name), [positive]);
+    expect(load(w, cfg(w))[0]).toMatchObject(positive);
+    fsx.writeJson(paths.scorecardsFile(w.name), [{ ...positive, [field]: malformed }]);
+    expect(() => load(w, cfg(w))).toThrow(StateReadError);
+  });
+
+  test("a saved legacy feedback snapshot cannot establish recurrence growth", () => {
+    const prior = { ref: "rule:recurring", type: "rule", name: "recurring" };
+    row({ promoted_at: iso(daysAgo(20)), feedback: Scorecard.parse(prior) });
+    use();
+    for (const d of [2, 3, 4]) reflect(d);
+    expect(cardOf().proposal).toBe("keep");
+    row({ promoted_at: iso(daysAgo(20)), feedback: Scorecard.parse({ ...prior, recurrence_30d: 0 }) });
+    expect(cardOf().proposal).toBe("refine");
   });
 
   test("scorecards on disk keep recurrence_30d and snapshot_at", () => {

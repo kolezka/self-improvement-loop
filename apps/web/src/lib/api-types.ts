@@ -72,6 +72,16 @@ export interface QueueDetail {
   transcript_reason: string | null;
 }
 
+export interface ProposalEvaluation {
+  kind: "refine" | "split";
+  parent: string;
+  children: string[];
+  examples: Array<{ id: string; session_id: string | null; parent: boolean; children: string[] }>;
+  overlaps: string[];
+  misses: string[];
+  recurring_sessions: number;
+}
+
 export interface ReviewDetail {
   world: string;
   pattern: string;
@@ -87,6 +97,8 @@ export interface ReviewDetail {
   reviewed_state: string;
   accept_blocked: string | null;
   live: boolean;
+  proposal_evaluation?: ProposalEvaluation;
+  escalation_proposal?: "refine" | "split";
 }
 
 export interface ReviseResult {

@@ -66,6 +66,23 @@ test("marks a trimmed rules block instead of publishing more than the budget", (
   expect(rules.length).toBeLessThan(4000);
 });
 
+test("the manifest omits a cut rule and changes identity when a complete rule changes", () => {
+  const rule = "- Check the relevant callers. <!--rule:check-callers-->";
+  const clipped = `- ${"x".repeat(4500)} <!--rule:clipped-->`;
+  writeRules(`${rule}\n${clipped}`);
+  writeFileSync(join(tmp, "promotions.json"), JSON.stringify({ version: 1, entries: {
+    "check-callers": { pattern: "check-callers", status: "promoted", artifact_type: "rule", promoted_at: "2026-10-01T00:00:00.000Z" },
+    clipped: { pattern: "clipped", status: "promoted", artifact_type: "rule", promoted_at: "2026-10-01T00:00:00.000Z" },
+  } }));
+  const first = openclaw.buildDeliveryCache(world) as { rules: string; rule_revisions?: string[] };
+  expect(first.rules).toEndWith("\n(rules trimmed by sil)");
+  expect(first.rule_revisions).toEqual([expect.stringMatching(/^check-callers:[0-9a-f]{64}$/)]);
+  writeRules(rule.replace("relevant", "affected"));
+  const next = openclaw.buildDeliveryCache(world) as { rule_revisions?: string[] };
+  expect(next.rule_revisions).toEqual([expect.stringMatching(/^check-callers:[0-9a-f]{64}$/)]);
+  expect(next.rule_revisions).not.toEqual(first.rule_revisions);
+});
+
 test("an unreadable lesson fails the write and keeps the last good cache", () => {
   lesson("good");
   const path = openclaw.writeDeliveryCache(world);

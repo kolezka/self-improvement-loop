@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { loadConfig, saveConfig } from "@sil/core";
-import { closeState, readRecords } from "@sil/statedb";
+import { loadConfig, saveConfig, RULE_START, RULE_END, StateReadError, type Scorecard } from "@sil/core";
+import { load as loadScorecards, rebuild } from "@sil/feedback";
+import { agentStoreFile, buildDeliveryCache } from "@sil/openclaw";
+import { invoke } from "@sil/ops";
+import { appendRecord, closeState, readRecords } from "@sil/statedb";
 import { listLessons, loadEntry, putLesson } from "@sil/store";
-import { agentStoreFile } from "@sil/openclaw";
 import { buildStore, sampleEvents } from "../../../packages/openclaw/test/fixtures/store.ts";
 import { run } from "../src/main.ts";
 
@@ -59,6 +61,49 @@ function writeSession(sessionId: string): void {
     "utf8",
   );
 }
+
+test("OpenClaw rule receipts count distinct sessions for the current revision without counting use", async () => {
+  expect(await run(["init"])).toBe(0);
+  const cfg = loadConfig();
+  const world = cfg.worlds[0]!;
+  const target = join(tmp, "managed");
+  mkdirSync(target);
+  world.target = target;
+  world.rules_inject = true;
+  saveConfig(cfg);
+  const pattern = "check-callers";
+  const oldAt = "2026-09-01T08:00:00.000Z";
+  const revisedAt = "2026-09-01T12:00:00.000Z";
+  const snapshot = (body: string, acceptedAt: string) => {
+    writeFileSync(join(target, world.layout.rules_file), `${RULE_START}\n- ${body} <!--rule:${pattern}-->\n${RULE_END}\n`);
+    writeFileSync(join(target, world.layout.ledger), JSON.stringify({ version: 1, entries: {
+      [pattern]: { pattern, status: "promoted", artifact_type: "rule", promoted_at: oldAt, revised_at: acceptedAt },
+    } }));
+    return buildDeliveryCache(world).rule_revisions![0]!;
+  };
+  const card = async () => {
+    const rows = await invoke("router.inventory", { world: world.name }) as { pattern: string; scorecard: Scorecard }[];
+    return rows.find((row) => row.pattern === pattern)!.scorecard;
+  };
+  const oldToken = snapshot("Read every caller.", oldAt);
+  expect((await card()).confirmed_delivery_since_revision).toBeNull();
+  const receipt = (session: string, token: string, at: string) => run([
+    "openclaw", "rule-delivered", "--world", world.name, "--session", session, "--revisions", token, "--at", at,
+  ]);
+  expect(await receipt("older-only", oldToken, oldAt)).toBe(0);
+  expect(await receipt("both", oldToken, oldAt)).toBe(0);
+  const newToken = snapshot("Read every affected caller.", revisedAt);
+  expect(await receipt("old-prompt-late-record", newToken, oldAt)).toBe(0);
+  expect(await receipt("both", newToken, revisedAt)).toBe(0);
+  expect(await receipt("both", newToken, revisedAt)).toBe(0);
+  expect(await card()).toMatchObject({
+    confirmed_delivery_since_revision: { sessions: 1 }, uses_30d: 0, injected_30d: 0,
+  });
+  rebuild(world, cfg);
+  expect(loadScorecards(world, cfg).find((row) => row.name === pattern)?.confirmed_delivery_since_revision).toEqual({ sessions: 1 });
+  appendRecord("openclaw_rule_deliveries", { world: world.name, session_id: "invalid", ts: revisedAt, revisions: false });
+  await expect(card()).rejects.toThrow(StateReadError);
+});
 
 describe("sil openclaw status", () => {
   test("reports a missing install instead of failing", async () => {

@@ -7,13 +7,15 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { loadConfig, saveConfig, worldNamed } from "@sil/core";
+import { ledgerPath, loadConfig, PromotionEntry, saveConfig, worldNamed, type Scorecard } from "@sil/core";
 import * as curriculum from "@sil/curriculum";
+import { appendUsage, load as loadScorecards, rebuild, recordReflectRun } from "@sil/feedback";
 import { DirLockTimeout } from "@sil/nudges";
+import { invoke } from "@sil/ops";
 import { agentStoreFile, scanStore, withSessionLock, writeDeliveryCache } from "@sil/openclaw";
 import type { ChatFn } from "@sil/providers";
 import * as review from "@sil/review";
-import { closeState, openState } from "@sil/statedb";
+import { closeState, openState, readRecords } from "@sil/statedb";
 import * as store from "@sil/store";
 import * as worker from "@sil/worker";
 import { createDeliveryReader } from "../apps/openclaw-plugin/src/delivery.ts";
@@ -149,6 +151,126 @@ describe("OpenClaw gateway: session to lesson to the next turn", () => {
     expect(turn.prependContext).toContain("Enumerate every callsite");
     expect(turn.lessonIds).toHaveLength(1);
   });
+});
+
+test("OpenClaw reflections reach inventory with distinct hits, measured no-hit sessions and independent Proposal", async () => {
+  const workspace = join(tmp, "openclaw", "workspace");
+  mkdirSync(workspace, { recursive: true });
+  const file = agentStoreFile(AGENT, process.env);
+  mkdirSync(dirname(file), { recursive: true });
+  const now = Date.now();
+  const day = 86_400_000;
+  const ago = (days: number) => new Date(now - days * day).toISOString();
+  const revisionDay = ago(1).slice(0, 10);
+  const revisedAt = `${revisionDay}T12:00:00.000Z`;
+  const beforeRevision = `${revisionDay}T08:00:00.000Z`;
+  const cfg = loadConfig();
+  cfg.promotion.observe_min_sessions = 2;
+  cfg.promotion.threshold = 3;
+  saveConfig(cfg);
+  const world = worldNamed(cfg, "default");
+  store.saveLedger(ledgerPath(world), { version: 1, entries: {
+    [PATTERN]: PromotionEntry.parse({ pattern: PATTERN, status: "promoted", artifact_type: "rule", promoted_at: ago(10), revised_at: revisedAt }),
+    "observed-zero": PromotionEntry.parse({ pattern: "observed-zero", status: "promoted", artifact_type: "rule", promoted_at: ago(10), revised_at: revisedAt }),
+  } });
+  const reflect = (id: string, session: string, at: string, pattern = PATTERN) => store.writeReflection(world.name, {
+    id, session_id: session, created: at.slice(0, 10), created_at: at,
+  }, `Pattern: ${pattern}\n\n## Reusable lesson\n${LESSON}\n`);
+  reflect("baseline-hit", "baseline-hit", ago(15));
+  recordReflectRun({ world: world.name, session_id: "baseline-no-hit", ts: ago(15), recorded: false, pattern: null });
+  reflect("pre-revision-hit", "pre-revision-hit", beforeRevision);
+  recordReflectRun({ world: world.name, session_id: "pre-revision-no-hit", ts: beforeRevision, recorded: false, pattern: null });
+  appendUsage({ world: world.name, session_id: "served", ts: ago(1), kind: "rule", ref: `rule:${PATTERN}`, detail: {} });
+
+  const sessions = ["oc-hit", "oc-no-hit"];
+  buildStore(file, sessions.map((id, index) => ({
+    id, key: `agent:${AGENT}:${id}`, events: [...workedSession(id, workspace), { type: "message", message: { role: "user", content: id } }],
+    updatedAt: now - 60_000 + index, endedAt: now - 59_000 + index,
+  })));
+  const queued = await scanStore(cfg, { agents: [AGENT], maxAgeHours: 24 });
+  expect(queued.map((row) => [row.session_id, row.status, row.world]).sort()).toEqual(sessions.map((id) => [id, "queued", world.name]));
+  const chat: ChatFn = (role, messages, options) => JSON.stringify(messages).includes("oc-no-hit")
+    ? Promise.resolve(JSON.stringify({ record: false })) : fakeChat(role, messages, options);
+  const summary = await worker.runOnce(cfg, { curriculum: false, chat });
+  expect(summary.failed).toEqual([]);
+  expect(summary.reflected.sort()).toEqual(sessions);
+  const completed = readRecords("reflect_runs", "strict").records.filter((row) => sessions.includes(String(row["session_id"])));
+  expect(completed.map((row) => [row["session_id"], row["recorded"]]).sort()).toEqual([["oc-hit", true], ["oc-no-hit", false]]);
+  store.saveAliases(world.name, { "alias-for-test": PATTERN });
+  reflect("duplicate-oc-hit", "oc-hit", new Date().toISOString(), "alias-for-test");
+
+  const inventory = await invoke("router.inventory", { world: world.name }) as { pattern: string; scorecard: Scorecard }[];
+  expect(inventory.find((row) => row.pattern === PATTERN)?.scorecard).toMatchObject({
+    recurrence_30d: 2,
+    rate_baseline: { hits: 1, sessions: 2, rate: 0.5 },
+    rate_since_promotion: { hits: 2, sessions: 4, rate: 0.5 },
+    rate_since_revision: { hits: 1, sessions: 2, rate: 0.5 },
+    confirmed_delivery_since_revision: null,
+    proposal: "keep",
+    reason: "no signal strong enough to change",
+  });
+  expect(inventory.find((row) => row.pattern === "observed-zero")?.scorecard).toMatchObject({
+    recurrence_30d: 0,
+    rate_since_revision: { hits: 0, sessions: 2, rate: 0 },
+    confirmed_delivery_since_revision: null,
+  });
+});
+
+test("accepted split inventory counts the union of child sessions without replacing parent history", async () => {
+  const cfg = loadConfig();
+  cfg.promotion.observe_min_sessions = 2;
+  saveConfig(cfg);
+  const world = worldNamed(cfg, "default");
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  const priorDay = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
+  const before = `${yesterday}T08:00:00.000Z`;
+  const accepted = `${yesterday}T12:00:00.000Z`;
+  const after = `${yesterday}T13:00:00.000Z`;
+  const children = [`${PATTERN}-first`, `${PATTERN}-second`];
+  const rows = Object.fromEntries(children.map((pattern) => [pattern, PromotionEntry.parse({
+    pattern, status: "promoted", artifact_type: "rule", promoted_at: accepted, revised_at: accepted,
+  })]));
+  const parent = PromotionEntry.parse({
+    pattern: PATTERN, status: "retired", artifact_type: "rule", promoted_at: `${priorDay}T08:00:00.000Z`,
+    last_updated: new Date().toISOString(),
+    proposal_evaluation: { kind: "split", parent: PATTERN, children, examples: [], overlaps: [], misses: [], recurring_sessions: 0 },
+  });
+  const saveParent = (extra: object) => store.saveLedger(ledgerPath(world), { version: 1, entries: {
+    ...rows, [PATTERN]: { ...parent, ...extra },
+  } });
+  const reflect = (id: string, session: string, at: string, pattern: string, inWorld = world.name) => store.writeReflection(inWorld, {
+    id, session_id: session, created: at.slice(0, 10), created_at: at,
+  }, `Pattern: ${pattern}\n\n## Reusable lesson\n${LESSON}\n`);
+  reflect("parent-history", "parent-history", before, PATTERN);
+  appendUsage({ world: world.name, session_id: "parent-history", ts: before, kind: "rule", ref: `rule:${PATTERN}`, detail: {} });
+  reflect("old-child", "old-child", before, children[0]!);
+  reflect("child-one", "hit-both", after, children[0]!);
+  reflect("child-two", "hit-both", after, children[1]!);
+  reflect("outside-world-hit", "outside-world-hit", after, children[0]!, "outside-world");
+  recordReflectRun({ world: world.name, session_id: "no-hit", ts: after, recorded: false, pattern: null });
+  recordReflectRun({ world: "outside-world", session_id: "outside-world-no-hit", ts: after, recorded: false, pattern: null });
+
+  saveParent({ split_accepted_at: accepted });
+  const inventory = () => invoke("router.inventory", { world: world.name }) as Promise<{ pattern: string; scorecard: Scorecard | null }[]>;
+  const card = (await inventory()).find((row) => row.pattern === PATTERN)?.scorecard;
+  expect(card).toMatchObject({ recurrence_30d: 1, split_recurrence: { sessions: 2, hits: 1, rate: 0.5 } });
+  const allRows = await inventory();
+  const group = { parent: PATTERN, sessions: 2, hits: 1, rate: 0.5 };
+  for (const child of children) {
+    const childRows = allRows.filter((row) => row.pattern === child);
+    expect(childRows).toHaveLength(1);
+    expect(childRows[0]?.scorecard).toMatchObject({
+      split_recurrence: group,
+      rate_since_promotion: child === children[0] ? { sessions: 4, hits: 2, rate: 0.5 } : { sessions: 4, hits: 1, rate: 0.25 },
+    });
+  }
+  expect(card?.split_recurrence).toEqual(group);
+  rebuild(world, cfg);
+  expect(loadScorecards(world, cfg).find((row) => row.name === PATTERN)?.split_recurrence).toEqual(group);
+  saveParent({ status: "promoted" });
+  const unaccepted = (await inventory()).find((row) => row.pattern === PATTERN)?.scorecard;
+  expect(unaccepted?.recurrence_30d).toBe(1);
+  expect(unaccepted).not.toHaveProperty("split_recurrence");
 });
 
 describe("OpenClaw gateway: a periodic scan during reflection", () => {

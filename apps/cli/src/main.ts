@@ -24,7 +24,7 @@ import { cmdLlmList, cmdLlmSetModel, cmdLlmUse } from "./commands/llm.ts";
 import { cmdLogs } from "./commands/logs.ts";
 import { cmdOps } from "./commands/ops.ts";
 import { cmdOpenclawEnqueue, cmdOpenclawInstall, cmdOpenclawScan, cmdOpenclawStatus, cmdOpenclawSync } from "./commands/openclaw.ts";
-import { cmdOpenclawDeliver, cmdOpenclawDelivered, cmdOpenclawUsage } from "./commands/openclaw.ts";
+import { cmdOpenclawDeliver, cmdOpenclawDelivered, cmdOpenclawRuleDelivered, cmdOpenclawUsage } from "./commands/openclaw.ts";
 import { cmdQueueRequeue } from "./commands/queue.ts";
 import { cmdReflect } from "./commands/reflect.ts";
 import { cmdReflectionsList, cmdReflectionsShow } from "./commands/reflections.ts";
@@ -88,9 +88,10 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .option("--interval-s <n>", "seconds between loop passes", intOption)
     .option("--world <name>")
     .option("--no-curriculum")
+    .option("--requests-only", "wait for the worker lock and execute queued operator requests")
     .action(
       wire((opts) => {
-        const { curriculum, ...rest } = opts as { curriculum?: boolean; once?: boolean; loop?: boolean; intervalS?: number; world?: string };
+        const { curriculum, ...rest } = opts as { curriculum?: boolean; once?: boolean; loop?: boolean; intervalS?: number; world?: string; requestsOnly?: boolean };
         return cmdWorker({ ...rest, noCurriculum: curriculum === false }, deps);
       }),
     );
@@ -355,6 +356,14 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .requiredOption("--session <id>")
     .requiredOption("--lessons <a,b>")
     .action(wire((opts) => cmdOpenclawDelivered(opts)));
+  openclaw
+    .command("rule-delivered")
+    .description("record the rule revisions supplied by an OpenClaw prompt hook")
+    .requiredOption("--world <name>")
+    .requiredOption("--session <id>")
+    .requiredOption("--revisions <a,b>")
+    .requiredOption("--at <timestamp>")
+    .action(wire((opts) => cmdOpenclawRuleDelivered(opts)));
   openclaw
     .command("usage")
     .description("record an OpenClaw skill read")

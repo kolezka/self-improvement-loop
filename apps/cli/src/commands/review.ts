@@ -79,6 +79,8 @@ export function cmdReviewAccept(pattern: string, opts: ReviewAcceptOptions, deps
   console.log(`${what} ${pattern} in world ${world.name}`);
   // The local merge stands; the remote half did not, and the human must see why.
   if (out.remote_error) process.stderr.write(`warning: ${out.remote_error}\n`);
+  if (out.link_error) process.stderr.write(`warning: link: ${out.link_error}\n`);
+  if (out.ready_tip_error) process.stderr.write(`warning: ${out.ready_tip_error}\n`);
   return 0;
 }
 
@@ -93,6 +95,7 @@ export function cmdReviewReject(pattern: string, opts: ReviewRejectOptions, deps
   const out = deps.review.reject(world, cfg, pattern, { reviewedState: opts.reviewedState });
   // Exit 0 either way, as accept does: the rejection stands locally. Only
   // origin lacks it, and that is the line the human must read.
+  if (out.ready_tip_error) process.stderr.write(`warning: ${out.ready_tip_error}\n`);
   if (out.remote_error) {
     process.stderr.write(`rejected ${pattern} locally in world ${world.name}; publish failed: ${out.remote_error}\n`);
     return 0;

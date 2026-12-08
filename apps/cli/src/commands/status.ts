@@ -7,7 +7,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { CONFIG_ERROR_RESULT_PREFIX, fsx, loadConfig, paths } from "@sil/core";
+import { CONFIG_ERROR_RESULT_PREFIX, fsx, loadConfig, paths, syncOn } from "@sil/core";
 import type { ProviderStatus } from "@sil/providers";
 import { listQueue, listReflectionHeads } from "@sil/store";
 import { defaultDeps, type Deps } from "../deps.ts";
@@ -43,6 +43,8 @@ interface WorldInfo {
   /** The probe's own error, or the unit discovery/read error when the unit
    * could not even be found. Present exactly when unit_path_reachable is. */
   unit_path_error?: string | null;
+  /** Synced worlds only: the one-line sync summary and its failures. */
+  sync?: { line: string; problems: string[] };
 }
 
 /** darwin runs launchd, everything else (linux, the CI/test default) runs
@@ -214,6 +216,15 @@ export async function cmdStatus(opts: StatusOptions, deps: Deps = defaultDeps): 
       info.unit_path_reachable = probe.reachable;
       info.unit_path_error = probe.error;
     }
+    if (syncOn(w)) {
+      try {
+        const report = deps.worker.syncReport(w);
+        info.sync = { line: deps.worker.syncLine(report), problems: deps.worker.syncProblems(report) };
+      } catch (e) {
+        const msg = `cannot read the sync state: ${(e as Error).message}`;
+        info.sync = { line: msg, problems: [msg] };
+      }
+    }
     worldsInfo.push(info);
   }
 
@@ -250,6 +261,7 @@ export async function cmdStatus(opts: StatusOptions, deps: Deps = defaultDeps): 
     if (info.config_error_pending > 0) {
       console.log(`  ${info.config_error_pending} pending entr${info.config_error_pending === 1 ? "y" : "ies"} held by a config error: ${info.config_error}`);
     }
+    if (info.sync) console.log(`  sync: ${info.sync.line}`);
   }
   return 0;
 }

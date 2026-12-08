@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cmdReviewReject } from "../src/commands/review.ts";
+import { cmdReviewAccept, cmdReviewReject } from "../src/commands/review.ts";
 import type { Deps } from "../src/deps.ts";
 import { run } from "../src/main.ts";
 
@@ -137,5 +137,29 @@ describe("sil review reject", () => {
     expect(seen).toEqual([digest]);
     expect(r.stderr).toBe("rejected some-pattern locally in world default; publish failed: merged locally, not pushed: network down\n");
     expect(out).toEqual([]);
+  });
+});
+
+describe("link and ready-tip failures after a decision", () => {
+  test("accept prints link_error and ready_tip_error, reject prints ready_tip_error", async () => {
+    expect(await run(["init"])).toBe(0);
+    const deps = {
+      review: {
+        accept: () => ({ status: "promoted", artifact_type: "skill", link_error: "skills dir not writable", ready_tip_error: "could not move refs/sil/ready-tip" }),
+        reject: (_w: unknown, _c: unknown, pattern: string) => ({ pattern, deleted: "b", sha: "s", rejected_at_count: 1, commit: "c", ready_tip_error: "could not move refs/sil/ready-tip" }),
+      },
+    } as unknown as Deps;
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      const accepted = await captureStderr(async () => cmdReviewAccept("p", { world: "default", reviewedState: "d" }, deps));
+      expect(accepted.code).toBe(0);
+      expect(accepted.stderr).toBe("warning: link: skills dir not writable\nwarning: could not move refs/sil/ready-tip\n");
+      const rejected = await captureStderr(async () => cmdReviewReject("p", { world: "default", reviewedState: "d" }, deps));
+      expect(rejected.code).toBe(0);
+      expect(rejected.stderr).toBe("warning: could not move refs/sil/ready-tip\n");
+    } finally {
+      console.log = origLog;
+    }
   });
 });

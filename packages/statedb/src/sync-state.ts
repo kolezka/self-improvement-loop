@@ -23,6 +23,20 @@ export interface SyncState {
   /** The last failure of each step, cleared only by that step's own success. */
   errors: SyncErrors;
   pull_error: string | null;
+  /** What the last pull that returned reported; null before the first one. */
+  last_pull_result: PullRecord | null;
+}
+
+/** The part of a default-branch pull result the operator reads later. */
+export interface PullRecord {
+  pulled: boolean;
+  from: string;
+  to: string;
+  reason: string | null;
+  note: string | null;
+  ready_error: string | null;
+  removed: string[];
+  kept: { pattern: string; link: string; reason: string }[];
 }
 
 export type SyncStep = "tree" | "export" | "push" | "fetch";
@@ -45,6 +59,7 @@ export function emptySyncState(): SyncState {
     remote_seen: null,
     errors: { tree: null, export: null, push: null, fetch: null },
     pull_error: null,
+    last_pull_result: null,
   };
 }
 
@@ -56,6 +71,38 @@ function counts(raw: unknown, label: string): Record<string, number> {
     out[k] = v as number;
   }
   return out;
+}
+
+const isText = (v: unknown): v is string => typeof v === "string";
+const isTextOrNull = (v: unknown): boolean => v === null || typeof v === "string";
+
+function pullRecord(raw: unknown, label: string): PullRecord {
+  const bad = (): StateReadError => new StateReadError(`${label}: last_pull_result is not a pull record`);
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw bad();
+  const r = raw as Record<string, unknown>;
+  if (typeof r["pulled"] !== "boolean" || !isText(r["from"]) || !isText(r["to"])) throw bad();
+  if (!isTextOrNull(r["reason"]) || !isTextOrNull(r["note"]) || !isTextOrNull(r["ready_error"])) throw bad();
+  const removed = r["removed"];
+  const kept = r["kept"];
+  if (!Array.isArray(removed) || !removed.every(isText) || !Array.isArray(kept)) throw bad();
+  for (const k of kept) {
+    if (k === null || typeof k !== "object" || Array.isArray(k)) throw bad();
+    const e = k as Record<string, unknown>;
+    if (!isText(e["pattern"]) || !isText(e["link"]) || !isText(e["reason"])) throw bad();
+  }
+  return {
+    pulled: r["pulled"],
+    from: r["from"],
+    to: r["to"],
+    reason: r["reason"] as string | null,
+    note: r["note"] as string | null,
+    ready_error: r["ready_error"] as string | null,
+    removed: [...removed],
+    kept: kept.map((k) => {
+      const e = k as Record<string, string>;
+      return { pattern: e["pattern"]!, link: e["link"]!, reason: e["reason"]! };
+    }),
+  };
 }
 
 /** The world's sync state; the empty state when none was written. A stored
@@ -82,6 +129,10 @@ export function readSyncState(world: string): SyncState {
     const v = (errors as Record<string, unknown>)[step];
     if (v !== null && typeof v !== "string") throw new StateReadError(`${label}: errors.${step} is not a string or null`);
     state.errors[step] = v;
+  }
+  // Absent in a state written before pulls were recorded: that is "none yet".
+  if (Object.hasOwn(raw, "last_pull_result") && raw["last_pull_result"] !== null) {
+    state.last_pull_result = pullRecord(raw["last_pull_result"], label);
   }
   return state;
 }

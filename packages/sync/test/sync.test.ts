@@ -1059,6 +1059,7 @@ describe("sync state", () => {
       remote_seen: null,
       errors: { tree: null, export: null, push: null, fetch: null },
       pull_error: null,
+      last_pull_result: null,
     });
     const s = { ...empty, last_push: "2026-12-08T10:00:00.000Z", exported: { usage_events: 4 } };
     writeSyncState(W, s);
@@ -1073,6 +1074,20 @@ describe("sync state", () => {
     saveDoc("sync_state", W, { last_export: null });
     expect(thrown(() => readSyncState(W))).toBeInstanceOf(StateReadError);
     saveDoc("sync_state", W, { ...empty, errors: { tree: null, export: 3, push: null, fetch: null } });
+    expect(thrown(() => readSyncState(W))).toBeInstanceOf(StateReadError);
+  });
+
+  test("the last pull result: absent reads as none, a valid one reads back, a malformed one throws", () => {
+    use(machine("laptop"));
+    const { last_pull_result: _, ...legacy } = emptySyncState();
+    saveDoc("sync_state", W, legacy);
+    expect(readSyncState(W).last_pull_result).toBeNull();
+    const pull = { pulled: false, from: "a", to: "b", reason: "dirty", note: null, ready_error: null, removed: [], kept: [{ pattern: "p", link: "/l", reason: "r" }] };
+    writeSyncState(W, { ...emptySyncState(), last_pull_result: pull });
+    expect(readSyncState(W).last_pull_result).toEqual(pull);
+    saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: { ...pull, kept: [{ pattern: "p" }] } });
+    expect(thrown(() => readSyncState(W))?.message).toContain("last_pull_result is not a pull record");
+    saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: "pulled" });
     expect(thrown(() => readSyncState(W))).toBeInstanceOf(StateReadError);
   });
 });

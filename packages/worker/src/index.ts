@@ -15,6 +15,7 @@ import {
   QueueEntry as QueueEntrySchema,
   SKIPPED_BELOW_MIN_TOOL_USES,
   StateReadError,
+  isSyncCurator,
   syncOn,
   worldForCwd,
   writeHookSnapshot,
@@ -33,6 +34,8 @@ import { run as curriculumRun } from "@sil/curriculum";
 import { pidAlive, withLock } from "@sil/core/worker-lock";
 export { Lock, withLock } from "@sil/core/worker-lock";
 import { exportNew } from "./outline.ts";
+import { syncPass, type SyncPassResult } from "./sync.ts";
+export { syncLine, syncPass, syncProblems, syncReport, type SyncPassOptions, type SyncPassResult, type SyncReport } from "./sync.ts";
 import { claimOperatorRequest, finishOperatorRequest, listOperatorRequests, relinquishRequestWake, type OperatorRequest } from "./requests.ts";
 export { cancelOperatorRequest, listOperatorRequests, LiveState, OperatorRequestId, submitOperatorRequest, wakeOperatorRequests, type OperatorRequest } from "./requests.ts";
 
@@ -42,7 +45,7 @@ export interface RunCounts { reflected: number; failed: number; skipped: number 
 /** `errors`: session id to the reason, for entries this pass moved to failed
  * because worker state of theirs could not be read (an unreadable
  * finalize-deferred.json). Absent when there were none. */
-export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string> }
+export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string>; sync?: Record<string, SyncPassResult> }
 export interface WorkerStatus { lock_held: boolean; lock_pid: number | null; pending: number; done: number; failed: number; last_run: string | null; last_summary: RunSummary | null; last_curriculum: Record<string, string>; world?: string }
 export interface RunOnceOptions { worldName?: string; reflect?: boolean; curriculum?: boolean; chat?: ChatFn; requestsOnly?: boolean }
 
@@ -365,6 +368,11 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
       const now = new Date();
       const worldByName = new Map(config.worlds.map((w) => [w.name, w]));
       await drain();
+      for (const world of worlds.filter(syncOn)) {
+        const result = await syncPass(world, config, now);
+        summary.sync = { ...summary.sync, [world.name]: result };
+        logSync(world.name, result);
+      }
       if (opts.reflect ?? true) {
         await reflectPending(config, worldByName, opts.worldName, now, opts.chat, summary, sessionWorlds, drain);
       }
@@ -696,7 +704,18 @@ async function reflectPending(
   }
 }
 
+/** Every failed step, and a pull that moved nothing, with all it reported. */
+function logSync(world: string, result: SyncPassResult): void {
+  for (const [step, error] of Object.entries(result.errors)) log({ action: `sync_${step}`, world, result: `failed: ${error}` });
+  const p = result.pull;
+  if (p !== null && (!p.pulled || p.note !== null || p.ready_error !== null || p.kept.length > 0)) {
+    log({ action: "sync_pull", world, result: p });
+  }
+}
+
 async function runCurriculumIfDue(world: World, cfg: Config, curriculumEnabled: boolean, now: Date, summary: RunSummary): Promise<void> {
+  // A non-curator of a synced world never stages; that is its role, not a failure.
+  if (syncOn(world) && !isSyncCurator(world)) return;
   const marker = join(paths.stateDir(), `last-curriculum-${world.name}`);
   if (!curriculumEnabled || !curriculumDue(marker, cfg.worker.curriculum_interval_minutes, now)) return;
   try {
@@ -797,11 +816,12 @@ function byWorld(covered: string[], summary: RunSummary, sessionWorlds: Map<stri
   for (const name of covered) {
     const own = (ids: string[]) => ids.filter((id) => sessionWorlds.get(id) === name);
     const curriculum = Object.hasOwn(summary.curriculum, name) ? { [name]: summary.curriculum[name] } : {};
+    const sync = summary.sync !== undefined && Object.hasOwn(summary.sync, name) ? { sync: { [name]: summary.sync[name]! } } : {};
     out[name] = {
       last_run: lastRun,
       last_summary: sampleSummary({
         reflected: own(summary.reflected), failed: own(summary.failed), skipped: own(summary.skipped),
-        curriculum, duration_s: summary.duration_s,
+        curriculum, duration_s: summary.duration_s, ...sync,
       }),
     };
   }

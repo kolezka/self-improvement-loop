@@ -444,6 +444,36 @@ describe("health.report", () => {
       restore();
     }
   });
+
+  test("carries the sync line of synced worlds only, and a read failure as a problem", async () => {
+    saveConfig(
+      Config.parse({
+        worlds: [
+          { name: "default", target: join(tmp, "t1"), remote: "push", sync: { enabled: true, machine_id: "laptop" } },
+          { name: "other", target: join(tmp, "t2"), repos: [join(tmp, "repo")] },
+        ],
+      }),
+    );
+    const report = (await invoke("health.report", {})) as { sync: Record<string, { line: string; problems: string[] }> };
+    expect(Object.keys(report.sync)).toEqual(["default"]);
+    expect(report.sync["default"]!.line).toContain("machine=laptop push=never pull=never never peers=0");
+    expect(report.sync["default"]!.problems).toEqual([]);
+
+    const restore = setDeps({
+      worker: {
+        ...deps.worker,
+        syncReport: () => {
+          throw new Error("state unreadable");
+        },
+      },
+    });
+    try {
+      const broken = (await invoke("health.report", {})) as { sync: Record<string, { line: string; problems: string[] }> };
+      expect(broken.sync["default"]!.problems).toEqual(["cannot read the sync state: state unreadable"]);
+    } finally {
+      restore();
+    }
+  });
 });
 
 describe("worker.status op", () => {

@@ -86,6 +86,24 @@ function failDeletes(stream: Stream, message: string): void {
   openState().run(`CREATE TRIGGER fail_${stream} BEFORE DELETE ON log_records WHEN old.stream = '${stream}' BEGIN SELECT RAISE(ABORT, '${message}'); END`);
 }
 
+/** Run `fn` and return how many log_records statements it prepared that return a body column. */
+function bodyReads(fn: () => unknown): number {
+  const db = openState();
+  const query = db.query.bind(db);
+  let reads = 0;
+  db.query = ((sql: string) => {
+    const statement = query(sql);
+    if (sql.includes("log_records") && statement.columnNames.includes("body")) reads += 1;
+    return statement;
+  }) as typeof db.query;
+  try {
+    fn();
+  } finally {
+    db.query = query;
+  }
+  return reads;
+}
+
 const thrown = (fn: () => unknown): Error => {
   try {
     fn();
@@ -261,5 +279,27 @@ describe("compactUsageEvents keeps unexported rows of synced worlds", () => {
     expect((error as Error).message).toContain("4 other rows were compacted");
     expect(idsOf("usage_events", "a")).toEqual(synced);
     expect(idsOf("usage_events", "b")).toHaveLength(1);
+  });
+});
+
+describe("retention reads row bodies only when a world syncs", () => {
+  test("trim without synced worlds deletes in SQL alone", () => {
+    append("nudge_fires", 10, fire("a"));
+    let deleted = 0;
+    expect(bodyReads(() => (deleted = trimStreams().nudge_fires))).toBe(0);
+    expect(deleted).toBe(5);
+  });
+
+  test("compaction without synced worlds deletes in SQL alone", () => {
+    append("usage_events", 5, oldUse("a"));
+    let deleted = 0;
+    expect(bodyReads(() => (deleted = compactUsageEvents(cfg([world("a", false)]), NOW)))).toBe(0);
+    expect(deleted).toBe(4);
+  });
+
+  test("with a synced world the bodies are read (positive control for the spy)", () => {
+    const ids = append("nudge_fires", 10, fire("a"));
+    exported("a", { nudge_fires: ids.at(-1)! });
+    expect(bodyReads(() => trimStreams(["a"]))).toBeGreaterThan(0);
   });
 });

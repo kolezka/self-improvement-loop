@@ -27,6 +27,7 @@ import {
   SkillPatchRecord,
   targetRoot,
   type World,
+  requireCurator,
 } from "@sil/core";
 import { artifacts, branchName, git } from "@sil/curriculum";
 import { loadLedger as loadLedgerFile, recordProposalEvent, saveLedger } from "@sil/store";
@@ -314,6 +315,7 @@ export interface StageSkillPatchResult {
 
 /** Validate a revised skill file and stage it as a skill-patch proposal. */
 export function stageSkillPatch(world: World, _cfg: Config, opts: StageSkillPatchOptions): StageSkillPatchResult {
+  requireCurator(world, "skill-patch stage");
   if (!opts.rationale.trim()) throw new ReviewError("a rationale is required");
   const repo = patchRepoPath(world);
   const pathProblem = targetPathProblem(world, opts.target);

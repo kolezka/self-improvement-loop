@@ -23,6 +23,7 @@ import {
   servedType,
   targetRoot,
   type World,
+  requireCurator,
 } from "@sil/core";
 import {
   branchName,
@@ -109,6 +110,7 @@ export async function refine(
   instruction?: string,
   opts: RefineOptions = {},
 ): Promise<RefineResult> {
+  requireCurator(world, "refine");
   return withWorkerLockAsync(() => refineInner(world, cfg, pattern, instruction, opts));
 }
 

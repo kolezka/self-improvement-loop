@@ -565,9 +565,16 @@ function pullBeforeDeciding(world: World, cfg: Config, action: string): void {
   } catch (e) {
     throw new ReviewError(`could not pull origin before ${action}: ${(e as Error).message}. Nothing was changed.`);
   }
-  if (!out.pulled && out.reason !== null) {
-    throw new ReviewError(`${action} needs the default branch level with origin: ${out.reason}. Reconcile it and retry; nothing was changed.`);
+  if (out.pulled || out.reason === null) return;
+  const repo = targetRoot(world);
+  if (out.to !== out.from && git.isAncestor(repo, out.to, out.from)) {
+    const branch = git.currentBranch(repo);
+    throw new ReviewError(
+      `${action} needs the default branch level with origin: ${out.reason}. Check the unpublished commits ` +
+        `(git -C ${repo} log ${out.to.slice(0, 12)}..${branch}), then run \`git -C ${repo} push origin ${branch}\` and retry; nothing was changed.`,
+    );
   }
+  throw new ReviewError(`${action} needs the default branch level with origin: ${out.reason}. Reconcile it and retry; nothing was changed.`);
 }
 
 function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: string): AcceptResult {
@@ -685,7 +692,7 @@ function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: 
   // second time and publish whatever it points at by then; `prepared` is the one
   // commit this function built out of the reviewed one.
   try {
-    git.fastForward(repo, defaultRef, prepared);
+    git.fastForward(repo, defaultRef, prepared, !syncOn(world));
   } catch (e) {
     throw new ReviewError(
       `${defaultRef} could not fast-forward to ${prepared.slice(0, 12)}: ${(e as Error).message}. ` +
@@ -911,10 +918,10 @@ function rejectInner(world: World, cfg: Config, pattern: string, opts: ReviewOpt
     return [rel];
   });
 
-  // Published before the branch goes: pr mode pushes the watermark commit
-  // under the branch's name. Unpublished, origin lacks it, and the next accept's
-  // publish refuses it as a commit outside the reviewed range.
-  const published = publish(world, snap, sha, "curriculum", false, true);
+  // Synced worlds only, before the branch goes: pr mode pushes the watermark
+  // commit under the branch's name. Unpublished, origin lacks it, and the next
+  // accept's publish refuses it as a commit outside the reviewed range.
+  const published = syncOn(world) ? publish(world, snap, sha, "curriculum", false, true) : {};
   git.git(repo, ["branch", "-q", "-D", snap.branch], { check: false });
   recordProposalEvent(world.name, pattern, "rejected");
   return {
@@ -952,7 +959,7 @@ export function commitOnDefault(
       git.git(tree, ["commit", "-q", "-m", message]);
       return git.git(tree, ["rev-parse", "HEAD"]);
     });
-    git.fastForward(repo, defaultRef, scratch);
+    git.fastForward(repo, defaultRef, scratch, !syncOn(world));
     return sha;
   } finally {
     git.git(repo, ["branch", "-q", "-D", scratch], { check: false });

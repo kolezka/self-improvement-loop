@@ -998,7 +998,7 @@ async function stageOne(
   // never blocks this pattern's own future re-routes.
   if (rerouteFrom !== null) recordProposalEvent(world.name, pattern, "rerouted");
 
-  if (autoMerge) autoMergeBranch(report, ctx.target, ctx.defaultRef, branch, pattern);
+  if (autoMerge) autoMergeBranch(world, report, ctx.target, ctx.defaultRef, branch, pattern);
 }
 
 async function judgeArtifact(
@@ -1105,7 +1105,7 @@ function saveAttempts(world: World, attempts: Attempts): void {
  * accepted 3 of 4 adversarial-but-lint-clean drafts, including one advising that
  * unverified incident numbers be published, for which it fabricated a supporting
  * source quote. */
-function autoMergeBranch(report: RunReport, target: string, defaultRef: string, branch: string, pattern: string): void {
+function autoMergeBranch(world: World, report: RunReport, target: string, defaultRef: string, branch: string, pattern: string): void {
   const current = git.currentBranch(target);
   if (current !== defaultRef) {
     report.gated_out[pattern] =
@@ -1113,7 +1113,7 @@ function autoMergeBranch(report: RunReport, target: string, defaultRef: string, 
     return;
   }
   try {
-    git.fastForward(target, defaultRef, branch);
+    git.fastForward(target, defaultRef, branch, !syncOn(world));
   } catch (e) {
     if (!(e instanceof GitError)) throw e;
     report.gated_out[pattern] = `staged on ${branch}; auto-merge failed: ${e.message}`;

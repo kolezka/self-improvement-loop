@@ -2,7 +2,7 @@
 // origin first, and reject publishes its watermark commit like accept.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths, ReviewError, type World } from "@sil/core";
 import { branchName, git, run, type RunOptions } from "@sil/curriculum";
@@ -282,5 +282,95 @@ describe("fast-forwards ignore the operator's merge options", () => {
     expect(git.head(repo).slice(0, 12)).toBe(rejected.commit);
     expect(g(repo, ["log", "-1", "--format=%s"])).toBe(`chore(curriculum): reject ${Q}`);
     expect(g(repo, ["status", "--porcelain"])).toBe("");
+  });
+});
+
+describe("every other staging and decision path is gated", () => {
+  const follower = () => {
+    const w = synced(false, "laptop");
+    claim(w, "desk", machineJson("desk", true, "2026-12-08T10:00:00Z"));
+    return w;
+  };
+  const msg = (action: string) => `${action} runs on the sync curator desk; this machine is laptop`;
+
+  test("refine, revise, register, skill-patch stage and repair-promoted-at --apply refuse on a non-curator", async () => {
+    const w = follower();
+    const repo = initTarget(w);
+    const head = git.head(repo);
+    await expect(review.refine(w, cfg(), P, "tighten it")).rejects.toThrow(msg("refine"));
+    await expect(review.revise(w, cfg(), P, "digest", "tighten it")).rejects.toThrow(msg("revise"));
+    expect(() => review.register(w, cfg(), "rule", P, join(env.tmp, "RULES.md"), "a note")).toThrow(msg("register"));
+    expect(() => review.stageSkillPatch(w, cfg(), { target: join(env.tmp, "SKILL.md"), revised: "x", rationale: "why" })).toThrow(msg("skill-patch stage"));
+    expect(() => review.repairPromotedAt(w, cfg(), { apply: true })).toThrow(msg("repair-promoted-at --apply"));
+    expect(git.head(repo)).toBe(head);
+  });
+
+  test("read-only forms stay open on a non-curator, and a sync-off world is not gated", () => {
+    const w = follower();
+    initTarget(w);
+    expect(review.repairPromotedAt(w, cfg(), { apply: false }).applied).toBe(false);
+
+    const off = makeWorld();
+    initTarget(off);
+    expect(review.repairPromotedAt(off, cfg(), { apply: true }).applied).toBe(false);
+  });
+});
+
+describe("scoped to synced worlds", () => {
+  test("a sync-off reject stays local even with remote push", async () => {
+    const world = makeWorld({ remote: "push" });
+    const origin = join(env.tmp, "origin.git");
+    mkdirSync(origin, { recursive: true });
+    g(origin, ["init", "-q", "--bare", "-b", "main"]);
+    const repo = initTarget(world);
+    g(repo, ["remote", "add", "origin", origin]);
+    g(repo, ["push", "-q", "origin", "main"]);
+    const before = originMain(origin);
+    await stage(world);
+
+    const out = review.reject(world, cfg(), P);
+    expect(out.pushed).toBeUndefined();
+    expect(out.remote_error).toBeUndefined();
+    expect(originMain(origin)).toBe(before);
+    expect(g(repo, ["log", "-1", "--format=%s"])).toBe(`chore(curriculum): reject ${P}`);
+  });
+
+  test("a curator whose main is ahead of origin refuses and names the push that fixes it", async () => {
+    const { world, repo } = curatorFixture();
+    await stage(world);
+    writeFileSync(join(repo, "local.txt"), "local only\n", "utf8");
+    g(repo, ["add", "--", "local.txt"]);
+    g(repo, ["commit", "-q", "-m", "chore: local only"]);
+    const head = git.head(repo);
+
+    expect(() => review.reject(world, cfg(), P)).toThrow(`run \`git -C ${repo} push origin main\` and retry`);
+    expect(git.head(repo)).toBe(head);
+  });
+
+  function postMergeHook(repo: string): string {
+    const marker = join(env.tmp, "post-merge-ran");
+    const hook = join(repo, ".git", "hooks", "post-merge");
+    mkdirSync(join(repo, ".git", "hooks"), { recursive: true });
+    writeFileSync(hook, `#!/bin/sh\necho ran >> '${marker}'\n`, { mode: 0o755 });
+    return marker;
+  }
+
+  test("a sync-off accept runs the operator's post-merge hook", async () => {
+    const world = makeWorld();
+    const repo = initTarget(world);
+    await stage(world);
+    const marker = postMergeHook(repo);
+
+    expect(review.accept(world, cfg(), P, review.detail(world, cfg(), P).reviewed_state).merged).toBe(true);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  test("a synced curator's accept does not run it", async () => {
+    const { world, repo } = curatorFixture();
+    await stage(world);
+    const marker = postMergeHook(repo);
+
+    expect(review.accept(world, cfg(), P, review.detail(world, cfg(), P).reviewed_state).merged).toBe(true);
+    expect(existsSync(marker)).toBe(false);
   });
 });

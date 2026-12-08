@@ -8,7 +8,7 @@
 // but would also silently drop any earlier revision. The ledger is never
 // touched; only the artifact commit moves.
 
-import { type Config, ReviewError, type ReviewDetail, targetRoot, type World } from "@sil/core";
+import { type Config, requireCurator, ReviewError, type ReviewDetail, targetRoot, type World } from "@sil/core";
 import { artifacts, draftCaps, git, lint, prompts, reflections, sameArtifact } from "@sil/curriculum";
 import * as providers from "@sil/providers";
 import type { ChatFn } from "@sil/providers";
@@ -47,6 +47,7 @@ export async function revise(
   instruction: string,
   opts: ReviseOptions = {},
 ): Promise<ReviseResult> {
+  requireCurator(world, "revise");
   const repo = targetRoot(world);
   const defaultRef = git.defaultBranch(repo);
   const snap = snapshot(world, repo, defaultRef, pattern);

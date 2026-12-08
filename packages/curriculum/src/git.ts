@@ -177,10 +177,11 @@ export function ensureRepo(path: string): string {
 
 /** Fast-forward the checked-out `branch` to `to` and nothing else. A global
  * `branch.<b>.mergeOptions=--squash` otherwise stages the change without moving
- * HEAD, and autostash or a hook would touch the operator's tree. */
-export function fastForward(repo: string, branch: string, to: string): void {
+ * HEAD, and autostash would touch the operator's tree. `hooks: false` also
+ * skips the operator's hooks, as a synced world's pull does. */
+export function fastForward(repo: string, branch: string, to: string, hooks: boolean): void {
   git(repo, [
-    "-c", "core.hooksPath=/dev/null",
+    ...(hooks ? [] : ["-c", "core.hooksPath=/dev/null"]),
     "-c", `branch.${branch}.mergeOptions=`,
     "-c", "merge.autoStash=false",
     "merge", "-q", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", to,

@@ -14,7 +14,7 @@
 // current promotion span whose content differs from the version before it.
 
 import { join } from "node:path";
-import { type Config, type Ledger, type PromotionEntry, servedType, targetRoot, type World } from "@sil/core";
+import { type Config, type Ledger, type PromotionEntry, requireCurator, servedType, targetRoot, type World } from "@sil/core";
 import { artifacts, git } from "@sil/curriculum";
 import { loadLedger as loadLedgerFile, parseLedger, saveLedger } from "@sil/store";
 import { commitOnDefault, withWorkerLock } from "./index.ts";
@@ -300,6 +300,7 @@ export interface RepairResult {
 export function repairPromotedAt(world: World, _cfg: Config, opts: RepairOptions = {}): RepairResult {
   const repo = targetRoot(world);
   if (!opts.apply) return { rows: computeRepair(ledgerHistory(world, repo)), applied: false, commit: null };
+  requireCurator(world, "repair-promoted-at --apply");
 
   return withWorkerLock(() => {
     const rows = computeRepair(ledgerHistory(world, repo));

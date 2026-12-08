@@ -3,7 +3,7 @@
 
 import { existsSync, lstatSync, readFileSync, realpathSync, type Stats, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type Config, fsx, isSlug, type PromotionEntry, ReviewError, targetRoot, type World } from "@sil/core";
+import { type Config, fsx, isSlug, type PromotionEntry, requireCurator, ReviewError, targetRoot, type World } from "@sil/core";
 import { artifacts, branchName, git, lintHook, reflectionHeads } from "@sil/curriculum";
 import { loadLedger as loadLedgerFile, saveLedger } from "@sil/store";
 import { commitOnDefault, requireLiveReady, withWorkerLock } from "./index.ts";
@@ -35,6 +35,7 @@ export function register(
   note: string,
   opts: RegisterOptions = {},
 ): RegisterResult {
+  if (!opts.dryRun) requireCurator(world, "register");
   // A caller that is not TypeScript (the CLI, a script) can pass any string.
   if (!(INLINE_TYPES as readonly string[]).includes(type)) {
     throw new ReviewError(`unknown --type ${JSON.stringify(type)}; expected one of ${INLINE_TYPES.join(", ")}`);

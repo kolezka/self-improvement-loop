@@ -980,3 +980,96 @@ describe("ready-branch bookkeeping comes after link reconciliation", () => {
     expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBeNull();
   });
 });
+
+describe("a ready-branch switch reconciles links", () => {
+  const Q = "read-failing-step-log";
+  const otherLink = (): string => join(env.root, "claude", "skills", Q);
+
+  /** main serves P and is ready on the follower; origin's new default trunk
+   * retires P and promotes Q, and the follower has been told to switch. */
+  function renamedWithLedgerChange(): { m: Machines; config: ReturnType<typeof makeCfg>; tip: string } {
+    const m = machines();
+    acceptSkill(m);
+    const config = makeCfg({ worlds: [m.world] });
+    expect(review.pullDefault(m.world, config).pulled).toBe(true);
+    expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
+
+    g(m.curator, ["checkout", "-q", "-b", "trunk"]);
+    g(m.curator, ["rm", "-q", "-r", `skills/${P}`]);
+    write(m.curator, `skills/${Q}/SKILL.md`, skillBody(Q));
+    write(m.curator, "promotions.json", ledger({ [P]: { status: "retired", artifact_type: "skill" }, [Q]: { status: "promoted", artifact_type: "skill" } }));
+    const tip = commitAll(m.curator, [`skills/${Q}`, "promotions.json"], `feat(skill): retire ${P}, promote ${Q}`);
+    g(m.curator, ["push", "-q", "origin", "trunk"]);
+    g(m.origin, ["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+
+    const refused = review.pullDefault(m.world, config);
+    expect(refused.reason).toBe(`origin's default branch changed from main to trunk; check out trunk in ${m.follower}`);
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBe("trunk");
+    g(m.follower, ["fetch", "-q", "origin"]);
+    return { m, config, tip };
+  }
+
+  test("following a rename at equal tips removes the old branch's retired link and links the new skill", () => {
+    const { m, config, tip } = renamedWithLedgerChange();
+    g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.reason).toBeNull();
+    expect(out.ready_error).toBeNull();
+    expect(out.pulled).toBe(false);
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
+    expect(git.readOriginHead(m.follower)).toBe("trunk");
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBeNull();
+  });
+
+  test("a fast-forward on the new branch still reconciles against the old ready branch", () => {
+    const { m, config, tip } = renamedWithLedgerChange();
+    write(m.curator, "note.txt", "later\n");
+    const later = commitAll(m.curator, ["note.txt"], "chore: later");
+    g(m.curator, ["push", "-q", "origin", "trunk"]);
+    g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.pulled).toBe(true);
+    expect(head(m.follower)).toBe(later);
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
+    expect(git.readOriginHead(m.follower)).toBe("trunk");
+  });
+
+  test("an old ready branch that no longer resolves is reported and the new branch is not marked ready", () => {
+    const { m, config, tip } = renamedWithLedgerChange();
+    g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
+    g(m.follower, ["branch", "-q", "-D", "main"]);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.pulled).toBe(false);
+    expect(out.reason).toContain("the last ready branch main does not resolve");
+    expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
+    expect(() => lstatSync(otherLink())).toThrow();
+    expect(git.readOriginHead(m.follower)).toBe("main");
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBe("trunk");
+  });
+
+  test("an unreadable ledger at the old ready tip is reported and the new branch is not marked ready", () => {
+    const { m, config, tip } = renamedWithLedgerChange();
+    g(m.follower, ["checkout", "-q", "main"]);
+    write(m.follower, "promotions.json", "{ not json");
+    commitAll(m.follower, ["promotions.json"], "chore: break the ledger");
+    g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.pulled).toBe(false);
+    expect(out.reason).toContain("is unreadable; not reconciling links");
+    expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
+    expect(git.readOriginHead(m.follower)).toBe("main");
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBe("trunk");
+  });
+});

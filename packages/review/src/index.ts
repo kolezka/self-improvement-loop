@@ -1566,7 +1566,7 @@ export interface PullResult {
   removed: string[];
   /** Links of such patterns left in place, with why. Never deleted. */
   kept: KeptLink[];
-  /** Why the branch could not be recorded as ready after HEAD moved, or null. */
+  /** Why the branch could not be recorded as ready after links were reconciled, or null. */
   ready_error: string | null;
 }
 
@@ -1819,12 +1819,29 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   pullRemoteOk(repo, url, ["fetch", "--refmap=", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", url, `+${want}:${pullRef}`]);
   const to = pullGitOk(repo, ["rev-parse", "--verify", `${pullRef}^{commit}`]);
   pullProbe?.(repo, "fetched");
-  if (to === from) return still(markReady(to));
-  if (!pullIsAncestor(repo, from, to)) {
+  // Links follow the ready branch, and a checkout alone moves none of them.
+  const switching = ready !== null && ready !== branch;
+  const level = to === from;
+  if (level && !switching) return still(markReady(to));
+  if (!level && !pullIsAncestor(repo, from, to)) {
     const ahead = pullIsAncestor(repo, to, from);
     return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
   }
-  const before = pullLedgerAt(world, repo, from);
+  let before: Ledger;
+  if (switching) {
+    // The links on disk were last reconciled at the old ready branch's tip. The
+    // new branch's own history may never have served what they point at.
+    const old = pullGit(repo, ["rev-parse", "--verify", "-q", `refs/heads/${ready}^{commit}`]);
+    if (old.code !== 0) return still(`the last ready branch ${ready} does not resolve in ${repo}, so links cannot be reconciled for the switch to ${branch}`, to);
+    try {
+      before = pullLedgerAt(world, repo, old.stdout.trim());
+    } catch (e) {
+      if (!(e instanceof ReviewError)) throw e;
+      return still(`cannot reconcile links for the switch from ${ready} to ${branch}: ${e.message}`, to);
+    }
+  } else {
+    before = pullLedgerAt(world, repo, from);
+  }
   const after = pullLedgerAt(world, repo, to);
 
   // Bound to what was checked. An operator git command between this recheck
@@ -1836,14 +1853,16 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   const dirtyNow = trackedChanges(repo);
   if (dirtyNow.length > 0) return still(`checkout changed while pulling: ${dirtyReason(dirtyNow)}`, to);
 
-  const merge = pullGit(repo, [
-    "-c", `branch.${branch}.mergeOptions=`,
-    "-c", "merge.autoStash=false",
-    "merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", "--no-stat", to,
-  ]);
-  if (merge.code !== 0) return still(`fast-forward refused: ${(merge.stderr || merge.stdout).trim() || `exited ${merge.code}`}`, to);
-  const now = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
-  if (now !== to) throw new GitError(`after merge --ff-only ${to}, HEAD is ${now}`);
+  if (!level) {
+    const merge = pullGit(repo, [
+      "-c", `branch.${branch}.mergeOptions=`,
+      "-c", "merge.autoStash=false",
+      "merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", "--no-stat", to,
+    ]);
+    if (merge.code !== 0) return still(`fast-forward refused: ${(merge.stderr || merge.stdout).trim() || `exited ${merge.code}`}`, to);
+    const now = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    if (now !== to) throw new GitError(`after merge --ff-only ${to}, HEAD is ${now}`);
+  }
 
   const root = targetRoot(world);
   const reaped: { pattern: string; link: string }[] = [];
@@ -1871,7 +1890,7 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   }
   // After reconciliation: a bookkeeping failure must not skip it, and the next
   // pull at equal tips would not run it again.
-  return { pulled: true, from, to, reason: null, links, removed: gone, kept, ready_error: markReady(to) };
+  return { pulled: !level, from, to, reason: null, links, removed: gone, kept, ready_error: markReady(to) };
 }
 
 export { requireCurator } from "@sil/core";

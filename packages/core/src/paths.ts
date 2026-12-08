@@ -116,6 +116,7 @@ export const logFile = (name: string): string => current().logFile(name);
 // --- data ---------------------------------------------------------------
 
 export const worldDir = (world: string): string => current().worldDir(world);
+export const syncDir = (world: string): string => join(worldDir(world), "sync");
 export const reflectionsDir = (world: string): string => join(worldDir(world), "reflections");
 export const aliasesFile = (world: string): string => join(worldDir(world), "aliases.json");
 export const scorecardsFile = (world: string): string => join(worldDir(world), "scorecards.json");

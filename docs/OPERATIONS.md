@@ -587,6 +587,10 @@ recorded the default branch as ready; otherwise (a dirty tree, another branch
 checked out, an unreachable origin) the config is left as it was and it exits
 1 with the reason. Fix that and run it again.
 
+A refused enable leaves the sync tree and a local, unpushed commit of this
+machine's `MACHINE.json` in place, with the config unchanged. That is
+expected: rerunning `sil sync enable` after fixing the reason reuses them.
+
 ### Later machines
 
 Clone the repo into the target path, then enable without `--curator`:

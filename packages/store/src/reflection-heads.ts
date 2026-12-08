@@ -102,7 +102,7 @@ function headsPass(world: string, extraDirs: ExtraDir[], mode: Mode): Reflection
       }
       if (peer) {
         // Peer evidence never enters the local index: read strictly, qualified, not stored.
-        const r = readReflectionInto(p, world, e.label(p), unreadable);
+        const r = readReflectionInto(p, world, e.label(p), unreadable, true);
         if (!r) continue;
         const { body: _body, lesson: _lesson, ...head } = r;
         heads.push(qualifyReflection({ ...head, mtime_ms: st.mtimeMs }, e.machine));

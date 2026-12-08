@@ -34,12 +34,14 @@ export function dirEntry(world: string, entry: ExtraDir): DirEntry {
 
 /** The files of one reflections dir. A local dir walks as before: strictly,
  * problems to `unreadable`, when `strictLocal`, else tolerantly. A peer's dir
- * (`machines/<id>/reflections`, both levels written by the peer) is always
- * walked strictly with every symlink refused and every problem, an unlistable
- * dir included, put in `unreadable` instead of thrown. */
+ * (`<syncDir>/machines/<id>/reflections`) is always walked strictly with every
+ * symlink refused, at any of those four levels too, and every problem, an
+ * unlistable dir included, put in `unreadable` instead of thrown. */
 export function* walkEntry(e: DirEntry, seen: Set<string>, unreadable: string[], strictLocal: boolean): Generator<{ path: string; real: string }> {
   if (e.machine !== null) {
-    for (const p of [dirname(e.dir), e.dir]) {
+    const machineDir = dirname(e.dir);
+    const machinesDir = dirname(machineDir);
+    for (const p of [dirname(machinesDir), machinesDir, machineDir, e.dir]) {
       let isLink: boolean;
       try {
         isLink = lstatSync(p).isSymbolicLink();
@@ -63,10 +65,10 @@ export function* walkEntry(e: DirEntry, seen: Set<string>, unreadable: string[],
 
 /** One reflection read strictly, a failure named in `unreadable` instead of
  * thrown. Tolerant readers use it for peers too: a peer file that fails is
- * skipped and reported, never reinterpreted. */
-export function readReflectionInto(p: string, world: string, label: string, unreadable: string[]): ReflectionT | null {
+ * skipped and reported, never reinterpreted. A peer's CRLF is read as LF. */
+export function readReflectionInto(p: string, world: string, label: string, unreadable: string[], peer: boolean): ReflectionT | null {
   try {
-    return readReflectionStrict(p, world, label);
+    return readReflectionStrict(p, world, label, peer);
   } catch (err) {
     if (!(err instanceof StateReadError)) throw err;
     unreadable.push(label);
@@ -80,7 +82,7 @@ export function logSkippedPeers(world: string, labels: string[]): void {
   const n = labels.length;
   logStateLineOnce(
     `peer_reflections\0${world}\0${labels.join("\0")}`,
-    `world ${JSON.stringify(world)}: ${n} peer ${n === 1 ? "reflection" : "reflections"} skipped, cannot be read or parsed: ${labels.join(", ")}`,
+    `world ${JSON.stringify(world)}: ${n} peer ${n === 1 ? "reflection" : "reflections"} skipped, cannot be read or parsed: ${labels.map((l) => JSON.stringify(l)).join(", ")}`,
   );
 }
 
@@ -203,7 +205,7 @@ export function parseReflection(path: string, world: string): ReflectionT | null
  * is not a reflection (no `Pattern:` line). A file that cannot be read, or a
  * reflection that does not make a valid record, raises StateReadError named
  * by `label`. */
-export function readReflectionStrict(path: string, world: string, label: string): ReflectionT | null {
+export function readReflectionStrict(path: string, world: string, label: string, normalizeCrlf = false): ReflectionT | null {
   let text: string | null;
   try {
     text = fsx.readTextIfPresent(path);
@@ -211,6 +213,9 @@ export function readReflectionStrict(path: string, world: string, label: string)
     throw new StateReadError(`reflection ${label} cannot be read (${fsx.errnoCode(err)})`);
   }
   if (text === null) return null;
+  // A peer's file comes through a git checkout, where core.autocrlf may have
+  // turned its LF into CRLF; the header delimiters only match LF.
+  if (normalizeCrlf) text = text.replace(/\r\n/g, "\n");
   const mtimeMs = (): number => {
     try {
       return statSync(path).mtimeMs;
@@ -334,7 +339,7 @@ export function scanReflections(world: string, extraDirs: ExtraDir[] = []): Refl
   for (const entry of [paths.reflectionsDir(world), ...extraDirs]) {
     const e = dirEntry(world, entry);
     for (const { path: p } of walkEntry(e, seen, unreadable, true)) {
-      const r = readReflectionInto(p, world, e.label(p), unreadable);
+      const r = readReflectionInto(p, world, e.label(p), unreadable, e.machine !== null);
       if (r && r.world === world) out.push(qualifyReflection(r, e.machine));
     }
   }
@@ -362,7 +367,7 @@ export function listReflections(world: string, extraDirs: ExtraDir[] = []): Refl
   for (const entry of [paths.reflectionsDir(world), ...extraDirs]) {
     const e = dirEntry(world, entry);
     for (const { path: p } of walkEntry(e, seen, skipped, false)) {
-      const r = e.machine === null ? parseReflection(p, world) : readReflectionInto(p, world, e.label(p), skipped);
+      const r = e.machine === null ? parseReflection(p, world) : readReflectionInto(p, world, e.label(p), skipped, true);
       if (r && r.world === world) out.push(qualifyReflection(r, e.machine));
     }
   }

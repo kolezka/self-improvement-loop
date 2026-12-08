@@ -6,7 +6,7 @@ import { type Dirent, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fsx, isSyncCurator, paths, StateReadError, type World } from "@sil/core";
 import type { Stream } from "@sil/statedb";
-import type { ExtraDir } from "./reflections.ts";
+import { dirEntry, type ExtraDir, readReflectionInto, walkEntry } from "./reflections.ts";
 
 export const SYNC_STREAMS: readonly Stream[] = ["usage_events", "nudge_fires", "critic", "human", "reflect_runs", "openclaw_rule_deliveries"];
 
@@ -52,6 +52,39 @@ function firstLink(machineDir: string, rels: string[], label: string): string | 
   return null;
 }
 
+/** The sync dir or its `machines` dir when either is a symlink ("." or
+ * "machines"), else null. A missing one is no tree. */
+function syncRootLink(world: string): "." | "machines" | null {
+  for (const rel of [".", "machines"] as const) {
+    const p = rel === "." ? paths.syncDir(world) : join(paths.syncDir(world), rel);
+    let isLink: boolean;
+    try {
+      isLink = lstatSync(p).isSymbolicLink();
+    } catch (err) {
+      if (fsx.errnoCode(err) === "ENOENT") return null;
+      throw new StateReadError(`the sync dir of world ${JSON.stringify(world)} cannot be read (${fsx.errnoCode(err)})`);
+    }
+    if (isLink) return rel;
+  }
+  return null;
+}
+
+/** Labels of the peer reflection files and dirs a tolerant read of the world
+ * skips: symlinks, unreadable entries and malformed files. A linked sync root
+ * is one problem; nothing under it is listed. */
+export function peerReflectionProblems(world: string, self: string): string[] {
+  const root = syncRootLink(world);
+  if (root === ".") return [`the sync dir of world ${JSON.stringify(world)}`];
+  if (root === "machines") return [`the sync machines dir of world ${JSON.stringify(world)}`];
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  for (const peer of peerReflectionDirs(world, self)) {
+    const e = dirEntry(world, peer);
+    for (const { path: p } of walkEntry(e, seen, problems, true)) readReflectionInto(p, world, e.label(p), problems, true);
+  }
+  return problems;
+}
+
 export function peerReflectionDirs(world: string, self: string): { dir: string; machine: string }[] {
   return peerMachines(world, self).map((machine) => ({ dir: join(paths.syncDir(world), "machines", machine, "reflections"), machine }));
 }
@@ -68,7 +101,9 @@ export function evidenceDirs(world: World, extra: ExtraDir[] = []): ExtraDir[] {
 
 export interface PeerEvents {
   records: Record<string, unknown>[];
-  /** `file` is relative to the machine dir; `line` 0 means the path itself (a symlink or not a file). */
+  /** `file` is relative to the machine dir; `line` 0 means the path itself (a
+   * symlink or not a file). A linked sync root has `machine` "" and `file`
+   * "." (the sync dir) or "machines". */
   bad: { machine: string; file: string; line: number }[];
 }
 
@@ -92,7 +127,9 @@ export function readPeerEvents(world: string, stream: Stream, self: string, mode
   const records: Record<string, unknown>[] = [];
   const bad: PeerEvents["bad"] = [];
   const seen = new Set<string>();
-  for (const machine of peerMachines(world, self)) {
+  const root = syncRootLink(world);
+  if (root !== null) bad.push({ machine: "", file: root, line: 0 });
+  for (const machine of root === null ? peerMachines(world, self) : []) {
     const machineDir = join(paths.syncDir(world), "machines", machine);
     const dir = join(machineDir, "events", stream);
     const label = `the ${stream} batches of machine ${JSON.stringify(machine)} in world ${JSON.stringify(world)}`;

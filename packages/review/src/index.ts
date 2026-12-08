@@ -30,6 +30,7 @@ import {
   type ReviewDiff,
   type ReviewItem,
   ReviewError,
+  redactRemote,
   type RouterRow,
   ruleTag,
   StateReadError,
@@ -1613,61 +1614,6 @@ function pullGit(repo: string, args: string[], network = false, url = ""): git.G
   return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString(), signal, elapsedMs, timedOut: false };
 }
 
-/** Percent decoding the way git reads a URL: a valid %XX becomes its byte,
- * a malformed escape and `%00` stay as written. */
-function gitUrlDecode(v: string): string {
-  const bytes: number[] = [];
-  const raw = new TextEncoder().encode(v);
-  for (let i = 0; i < raw.length; i++) {
-    const hex = raw[i] === 0x25 ? String.fromCharCode(raw[i + 1] ?? 0, raw[i + 2] ?? 0) : "";
-    if (/^[0-9a-f]{2}$/i.test(hex) && hex !== "00") {
-      bytes.push(Number.parseInt(hex, 16));
-      i += 2;
-    } else {
-      bytes.push(raw[i]!);
-    }
-  }
-  // ignoreBOM keeps a leading BOM: dropped, the value would no longer match what git prints.
-  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(bytes));
-}
-
-/** Too short or pure URL punctuation: masking it by value would shred the
- * text, including the `scheme://` that the userinfo mask depends on. */
-function maskable(v: string): boolean {
-  return v.length >= 3 && !/^[:/?#[\]@!$&'()*+,;=._~%-]+$/.test(v);
-}
-
-/** The values of a remote URL to mask wherever they appear: the password,
- * and for http(s) the user name too, where a token is commonly put. An ssh
- * or scp-like user name (`git`) is not a secret and is never masked. Each
- * raw and decoded, longest first. */
-function urlSecrets(url: string): string[] {
-  const m = /^([a-z][a-z0-9+.-]*):\/\/([^/@]*)@/i.exec(url);
-  if (!m) return [];
-  const info = m[2]!;
-  const cut = info.indexOf(":");
-  const values = cut === -1 ? [] : [info.slice(cut + 1)];
-  if (/^https?$/i.test(m[1]!)) values.push(cut === -1 ? info : info.slice(0, cut));
-  const out = new Set<string>();
-  for (const v of values) for (const form of [v, gitUrlDecode(v)]) if (maskable(form)) out.add(form);
-  return [...out].sort((a, b) => b.length - a.length);
-}
-
-function maskRemote(text: string, url: string): string {
-  let out = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1***@");
-  for (const secret of urlSecrets(url)) out = out.split(secret).join("***");
-  return out;
-}
-
-/** For text git or the remote wrote, never for words written here: any
- * `scheme://userinfo@` is masked first, then the secrets of `url` by value,
- * then `url` is named `origin`. */
-export function redactRemote(text: string, url = ""): string {
-  let out = maskRemote(text, url);
-  if (url) for (const form of new Set([url, maskRemote(url, url)])) out = out.split(form).join("origin");
-  return out;
-}
-
 /** The command as shown in an error: the URL argument, the one after `--`,
  * is named `origin`. The rest is written here and left alone, so a user
  * called `git` cannot mask `git` and a URL spelled `HEAD` cannot rename HEAD. */
@@ -1911,7 +1857,9 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   // Where links were last reconciled. Not HEAD after the operator's own
   // fast-forward, or after an accept whose link step failed.
   const tip = git.readReadyTip(repo);
-  if (level && !switching && (tip === null || tip === to)) return still(markReady(to, true));
+  // No recorded tip (a fresh clone, or a checkout from before the tip was
+  // recorded) is never level with anything: it gets the full pass below.
+  if (level && !switching && tip === to) return still(markReady(to, true));
   if (!level && !pullIsAncestor(repo, from, to)) {
     const ahead = pullIsAncestor(repo, to, from);
     return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
@@ -1919,12 +1867,13 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   const after = pullLedgerAt(world, repo, to);
   // The new branch's own history may never have served what the links point
   // at, so a switch diffs from the recorded tip too. The old branch tip stands
-  // in only for a checkout from before the tip was recorded.
+  // in only for a checkout from before the tip was recorded. Without a tip and
+  // without a switch there is nothing to diff from: the scan below checks every
+  // link against what HEAD serves.
   let base = tip;
   /** Why there is no ledger to diff from, when there is none. */
   let fallback: string | null = null;
-  if (base === null && !switching) base = from;
-  if (base === null) {
+  if (base === null && switching) {
     const old = pullGit(repo, ["rev-parse", "--verify", "-q", `refs/heads/${ready}^{commit}`]);
     if (old.code === 0) base = old.stdout.trim();
     else fallback = `no record of where links were last reconciled: no ${git.READY_TIP_REF}, and branch ${ready} is gone`;
@@ -2009,3 +1958,6 @@ export function pullDefault(world: World, cfg: Config): PullResult {
 
 export { requireCurator } from "@sil/core";
 export { INLINE_TYPES, type InlineType, register, type RegisterOptions, type RegisterResult } from "./register.ts";
+
+// Kept on this module's surface for its existing callers; the code lives in core.
+export { redactRemote };

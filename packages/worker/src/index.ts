@@ -35,7 +35,19 @@ import { pidAlive, withLock } from "@sil/core/worker-lock";
 export { Lock, withLock } from "@sil/core/worker-lock";
 import { exportNew } from "./outline.ts";
 import { syncPass, type SyncPassResult } from "./sync.ts";
-export { syncLine, syncPass, syncProblems, syncReport, type SyncPassOptions, type SyncPassResult, type SyncReport } from "./sync.ts";
+export {
+  type PeerReport,
+  type PullOutcome,
+  pullOutcome,
+  syncLine,
+  syncPass,
+  syncProblems,
+  syncReport,
+  type SyncPassOptions,
+  type SyncPassResult,
+  type SyncReport,
+  type SyncReportOptions,
+} from "./sync.ts";
 import { claimOperatorRequest, finishOperatorRequest, listOperatorRequests, relinquishRequestWake, type OperatorRequest } from "./requests.ts";
 export { cancelOperatorRequest, listOperatorRequests, LiveState, OperatorRequestId, submitOperatorRequest, wakeOperatorRequests, type OperatorRequest } from "./requests.ts";
 
@@ -342,13 +354,19 @@ async function runRequestsOnly(worlds: World[], cfg: Config, chat?: ChatFn): Pro
   }
 }
 
+/** Without `cfg`, the config is read under the lock, on every call: a
+ * long-running loop must see a sync disable or a curator change made since its
+ * last tick. */
 export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<RunSummary> {
-  const config = cfg ?? loadConfig();
   const started = Date.now();
   const summary: RunSummary = { reflected: [], failed: [], skipped: [], curriculum: {}, duration_s: 0 };
   const sessionWorlds = new Map<string, string>();
-  const worlds = config.worlds.filter((w) => opts.worldName === undefined || w.name === opts.worldName);
+  const select = (c: Config): World[] => c.worlds.filter((w) => opts.worldName === undefined || w.name === opts.worldName);
+  let config: Config;
+  let worlds: World[];
   if (opts.requestsOnly) {
+    config = cfg ?? loadConfig();
+    worlds = select(config);
     await runRequestsOnly(worlds, config, opts.chat);
     summary.duration_s = (Date.now() - started) / 1000;
     return summary;
@@ -364,6 +382,8 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
 
   try {
     await withLock(async () => {
+      config = cfg ?? loadConfig();
+      worlds = select(config);
       writeHookSnapshot(config);
       const now = new Date();
       const worldByName = new Map(config.worlds.map((w) => [w.name, w]));
@@ -888,9 +908,19 @@ export function status(world?: string): WorkerStatus {
   };
 }
 
-export async function loop(cfg: Config, intervalS: number): Promise<never> {
-  for (;;) {
-    await runOnce(cfg);
+export interface LoopOptions {
+  /** Stop after this many ticks. For tests; the CLI loop runs forever. */
+  maxTicks?: number;
+  /** Called after each tick with its summary. For tests. */
+  afterTick?: (summary: RunSummary, tick: number) => Promise<void> | void;
+}
+
+/** Runs a tick every `intervalS`. Without `cfg` each tick reads the config anew under the lock. */
+export async function loop(cfg: Config | undefined, intervalS: number, opts: LoopOptions = {}): Promise<void> {
+  for (let tick = 0; opts.maxTicks === undefined || tick < opts.maxTicks; tick++) {
+    const summary = await runOnce(cfg);
+    await opts.afterTick?.(summary, tick);
+    if (opts.maxTicks !== undefined && tick + 1 >= opts.maxTicks) return;
     await sleep(intervalS * 1000);
   }
 }

@@ -3,6 +3,7 @@
 // The caller holds the worker lock: the pull writes the operator's checkout.
 
 import { type Config, isSyncCurator, type World } from "@sil/core";
+import { peerReflectionProblems, readPeerEvents, SYNC_STREAMS } from "@sil/store";
 import {
   ensureDataTree,
   exportNew,
@@ -33,6 +34,25 @@ export interface SyncPassResult {
   /** Steps that failed, with the message. Later steps ran anyway. */
   errors: Partial<Record<SyncPassStep, string>>;
   pull: PullRecord | null;
+  /** How the default-branch pull ended; null when it did not run. */
+  pull_outcome: PullOutcome | null;
+  /** Why the pull is blocked or incomplete, else null. */
+  pull_detail: string | null;
+}
+
+/** ok: moved, or level with origin and fully reconciled. blocked: nothing
+ * moved for a reason, readiness could not be recorded, or the pull threw.
+ * incomplete: it moved or was level, but links were not fully reconciled. */
+export type PullOutcome = "ok" | "blocked" | "incomplete";
+
+export function pullOutcome(pull: PullRecord | null, error: string | null): { outcome: PullOutcome; detail: string | null } | null {
+  if (error !== null) return { outcome: "blocked", detail: error };
+  if (pull === null) return null;
+  if (pull.ready_error !== null) return { outcome: "blocked", detail: `not recorded as ready: ${pull.ready_error}` };
+  if (!pull.pulled && pull.reason !== null) return { outcome: "blocked", detail: pull.reason };
+  if (pull.note !== null) return { outcome: "incomplete", detail: pull.note };
+  if (pull.kept.length > 0) return { outcome: "incomplete", detail: `kept ${pull.kept.length} link(s): ${pull.kept.map((k) => `${k.link} (${k.reason})`).join("; ")}` };
+  return { outcome: "ok", detail: null };
 }
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -41,7 +61,7 @@ const message = (e: unknown): string => (e instanceof Error ? e.message : String
  * then the default-branch pull. Each step's failure is recorded (sync state
  * errors, `pull_error`) and returned; it never stops the steps after it. */
 export async function syncPass(world: World, cfg: Config, now: Date, opts: SyncPassOptions = {}): Promise<SyncPassResult> {
-  const out: SyncPassResult = { done: {}, errors: {}, pull: null };
+  const out: SyncPassResult = { done: {}, errors: {}, pull: null, pull_outcome: null, pull_detail: null };
   const step = (name: SyncPassStep, fn: () => string): void => {
     try {
       out.done[name] = fn();
@@ -89,6 +109,9 @@ export async function syncPass(world: World, cfg: Config, now: Date, opts: SyncP
   } else {
     out.errors.pull = pullError!;
   }
+  const outcome = pullOutcome(out.pull, pullError);
+  out.pull_outcome = outcome?.outcome ?? null;
+  out.pull_detail = outcome?.detail ?? null;
   try {
     const s = readSyncState(world.name);
     writeSyncState(
@@ -112,19 +135,37 @@ export interface SyncReport {
   last_pull: string | null;
   exported: Record<string, number>;
   worldless: Record<string, number>;
-  quarantined: Record<string, number>;
+  /** Local lines quarantined at export: they never became rows, so they were not exported. */
+  local_export_quarantined: Record<string, number>;
   errors: SyncState["errors"];
   pull_error: string | null;
   last_pull_result: PullRecord | null;
+  pull_outcome: PullOutcome | null;
+  pull_detail: string | null;
   /** Every other machine in the sync tree as last fetched. */
-  peers: PeerClaim[];
+  peers: PeerReport[];
+  /** Peer reflections a read of this world skips; only with `evidence`. */
+  peer_reflection_problems?: string[];
+}
+
+export interface PeerReport extends PeerClaim {
+  /** This world's peer event lines, read and malformed, per stream; only with `evidence`. */
+  events?: Record<string, { readable: number; bad: number }>;
+}
+
+export interface SyncReportOptions {
+  /** Read every peer's events and reflections. Reads the whole peer tree, so
+   * only `sil sync status` asks for it; the status line and the console do not. */
+  evidence?: boolean;
 }
 
 /** The world's sync state and peers. A state or tree that cannot be read throws. */
-export function syncReport(world: World): SyncReport {
+export function syncReport(world: World, opts: SyncReportOptions = {}): SyncReport {
   const s = readSyncState(world.name);
   const self = world.sync?.machine_id ?? null;
-  return {
+  const outcome = pullOutcome(s.last_pull_result, s.pull_error);
+  const peers: PeerReport[] = readMachineClaims(world).filter((p) => p.id !== self);
+  const report: SyncReport = {
     world: world.name,
     machine_id: self,
     curator: isSyncCurator(world),
@@ -134,12 +175,26 @@ export function syncReport(world: World): SyncReport {
     last_pull: s.last_pull,
     exported: s.exported,
     worldless: s.worldless,
-    quarantined: s.quarantined,
+    local_export_quarantined: s.quarantined,
     errors: s.errors,
     pull_error: s.pull_error,
     last_pull_result: s.last_pull_result,
-    peers: readMachineClaims(world).filter((p) => p.id !== self),
+    pull_outcome: outcome?.outcome ?? null,
+    pull_detail: outcome?.detail ?? null,
+    peers,
   };
+  if (opts.evidence && self !== null) {
+    for (const peer of peers) peer.events = {};
+    for (const stream of SYNC_STREAMS) {
+      const read = readPeerEvents(world.name, stream, self, "tolerant");
+      for (const peer of peers) {
+        const bad = read.bad.filter((b) => b.machine === peer.id).length;
+        peer.events![stream] = { readable: Object.hasOwn(read.by_machine, peer.id) ? read.by_machine[peer.id]! : 0, bad };
+      }
+    }
+    report.peer_reflection_problems = peerReflectionProblems(world.name, self);
+  }
+  return report;
 }
 
 const total = (m: Record<string, number>): number => Object.values(m).reduce((a, b) => a + b, 0);
@@ -147,24 +202,22 @@ const total = (m: Record<string, number>): number => Object.values(m).reduce((a,
 /** The failures a report carries, as "step: message" strings. */
 export function syncProblems(r: SyncReport): string[] {
   const out = Object.entries(r.errors).flatMap(([step, err]) => (err ? [`${step}: ${err}`] : []));
-  if (r.pull_error) out.push(`pull: ${r.pull_error}`);
-  const p = r.last_pull_result;
-  if (p?.ready_error) out.push(`ready: ${p.ready_error}`);
+  if (r.pull_outcome === "blocked" || r.pull_outcome === "incomplete") out.push(`pull ${r.pull_outcome}: ${r.pull_detail}`);
   return out;
 }
 
 /** One line per synced world, for `sil status` and the console. */
 export function syncLine(r: SyncReport): string {
   const p = r.last_pull_result;
-  const pull = p === null ? "never" : p.pulled ? "pulled" : p.reason === null ? "up to date" : `not pulled (${p.reason})`;
+  const pull = r.pull_outcome === null ? "never" : r.pull_outcome !== "ok" ? r.pull_outcome : p?.pulled ? "pulled" : "up to date";
   const parts = [
     `machine=${r.machine_id ?? "?"}${r.curator ? " (curator)" : ""}`,
     `push=${r.last_push ?? "never"}`,
     `pull=${r.last_pull ?? "never"} ${pull}`,
     `peers=${r.peers.length}`,
   ];
-  const quarantined = total(r.quarantined);
-  if (quarantined > 0) parts.push(`quarantined=${quarantined}`);
+  const quarantined = total(r.local_export_quarantined);
+  if (quarantined > 0) parts.push(`local_export_quarantined=${quarantined}`);
   const problems = syncProblems(r);
   if (problems.length > 0) parts.push(`errors: ${problems.join("; ")}`);
   return parts.join(" ");

@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config, LlmConfig, loadLlm, paths, QueueEntry, saveConfig, saveLlm, type World } from "@sil/core";
+import { closeState, emptySyncState, type PullRecord, writeSyncState } from "@sil/statedb";
 import { setQueueCleared, writeEntry, type Bucket } from "@sil/store";
 import { deps, invoke, setDeps, type Deps } from "../src/index.ts";
 
@@ -472,6 +473,28 @@ describe("health.report", () => {
       expect(broken.sync["default"]!.problems).toEqual(["cannot read the sync state: state unreadable"]);
     } finally {
       restore();
+    }
+  });
+
+  test("a blocked or incomplete pull is a problem with its reason; an ok one is not", async () => {
+    saveConfig(Config.parse({ worlds: [{ name: "default", target: join(tmp, "t1"), remote: "push", sync: { enabled: true, machine_id: "laptop" } }] }));
+    const base: PullRecord = { pulled: false, from: "a", to: "a", reason: null, note: null, ready_error: null, removed: [], kept: [] };
+    const sync = async (pull: PullRecord, pullError: string | null = null) => {
+      writeSyncState("default", { ...emptySyncState(), last_pull: "2026-12-08T10:00:00.000Z", pull_error: pullError, last_pull_result: pull });
+      return ((await invoke("health.report", {})) as { sync: Record<string, { line: string; problems: string[] }> }).sync["default"]!;
+    };
+    try {
+      expect((await sync(base)).problems).toEqual([]);
+      const blocked = await sync({ ...base, reason: "uncommitted changes in RULES.md" });
+      expect(blocked.problems).toEqual(["pull blocked: uncommitted changes in RULES.md"]);
+      expect(blocked.line).toContain("blocked");
+      expect((await sync({ ...base, ready_error: "ref locked" })).problems).toEqual(["pull blocked: not recorded as ready: ref locked"]);
+      expect((await sync(base, "git fetch: denied")).problems).toEqual(["pull blocked: git fetch: denied"]);
+      expect((await sync({ ...base, pulled: true, note: "links not fully reconciled" })).problems).toEqual(["pull incomplete: links not fully reconciled"]);
+      const kept = await sync({ ...base, pulled: true, kept: [{ pattern: "p", link: "/l", reason: "not a symlink" }] });
+      expect(kept.problems).toEqual(["pull incomplete: kept 1 link(s): /l (not a symlink)"]);
+    } finally {
+      closeState();
     }
   });
 });

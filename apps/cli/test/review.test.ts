@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cmdReviewAccept, cmdReviewReject } from "../src/commands/review.ts";
+import { Config, saveConfig } from "@sil/core";
 import type { Deps } from "../src/deps.ts";
 import { run } from "../src/main.ts";
 
@@ -142,7 +143,8 @@ describe("sil review reject", () => {
 
 describe("link and ready-tip failures after a decision", () => {
   test("accept prints link_error and ready_tip_error, reject prints ready_tip_error", async () => {
-    expect(await run(["init"])).toBe(0);
+    // The config alone: the review calls are stubs, so init's side effects add only noise.
+    saveConfig(Config.parse({ worlds: [{ name: "default" }] }));
     const deps = {
       review: {
         accept: () => ({ status: "promoted", artifact_type: "skill", link_error: "skills dir not writable", ready_tip_error: "could not move refs/sil/ready-tip" }),

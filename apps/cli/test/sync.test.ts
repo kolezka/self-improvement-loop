@@ -2,7 +2,7 @@
 // and clone) against a local bare origin, plus the worker pass on a synced world.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config, GitError, loadConfig, paths, saveConfig } from "@sil/core";
@@ -15,7 +15,8 @@ import { hostSlug } from "../src/commands/sync.ts";
 import { run } from "../src/main.ts";
 
 const W = "default";
-const ENV_KEYS = ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_PLUGIN_ROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"];
+const ENV_KEYS = ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_PLUGIN_ROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_SSH_COMMAND"];
+const P = "verify-callsites";
 
 interface Machine {
   id: string;
@@ -33,6 +34,7 @@ beforeEach(() => {
   for (const k of ENV_KEYS) saved[k] = process.env[k];
   for (const k of ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR", "CLAUDE_CONFIG_DIR"]) process.env[k] = join(tmp, "no-machine", k.toLowerCase());
   delete process.env["CLAUDE_PLUGIN_ROOT"];
+  delete process.env["GIT_SSH_COMMAND"];
   const gitconfig = join(tmp, "gitconfig");
   writeFileSync(gitconfig, "[user]\n\tname = sync test\n\temail = sync@test.local\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n");
   process.env["GIT_CONFIG_GLOBAL"] = gitconfig;
@@ -111,12 +113,22 @@ async function sil(args: string[]): Promise<Ran> {
 const world = () => loadConfig().worlds.find((w) => w.name === W)!;
 
 /** Push a new commit to origin's default branch from the seed clone. */
-function advanceOrigin(rel: string): string {
-  writeFileSync(join(seed, rel), `${rel}\n`);
+function advanceOrigin(rel: string, text = `${rel}\n`): string {
+  mkdirSync(join(seed, rel, ".."), { recursive: true });
+  writeFileSync(join(seed, rel), text);
   git.git(seed, ["add", rel]);
   git.git(seed, ["commit", "-q", "-m", `add ${rel}`]);
   git.git(seed, ["push", "-q", "origin", "main"]);
   return git.git(seed, ["rev-parse", "HEAD"]);
+}
+
+const ledger = (status: string): string => `${JSON.stringify({ version: 1, entries: { [P]: { pattern: P, status, artifact_type: "skill" } } }, null, 2)}\n`;
+const skillLink = (m: Machine): string => join(m.root, "claude_config_dir", "skills", P);
+
+/** Promote a skill on origin's default branch, as an accept on the curator would. */
+function promoteOnOrigin(): void {
+  advanceOrigin(`skills/${P}/SKILL.md`, `---\nname: ${P}\ndescription: Use when a change touches a shared symbol.\n---\n\nRun rg over every call site.\n`);
+  advanceOrigin("promotions.json", ledger("promoted"));
 }
 
 describe("sil sync enable", () => {
@@ -209,7 +221,8 @@ describe("sil sync round trip", () => {
     expect(Object.keys(parsed.worlds[0]!).sort()).toEqual(
       [
         "curator", "enabled", "errors", "exported", "last_export", "last_fetch", "last_pull", "last_pull_result", "last_push",
-        "machine_id", "peers", "pull_error", "quarantined", "world", "worldless",
+        "local_export_quarantined", "machine_id", "peer_reflection_problems", "peers", "pull_detail", "pull_error", "pull_outcome",
+        "world", "worldless",
       ].sort(),
     );
     expect(parsed.worlds[0]).toEqual(
@@ -220,6 +233,8 @@ describe("sil sync round trip", () => {
         curator: false,
         errors: { tree: null, export: null, push: null, fetch: null },
         pull_error: null,
+        pull_outcome: "ok",
+        pull_detail: null,
         peers: [],
       }),
     );
@@ -256,5 +271,160 @@ describe("worker pass on a synced world", () => {
     expect(status.last_run).not.toBeNull();
     expect(status.last_summary?.sync?.[W]?.errors).toEqual({ pull: "probe broke the pull" });
     expect((await sil(["sync", "status", "--json"])).out).toContain('"pull_error": "probe broke the pull"');
+  });
+});
+
+describe("enable establishes readiness before it writes the config", () => {
+  test("a dirty checkout leaves the config unchanged and exits 1", async () => {
+    const m = machine("a");
+    writeFileSync(join(m.target, "RULES.md"), "# edited\n");
+    const r = await sil(["sync", "enable", "--world", W, "--machine-id", "a"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("sync not enabled for world default");
+    expect(r.err).toContain("uncommitted changes in RULES.md");
+    expect(world().sync).toBeUndefined();
+    expect(git.readOriginHead(m.target)).toBeNull();
+  });
+
+  test("a ready ref left by an earlier enable does not make a refused one succeed", async () => {
+    const m = machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a"])).code).toBe(0);
+    expect((await sil(["sync", "disable", "--world", W])).code).toBe(0);
+    expect(git.readOriginHead(m.target)).toBe("main");
+    writeFileSync(join(m.target, "RULES.md"), "# edited\n");
+    const r = await sil(["sync", "enable", "--world", W, "--machine-id", "a"]);
+    expect(r.code).toBe(1);
+    expect(world().sync?.enabled).toBe(false);
+  });
+
+  test("a fresh clone at origin's tip gets its promoted skills linked", async () => {
+    promoteOnOrigin();
+    const m = machine("a");
+    expect(existsSync(skillLink(m))).toBe(false);
+    const r = await sil(["sync", "enable", "--world", W, "--machine-id", "a"]);
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(lstatSync(skillLink(m)).isSymbolicLink()).toBe(true);
+  });
+
+  test("--curator refuses while another machine claims the curator role, even with nothing pending", async () => {
+    machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a", "--curator"])).code).toBe(0);
+    expect((await sil(["sync", "now"])).code).toBe(0);
+    machine("b");
+    const r = await sil(["sync", "enable", "--world", W, "--machine-id", "b", "--curator"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("machine a is the curator; demote it first");
+    expect(world().sync).toBeUndefined();
+  });
+
+  test("a credential in what origin writes is masked", async () => {
+    const m = machine("a");
+    const ssh = join(tmp, "fake-ssh");
+    writeFileSync(ssh, "#!/bin/sh\necho 'fatal: could not read from ssh://git:hunter2pass@example.invalid/repo.git' >&2\nexit 128\n");
+    chmodSync(ssh, 0o755);
+    process.env["GIT_SSH_COMMAND"] = ssh;
+    git.git(m.target, ["remote", "set-url", "origin", "ssh://git:hunter2pass@example.invalid/repo.git"]);
+    const r = await sil(["sync", "enable", "--world", W, "--machine-id", "a"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("git ls-remote --symref origin HEAD: fatal: could not read from origin");
+    expect(r.err).not.toContain("hunter2pass");
+  });
+});
+
+describe("pull outcomes", () => {
+  test("a blocked pull fails sync now and shows as blocked in status and the status line", async () => {
+    const m = machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a"])).code).toBe(0);
+    advanceOrigin("NEW.md");
+    writeFileSync(join(m.target, "RULES.md"), "# edited\n");
+    const r = await sil(["sync", "now"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("default: error: pull blocked: uncommitted changes in RULES.md");
+    const report = (JSON.parse((await sil(["sync", "status", "--json"])).out) as { worlds: Record<string, unknown>[] }).worlds[0]!;
+    expect(report["pull_outcome"]).toBe("blocked");
+    expect(report["pull_detail"]).toBe("uncommitted changes in RULES.md");
+    expect((await sil(["status"])).out).toContain("errors: pull blocked: uncommitted changes in RULES.md");
+  });
+
+  test("an incomplete reconciliation fails sync now and shows as incomplete", async () => {
+    promoteOnOrigin();
+    const m = machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a"])).code).toBe(0);
+    // A real dir where the link was: retiring the skill must leave it alone.
+    rmSync(skillLink(m));
+    mkdirSync(skillLink(m));
+    rmSync(join(seed, "skills"), { recursive: true });
+    git.git(seed, ["add", "-A", "skills"]);
+    advanceOrigin("promotions.json", ledger("retired"));
+    const r = await sil(["sync", "now"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("pull incomplete: ");
+    expect(r.err).toContain("not a symlink; never removed");
+    const report = (JSON.parse((await sil(["sync", "status", "--json"])).out) as { worlds: Record<string, unknown>[] }).worlds[0]!;
+    expect(report["pull_outcome"]).toBe("incomplete");
+  });
+
+  test("a clean pull is ok and sync now exits 0", async () => {
+    machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a"])).code).toBe(0);
+    advanceOrigin("NEW.md");
+    const r = await sil(["sync", "now"]);
+    expect(r.code).toBe(0);
+    expect((JSON.parse((await sil(["sync", "status", "--json"])).out) as { worlds: Record<string, unknown>[] }).worlds[0]!["pull_outcome"]).toBe("ok");
+  });
+});
+
+describe("peer evidence and the sync tree root", () => {
+  test("status reports each peer's readable and malformed lines apart from the local export quarantine", async () => {
+    const a = machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a", "--curator"])).code).toBe(0);
+    machine("b");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "b"])).code).toBe(0);
+    appendRecord("usage_events", { ts: "2026-12-08T10:00:00.000Z", world: W, session_id: "s1", artifact: "skill:x" });
+    expect((await sil(["sync", "now"])).code).toBe(0);
+    use(a);
+    expect((await sil(["sync", "now"])).code).toBe(0);
+    writeFileSync(join(paths.syncDir(W), "machines", "b", "events", "usage_events", "00000099.jsonl"), "not json\n");
+    const report = (JSON.parse((await sil(["sync", "status", "--json"])).out) as { worlds: Record<string, unknown>[] }).worlds[0]!;
+    const peers = report["peers"] as Record<string, unknown>[];
+    expect(peers.map((p) => p["id"])).toEqual(["b"]);
+    expect((peers[0]!["events"] as Record<string, unknown>)["usage_events"]).toEqual({ readable: 1, bad: 1 });
+    expect(Object.values(report["local_export_quarantined"] as Record<string, number>).every((n) => n === 0)).toBe(true);
+    expect((await sil(["sync", "status"])).out).toContain("    usage_events: 1 readable, 1 malformed");
+  });
+
+  test("a linked sync dir or machines dir is refused, not followed", async () => {
+    machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a"])).code).toBe(0);
+    const dir = paths.syncDir(W);
+    const moved = join(tmp, "moved-sync");
+    renameSync(dir, moved);
+    symlinkSync(moved, dir);
+    const r = await sil(["sync", "status"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("the sync dir is a symlink");
+    rmSync(dir);
+    renameSync(moved, dir);
+    const machines = join(dir, "machines");
+    renameSync(machines, join(tmp, "moved-machines"));
+    symlinkSync(join(tmp, "moved-machines"), machines);
+    expect((await sil(["sync", "status"])).err).toContain("the sync machines dir is a symlink");
+  });
+});
+
+describe("worker loop", () => {
+  test("each tick reads the config again: a disable between ticks stops the sync pass", async () => {
+    machine("b");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "b"])).code).toBe(0);
+    const synced: boolean[] = [];
+    await worker.loop(undefined, 0, {
+      maxTicks: 2,
+      afterTick: async (summary, tick) => {
+        synced.push(summary.sync !== undefined && Object.hasOwn(summary.sync, W));
+        if (tick === 0) expect((await sil(["sync", "disable", "--world", W])).code).toBe(0);
+      },
+    });
+    expect(synced).toEqual([true, false]);
   });
 });

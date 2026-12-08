@@ -73,6 +73,15 @@ function readClaim(dir: string, machine: string, problems: string[]): CuratorCla
   return { id: c["id"], at };
 }
 
+/** Throws StateReadError when the world's sync dir or its `machines` dir is a
+ * symlink: peers write that tree, so no reader follows a link at its root. A
+ * missing dir passes. */
+export function requireSyncRoot(world: string): void {
+  const root = syncDir(world);
+  if (isLink(root, "the sync dir")) throw new StateReadError("the sync dir is a symlink");
+  if (isLink(join(root, "machines"), "the sync machines dir")) throw new StateReadError("the sync machines dir is a symlink");
+}
+
 export interface SyncCurator {
   id: string;
   /** Claims skipped, by label: symlinks and claims without an ISO `updated`. */
@@ -86,10 +95,8 @@ export interface SyncCurator {
  * Content that is not a claim throws StateReadError rather than reading as "no
  * curator". */
 export function readSyncCurator(world: World): SyncCurator {
-  const root = syncDir(world.name);
-  const dir = join(root, "machines");
-  if (isLink(root, "the sync dir")) throw new StateReadError("the sync dir is a symlink");
-  if (isLink(dir, "the sync machines dir")) throw new StateReadError("the sync machines dir is a symlink");
+  const dir = join(syncDir(world.name), "machines");
+  requireSyncRoot(world.name);
   let entries: Dirent[];
   try {
     entries = readdirSync(dir, { withFileTypes: true });

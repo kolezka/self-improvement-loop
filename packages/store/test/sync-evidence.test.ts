@@ -362,7 +362,7 @@ describe("readPeerEvents", () => {
 
   test("records of another world are skipped before their _src is checked", () => {
     batch("laptop", "usage_events", 1, [usage("laptop", 1), usage("laptop", 2, { world: "other" }), JSON.stringify({ world: "other", session_id: "s-3" }), line("server", 4, { world: "other" })]);
-    expect(readPeerEvents(W, "usage_events", "desktop", "strict")).toEqual({ records: [{ world: W, session_id: "laptop/s-1", artifact: "skill:x" }], bad: [] });
+    expect(readPeerEvents(W, "usage_events", "desktop", "strict")).toEqual({ records: [{ world: W, session_id: "laptop/s-1", artifact: "skill:x" }], bad: [], by_machine: { laptop: 1 } });
   });
 
   test("a line without a string world is bad, since export never writes one", () => {
@@ -411,10 +411,10 @@ describe("readPeerEvents", () => {
   });
 
   test("a missing sync dir reads as empty", () => {
-    expect(readPeerEvents(W, "usage_events", "desktop", "strict")).toEqual({ records: [], bad: [] });
+    expect(readPeerEvents(W, "usage_events", "desktop", "strict")).toEqual({ records: [], bad: [], by_machine: {} });
     // A peer without this stream is empty too.
     batch("laptop", "critic", 1, [line("laptop", 1, { world: W })]);
-    expect(readPeerEvents(W, "usage_events", "desktop", "strict")).toEqual({ records: [], bad: [] });
+    expect(readPeerEvents(W, "usage_events", "desktop", "strict")).toEqual({ records: [], bad: [], by_machine: {} });
   });
 
   test("symlinks in the peer tree are not followed", () => {
@@ -443,7 +443,7 @@ describe("readPeerEvents", () => {
     writeFileSync(join(outside, "laptop", "events", "usage_events", "00000001.jsonl"), `${usage("laptop", 1)}\n`);
     mkdirSync(paths.syncDir(W), { recursive: true });
     symlinkSync(outside, join(paths.syncDir(W), "machines"));
-    expect(readPeerEvents(W, "usage_events", "desktop", "tolerant")).toEqual({ records: [], bad: [{ machine: "", file: "machines", line: 0 }] });
+    expect(readPeerEvents(W, "usage_events", "desktop", "tolerant")).toEqual({ records: [], bad: [{ machine: "", file: "machines", line: 0 }], by_machine: {} });
     expect(thrown(() => readPeerEvents(W, "usage_events", "desktop", "strict"))?.message).toContain("machines");
 
     rmSync(paths.syncDir(W), { recursive: true });
@@ -452,7 +452,7 @@ describe("readPeerEvents", () => {
     mkdirSync(join(outsideSync, "machines", "laptop", "events", "usage_events"), { recursive: true });
     writeFileSync(join(outsideSync, "machines", "laptop", "events", "usage_events", "00000001.jsonl"), `${usage("laptop", 1)}\n`);
     symlinkSync(outsideSync, paths.syncDir(W));
-    expect(readPeerEvents(W, "usage_events", "desktop", "tolerant")).toEqual({ records: [], bad: [{ machine: "", file: ".", line: 0 }] });
+    expect(readPeerEvents(W, "usage_events", "desktop", "tolerant")).toEqual({ records: [], bad: [{ machine: "", file: ".", line: 0 }], by_machine: {} });
     expect(peerReflectionProblems(W, "desktop")).toEqual([`the sync dir of world "${W}"`]);
   });
 
@@ -474,6 +474,7 @@ describe("readPeerEvents", () => {
         { machine: "laptop", file: "events/usage_events", line: 0 },
         { machine: "server", file: "events", line: 0 },
       ],
+      by_machine: {},
     });
     expect(thrown(() => readPeerEvents(W, "usage_events", "desktop", "strict"))).toBeInstanceOf(StateReadError);
   });

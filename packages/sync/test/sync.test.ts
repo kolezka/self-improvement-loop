@@ -640,7 +640,7 @@ describe("exportNew", () => {
     const b = machine("desktop");
     use(b);
     fetchData(world(b));
-    expect(readPeerEvents(W, "usage_events", "desktop", "strict")).toEqual({ records: [usage("laptop/s-1")], bad: [] });
+    expect(readPeerEvents(W, "usage_events", "desktop", "strict")).toEqual({ records: [usage("laptop/s-1")], bad: [], by_machine: { laptop: 1 } });
     expect(readPeerEvents(W, "reflect_runs", "desktop", "strict").records).toEqual([
       { ts: "2026-12-08T10:00:00.000Z", world: W, session_id: "laptop/s-1", status: "ok" },
     ]);

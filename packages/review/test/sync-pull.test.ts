@@ -264,12 +264,18 @@ describe("pullDefault", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
-  test("already up to date: nothing moves and no reason", () => {
+  test("already up to date: nothing moves and no reason; links are reconciled once, when no tip is recorded", () => {
     const m = machines();
     const before = head(m.follower);
+    const cfg = makeCfg({ worlds: [m.world] });
 
-    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+    // A fresh checkout has no ready tip, so its first pull reconciles links in full.
+    const first = review.pullDefault(m.world, cfg);
+    expect(first).toMatchObject({ pulled: false, from: before, to: before, reason: null, removed: [], note: null, ready_error: null });
+    expect(first.links).not.toBeNull();
+    expect(git.readReadyTip(m.follower)).toBe(before);
 
+    const out = review.pullDefault(m.world, cfg);
     expect(out).toMatchObject({ pulled: false, from: before, to: before, reason: null, links: null, removed: [] });
   });
 });

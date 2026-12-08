@@ -367,7 +367,7 @@ export function stageSkillPatch(world: World, _cfg: Config, opts: StageSkillPatc
     if (git.refExists(target, `refs/heads/${branch}`)) {
       throw new ReviewError(`${branch} already holds a proposal for ${JSON.stringify(pattern)}; reject it first`);
     }
-    const defaultRef = git.defaultBranch(target);
+    const defaultRef = git.worldDefaultBranch(world, target);
     const rel = recordRel(world, pattern);
     const lrel = ledgerRel(world);
     withTree(target, branch, defaultRef, (tree) => {

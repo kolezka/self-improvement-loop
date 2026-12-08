@@ -565,6 +565,9 @@ function pullBeforeDeciding(world: World, cfg: Config, action: string): void {
   } catch (e) {
     throw new ReviewError(`could not pull origin before ${action}: ${(e as Error).message}. The ${action} was not applied.`);
   }
+  if (out.ready_error) {
+    throw new ReviewError(`${action} needs the default branch recorded as ready: ${out.ready_error}. Pull again and retry. The ${action} was not applied.`);
+  }
   if (out.pulled || out.reason === null) return;
   const repo = targetRoot(world);
   if (out.to !== out.from && git.isAncestor(repo, out.to, out.from)) {
@@ -1563,6 +1566,8 @@ export interface PullResult {
   removed: string[];
   /** Links of such patterns left in place, with why. Never deleted. */
   kept: KeptLink[];
+  /** Why the branch could not be recorded as ready after HEAD moved, or null. */
+  ready_error: string | null;
 }
 
 const PULL_LOCAL_TIMEOUT_MS = 60_000;
@@ -1770,7 +1775,7 @@ function droppedLinkType(world: World, repo: string, to: string, before: Promoti
 export function pullDefault(world: World, cfg: Config): PullResult {
   const repo = targetRoot(world);
   const from = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
-  const still = (reason: string | null, to = from): PullResult => ({ pulled: false, from, to, reason, links: null, removed: [], kept: [] });
+  const still = (reason: string | null, to = from): PullResult => ({ pulled: false, from, to, reason, links: null, removed: [], kept: [], ready_error: null });
 
   // By URL: a fetch from the named remote applies its configured refspecs and
   // pruning to refs/remotes/origin/*, which are the operator's.
@@ -1793,16 +1798,28 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   const dirty = trackedChanges(repo);
   if (dirty.length > 0) return still(dirtyReason(dirty));
 
+  /** Mark `branch` ready only if it is still what is checked out, at `tip`.
+   * Returns why not, or null once recorded. */
+  const markReady = (tip: string): string | null => {
+    const symrefNow = symbolicHead(repo);
+    if (symrefNow !== want) return `checkout changed while pulling: branch is now ${symrefNow ?? "a detached HEAD"}, not ${branch}`;
+    const headNow = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    if (headNow !== tip) return `checkout changed while pulling: HEAD moved from ${tip} to ${headNow}`;
+    try {
+      git.recordOriginHead(repo, branch);
+    } catch (e) {
+      return `could not record ${branch} as origin's default branch: ${(e as Error).message}`;
+    }
+    return null;
+  };
+
   const pullRef = `refs/sil/pull/${branch}`;
   // --refmap= keeps only the explicit destination, even when the URL string
   // also names a configured remote with its own fetch mappings.
   pullRemoteOk(repo, url, ["fetch", "--refmap=", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", url, `+${want}:${pullRef}`]);
   const to = pullGitOk(repo, ["rev-parse", "--verify", `${pullRef}^{commit}`]);
   pullProbe?.(repo, "fetched");
-  if (to === from) {
-    git.recordOriginHead(repo, branch);
-    return still(null);
-  }
+  if (to === from) return still(markReady(to));
   if (!pullIsAncestor(repo, from, to)) {
     const ahead = pullIsAncestor(repo, to, from);
     return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
@@ -1827,7 +1844,6 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   if (merge.code !== 0) return still(`fast-forward refused: ${(merge.stderr || merge.stdout).trim() || `exited ${merge.code}`}`, to);
   const now = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
   if (now !== to) throw new GitError(`after merge --ff-only ${to}, HEAD is ${now}`);
-  git.recordOriginHead(repo, branch);
 
   const root = targetRoot(world);
   const reaped: { pattern: string; link: string }[] = [];
@@ -1853,7 +1869,9 @@ export function pullDefault(world: World, cfg: Config): PullResult {
       gone.push(link);
     }
   }
-  return { pulled: true, from, to, reason: null, links, removed: gone, kept };
+  // After reconciliation: a bookkeeping failure must not skip it, and the next
+  // pull at equal tips would not run it again.
+  return { pulled: true, from, to, reason: null, links, removed: gone, kept, ready_error: markReady(to) };
 }
 
 export { requireCurator } from "@sil/core";

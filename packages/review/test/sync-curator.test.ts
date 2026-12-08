@@ -553,6 +553,41 @@ describe("origin renames its default branch", () => {
     expect(g(origin, ["rev-parse", "refs/heads/trunk"])).toBe(git.head(repo));
   });
 
+  function renamed(): Fixture {
+    const fx = curatorFixture();
+    g(fx.repo, ["push", "-q", "origin", "main:trunk"]);
+    g(fx.origin, ["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    return fx;
+  }
+
+  test("reject during a rename refuses with the rename reason", async () => {
+    const { world, repo } = renamed();
+    await stage(world);
+    const head = git.head(repo);
+    expect(() => review.reject(world, cfg(), P, seen(world, P))).toThrow(`origin's default branch changed from main to trunk; check out trunk in ${repo}`);
+    expect(git.head(repo)).toBe(head);
+    expect(git.refExists(repo, branchRef())).toBe(true);
+  });
+
+  test("a checkout switched away after the fetch is not marked ready, even at equal tips", () => {
+    const { world, repo } = renamed();
+    expect(review.pullDefault(world, cfg()).pulled).toBe(false);
+    g(repo, ["checkout", "-q", "-b", "trunk"]);
+    review.setPullProbe((r, phase) => {
+      if (phase === "fetched") g(r, ["checkout", "-q", "main"]);
+    });
+    let out: review.PullResult;
+    try {
+      out = review.pullDefault(world, cfg());
+    } finally {
+      review.setPullProbe(null);
+    }
+    expect(out.pulled).toBe(false);
+    expect(out.reason).toBe("checkout changed while pulling: branch is now refs/heads/main, not trunk");
+    expect(readyRef(repo)).toBe("refs/heads/main");
+    expect(g(repo, ["symbolic-ref", "-q", "refs/sil/origin-head-pending"])).toBe("refs/heads/trunk");
+  });
+
   test("a first pull that cannot reach the branch records nothing", () => {
     const world = synced(true, "desk");
     const origin = join(env.tmp, "origin.git");

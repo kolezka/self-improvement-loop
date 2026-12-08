@@ -947,3 +947,36 @@ describe("round 5: only the URL argument is renamed", () => {
     expect((caught as GitError).message).toMatch(/^git ls-remote --symref -- origin HEAD: /);
   });
 });
+
+describe("ready-branch bookkeeping comes after link reconciliation", () => {
+  test("a one-shot failure recording the ready branch is reported, links are still reconciled, and the retry records it", () => {
+    const m = machines();
+    acceptSkill(m);
+    const config = makeCfg({ worlds: [m.world] });
+    expect(review.pullDefault(m.world, config).pulled).toBe(true);
+    expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
+    const sha = retireSkill(m);
+    git.recordPendingOriginHead(m.follower, "trunk");
+    const sil = join(m.follower, ".git", "refs", "sil");
+    chmodSync(sil, 0o555);
+    let out: review.PullResult;
+    try {
+      out = review.pullDefault(m.world, config);
+    } finally {
+      chmodSync(sil, 0o755);
+    }
+
+    expect(out.pulled).toBe(true);
+    expect(head(m.follower)).toBe(sha);
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(out.ready_error).toContain("could not record main as origin's default branch");
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBe("trunk");
+
+    const retry = review.pullDefault(m.world, config);
+    expect(retry.reason).toBeNull();
+    expect(retry.ready_error).toBeNull();
+    expect(git.readOriginHead(m.follower)).toBe("main");
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBeNull();
+  });
+});

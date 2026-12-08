@@ -439,11 +439,14 @@ Commands: `sil sync enable --world <w> [--curator] [--machine-id <id>]`,
 
 Under `worker.lock`:
 
-0. **Sync.** For each synced world, in order: `ensureDataTree`, `exportNew`,
+0. **Sync.** The config is read again under the lock at every tick, so a
+   loop sees a disable or a curator change. For each synced world, in order: `ensureDataTree`, `exportNew`,
    `pushIfDue`, `fetchData` (curator only), `pullDefault`. A failed step is
    recorded in the sync state and the run summary (`sync.<world>`), and the
-   steps after it still run. A pull that moves nothing is logged with its
-   reason, note, kept links and ready error.
+   steps after it still run. The pull ends ok, blocked or incomplete; a pull
+   that is not ok is logged with its reason, note, kept links and ready error.
+   A checkout with no recorded ready tip (a fresh clone) gets a full link
+   reconciliation before it is marked ready.
 1. **Reflect.** For each pending queue entry that is `ended` or idle for
    `idle_minutes` and has at least `min_tool_uses`: build an evidence pack
    (`evidencePack` in `@sil/transcript`), list existing pattern slugs for the world,

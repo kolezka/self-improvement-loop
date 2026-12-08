@@ -574,10 +574,12 @@ sil sync enable --world <w> --curator
 ```
 
 `--curator` needs `remote: push` or `pr` on the world. Enable fills
-`machine_id` from the host name (pass `--machine-id <slug>` to choose), writes
-the config, creates the sync tree, exports, and pulls once so the default
-branch is recorded. It exits 1 if that pull could not record it, with the
-reason.
+`machine_id` from the host name (pass `--machine-id <slug>` to choose). Under
+the worker lock it checks origin's history, creates the sync tree, exports,
+and pulls the default branch. It writes the config only when that pull
+recorded the default branch as ready; otherwise (a dirty tree, another branch
+checked out, an unreachable origin) the config is left as it was and it exits
+1 with the reason. Fix that and run it again.
 
 ### Later machines
 
@@ -596,10 +598,21 @@ with a message to clone instead. Move it away and clone.
 The worker syncs on every pass. To do it now: `sil sync now [--world <w>]`
 (takes the worker lock, pushes regardless of the interval, fetches, pulls).
 `sil sync status [--world <w>] [--json]` shows per world the machine id and
-role, the last export, push, fetch and pull, exported, row-without-world and
-quarantined counts, each step's last error, the last pull's note, kept links
-and ready error, and the peers seen in the sync tree with their `updated`
-time. `sil status` and the console Overview show one sync line per world.
+role, the last export, push, fetch and pull, exported and row-without-world
+counts, the local export quarantine (local lines that never became rows), each
+step's last error, the last pull's outcome, and every peer seen in the sync
+tree with its `updated` time and, per stream, its readable and malformed
+event lines, plus peer reflections a read skips. `sil status` and the console
+Overview show one sync line per world.
+
+A pull ends `ok` (moved, or level and fully reconciled), `blocked` (nothing
+moved for a reason, the branch could not be recorded as ready, or git failed)
+or `incomplete` (links not fully reconciled: a note or kept links).
+`sil sync now` exits 1 on `blocked` or `incomplete`, and both show as
+errors in the status line and the console.
+
+A running `sil worker --loop` reads the config again at every tick, so
+`sil sync disable` and a curator change take effect on its next pass.
 
 ### Switching the curator
 
@@ -608,13 +621,13 @@ curator, accept or reject what is pending, then demote it and publish that:
 
 ```
 sil sync enable --world <w>          # old curator: curator off
-sil sync now --world <w>
-sil sync enable --world <w> --curator  # new curator, after a sync now there
+sil sync now --world <w>             # publishes its claim with curator: false
+sil sync enable --world <w> --curator  # new curator
 ```
 
-`--curator` refuses while another machine's `MACHINE.json` says it is the
-curator with pending proposals. Aliases stay on the old curator; the new one
-starts without them.
+`--curator` refuses while any other machine's `MACHINE.json` says it is the
+curator, pending proposals or not, and while a claim cannot be read. Aliases
+stay on the old curator; the new one starts without them.
 
 ### When a pull does not move
 

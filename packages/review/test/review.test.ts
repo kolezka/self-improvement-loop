@@ -2088,3 +2088,32 @@ describe("a world's skills_link_dir", () => {
     expect(out.strays).toEqual([]);
   });
 });
+
+describe("relinkWorld outside a pull", () => {
+  test("links a live skill that is on disk but not committed", () => {
+    const world = makeWorld();
+    const repo = initTarget(world);
+    const row: PromotionEntry = {
+      pattern: PATTERN,
+      promoted_at_count: 3,
+      rejected_at_count: 0,
+      status: "promoted",
+      artifact_type: "skill",
+      served_by: { type: "skill", path: `skills/${PATTERN}/SKILL.md` },
+      last_updated: "2026-09-01T00:00:00Z",
+      promoted_at: "2026-09-01T00:00:00Z",
+      revised_at: null,
+      revisions: 0,
+      commit: null,
+      feedback: null,
+    };
+    saveLedger(join(repo, "promotions.json"), { version: 1, entries: { [PATTERN]: row } });
+    mkdirSync(join(repo, "skills", PATTERN), { recursive: true });
+    writeFileSync(join(repo, "skills", PATTERN, "SKILL.md"), agentBody(PATTERN), "utf8");
+
+    const out = review.relinkWorld(world, cfg());
+
+    expect(out.items.map((i) => i.action)).toEqual(["linked"]);
+    expect(realpathSync(join(paths.claudeConfigDir(), "skills", PATTERN))).toBe(realpathSync(join(repo, "skills", PATTERN)));
+  });
+});

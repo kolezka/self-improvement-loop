@@ -282,11 +282,6 @@ describe("sil artifacts relink", () => {
     const skill = join(targetRoot(world), "skills", pattern, "SKILL.md");
     mkdirSync(dirname(skill), { recursive: true });
     writeFileSync(skill, "---\nname: x\n---\n", "utf8");
-    // Relink serves what is committed, as an accept leaves it.
-    for (const args of [["add", "--", "."], ["-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "chore: fixture"]]) {
-      const res = Bun.spawnSync(["git", ...args], { cwd: targetRoot(world), env: { ...process.env } });
-      if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${res.stderr.toString()}`);
-    }
   }
 
   test("links live skills into the world's claude_config_dir, not CLAUDE_CONFIG_DIR", async () => {

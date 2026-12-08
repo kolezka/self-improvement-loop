@@ -371,7 +371,8 @@ describe("pullDefault merges only what it checked", () => {
       const m = machines();
       acceptSkill(m);
       let after = "";
-      review.setPullProbe((repo) => {
+      review.setPullProbe((repo, phase) => {
+        if (phase !== "fetched") return;
         change(repo);
         after = head(repo);
       });
@@ -391,7 +392,8 @@ describe("pullDefault merges only what it checked", () => {
     write(m.curator, "a.txt", "a\n");
     const middle = commitAll(m.curator, ["a.txt"], "chore: a");
     acceptSkill(m);
-    review.setPullProbe((repo) => {
+    review.setPullProbe((repo, phase) => {
+      if (phase !== "fetched") return;
       rmSync(join(repo, ".git", "objects", middle.slice(0, 2), middle.slice(2)));
     });
 
@@ -548,7 +550,9 @@ describe("round 2: removal and repair agree on what is served", () => {
     expect(out.removed).toEqual([skillLink()]);
     expect(() => lstatSync(skillLink())).toThrow();
     expect(out.links!.items).toEqual([]);
-    review.relinkWorld(m.world, config);
+    // Pull's own repair pass keeps it gone. A plain `sil artifacts relink`
+    // reads the disk and would link the operator's untracked copy (round 3).
+    review.relinkWorld(m.world, config, { liveness: "head" });
     expect(() => lstatSync(skillLink())).toThrow();
   });
 });
@@ -645,4 +649,97 @@ describe("round 2: accept surfaces an owned link it could not remove", () => {
     }
     expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
   });
+});
+
+// --- fix round 3 -------------------------------------------------------------
+
+describe("round 3: a path through a non-directory has unknown ownership", () => {
+  for (const suffix of ["/..", "/.", "/"]) {
+    test(`a link to <file>${suffix} inside the target is kept`, () => {
+      const m = machines();
+      acceptSkill(m);
+      const config = makeCfg({ worlds: [m.world] });
+      review.pullDefault(m.world, config);
+      // A regular file inside the target: `file/..` would be the target root
+      // lexically, but the kernel refuses to traverse a file (ENOTDIR).
+      const file = join(m.follower, "promotions.json");
+      const through = `${file}${suffix}`;
+      rmSync(skillLink());
+      symlinkSync(through, skillLink());
+      retireSkill(m);
+
+      const out = review.pullDefault(m.world, config);
+
+      expect(out.removed).toEqual([]);
+      expect(out.kept.map((k) => k.link)).toEqual([skillLink()]);
+      expect(out.kept[0]!.reason).toContain("ownership unknown");
+      expect(readlinkSync(skillLink())).toBe(through);
+    });
+  }
+});
+
+describe("round 3: credentials are redacted by value", () => {
+  test("a bare secret in git's own stderr never reaches the error", () => {
+    const m = machines();
+    acceptSkill(m);
+    const shim = join(env.tmp, "ssh-leak.sh");
+    // Prints the userinfo the way an ssh trace would: no scheme, then fails.
+    writeFileSync(shim, "#!/bin/sh\necho 'debug1: Authenticating as alice with s3cr%t' >&2\necho 'alice:s3cr%t rejected' >&2\nexit 255\n", { mode: 0o755 });
+    g(m.follower, ["remote", "set-url", "origin", "ssh://alice:s3cr%25t@example.invalid/repo.git"]);
+    const saved = process.env["GIT_SSH_COMMAND"];
+    process.env["GIT_SSH_COMMAND"] = shim;
+    let caught: unknown;
+    try {
+      review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+    } catch (e) {
+      caught = e;
+    } finally {
+      if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
+      else process.env["GIT_SSH_COMMAND"] = saved;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    const err = caught as GitError;
+    expect(err.stderr).toContain("***");
+    for (const secret of ["s3cr%t", "s3cr%25t", "alice"]) {
+      expect(err.message).not.toContain(secret);
+      expect(err.stderr).not.toContain(secret);
+    }
+  });
+});
+
+describe("round 3: removed lists only links still gone at the end", () => {
+  test("a reaped link that reappears is not reported as removed", () => {
+    const m = machines();
+    acceptSkill(m);
+    const config = makeCfg({ worlds: [m.world] });
+    review.pullDefault(m.world, config);
+    retireSkill(m);
+    review.setPullProbe((_repo, phase) => {
+      if (phase === "reaped") symlinkSync(join(m.follower, "skills", P), skillLink(), "dir");
+    });
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.pulled).toBe(true);
+    expect(out.removed).toEqual([]);
+    expect(out.kept.map((k) => [k.link, k.reason])).toEqual([[skillLink(), "relinked by the repair pass"]]);
+  });
+});
+
+test("a re-home to none removes the link even with the skill file still committed", () => {
+  const m = machines();
+  acceptSkill(m);
+  const config = makeCfg({ worlds: [m.world] });
+  review.pullDefault(m.world, config);
+  write(m.curator, "promotions.json", promotedRow({ served_by: { type: "none", path: "" } }));
+  commitAll(m.curator, ["promotions.json"], `feat: re-home ${P} to none`);
+  g(m.curator, ["push", "-q", "origin", "main"]);
+
+  const out = review.pullDefault(m.world, config);
+
+  expect(existsSync(join(m.follower, "skills", P, "SKILL.md"))).toBe(true);
+  expect(out.removed).toEqual([skillLink()]);
+  expect(out.links!.items).toEqual([]);
+  expect(() => lstatSync(skillLink())).toThrow();
 });

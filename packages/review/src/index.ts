@@ -18,6 +18,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   type ArtifactType,
   type Config,
+  declaredType,
   fsx,
   GitError,
   type Ledger,
@@ -1308,39 +1309,47 @@ class OwnershipUnknown extends Error {}
 
 /** Where absolute path `p` physically leads, walked one component at a time
  * so `..` applies to where the walk has got to, never lexically before it.
- * A missing plain component ends the walk with the rest appended; a symlink
- * that dangles or loops, a `..` past a missing component, or any other error
- * throws OwnershipUnknown. */
+ * A missing plain component ends the walk with the rest appended. Any step
+ * through an existing non-directory (`file/..`, `file/.`, `file/`), a
+ * symlink that dangles or loops, a `.` or `..` past a missing component, or
+ * any other error throws OwnershipUnknown. */
 function physicalPath(p: string): string {
-  const parts = p.split("/").filter((c) => c !== "" && c !== ".");
+  const parts = p.split("/").filter((c) => c !== "");
+  const trailingSlash = p.endsWith("/") && parts.length > 0;
   let at = "/";
+  let atIsDir = true;
   for (let i = 0; i < parts.length; i++) {
     const c = parts[i]!;
+    if (!atIsDir) throw new OwnershipUnknown(`${at} is not a directory`);
+    if (c === ".") continue;
     if (c === "..") {
       at = dirname(at);
       continue;
     }
     const next = join(at, c);
-    let isLink: boolean;
+    let st;
     try {
-      isLink = lstatSync(next).isSymbolicLink();
+      st = lstatSync(next);
     } catch (err) {
       if (fsx.errnoCode(err) !== "ENOENT") throw new OwnershipUnknown(`${next}: ${fsx.errnoCode(err)}`);
       const rest = parts.slice(i + 1);
-      if (rest.includes("..")) throw new OwnershipUnknown(`${next} is missing and the path climbs out of it`);
+      if (rest.includes("..") || rest.includes(".")) throw new OwnershipUnknown(`${next} is missing and the path steps through it`);
       return join(next, ...rest);
     }
-    if (!isLink) {
+    if (!st.isSymbolicLink()) {
       at = next;
+      atIsDir = st.isDirectory();
       continue;
     }
     try {
       at = realpathSync(next);
+      atIsDir = statSync(at).isDirectory();
     } catch (err) {
       const code = fsx.errnoCode(err);
       throw new OwnershipUnknown(code === "ENOENT" ? `${next} is a dangling symlink` : `${next}: ${code}`);
     }
   }
+  if (trailingSlash && !atIsDir) throw new OwnershipUnknown(`${at} is not a directory`);
   return at;
 }
 
@@ -1427,12 +1436,21 @@ function strayLinks(world: World, cfg: Config, ownDirs: string[]): StrayLink[] {
  * served type is a skill or an agent. Removal on pull and repair both ask
  * this, so one never recreates what the other removed. */
 function servedLinkType(entry: PromotionEntry | undefined): "skill" | "agent" | null {
-  if (!entry || entry.status !== "promoted" || entry.external_path || entry.served_by?.type === "none") return null;
-  const atype = entryType(entry);
+  if (!entry || entry.status !== "promoted" || entry.external_path) return null;
+  // declaredType, not servedType: a re-home to "none" serves no link.
+  const atype = declaredType(entry);
   return atype === "skill" || atype === "agent" ? atype : null;
 }
 
-export function relinkWorld(world: World, cfg: Config, opts: { dryRun?: boolean } = {}): RelinkWorldResult {
+export interface RelinkWorldOptions {
+  dryRun?: boolean;
+  /** "disk" (default): the artifact file is on disk. "head": also committed
+   * in HEAD, which pull reconciliation uses so an untracked copy of a dropped
+   * artifact is not relinked. */
+  liveness?: "disk" | "head";
+}
+
+export function relinkWorld(world: World, cfg: Config, opts: RelinkWorldOptions = {}): RelinkWorldResult {
   const ownDir = resolve(worldClaudeConfigDir(world));
   const ownDirs = [resolve(worldSkillsLinkDir(world)), join(ownDir, "agents")].map(realOr);
   const ledger = loadLedger(world);
@@ -1445,7 +1463,8 @@ export function relinkWorld(world: World, cfg: Config, opts: { dryRun?: boolean 
     if (!atype) continue;
     const info = artifacts.linkInfo(world, atype, pattern);
     // Live means committed: an untracked copy is not what the ledger serves.
-    if (!info || !existsSync(info.full) || !committed(artifacts.artifactRel(world, atype, pattern))) continue;
+    if (!info || !existsSync(info.full)) continue;
+    if (opts.liveness === "head" && !committed(artifacts.artifactRel(world, atype, pattern))) continue;
     const planned = plannedLink(info.link, info.source);
     const item: RelinkItem = { pattern, artifact_type: atype, link: info.link, ...planned };
     if (!opts.dryRun && planned.action !== "unchanged" && planned.action !== "refused") {
@@ -1510,16 +1529,41 @@ function pullGit(repo: string, args: string[], network = false): git.GitResult {
   return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString(), signal, elapsedMs, timedOut: false };
 }
 
-/** `text` with `url` named as `origin` and any URL userinfo masked, so a
- * credential in the remote URL never reaches an error or a log. */
-export function redactRemote(text: string, url = ""): string {
-  const named = url ? text.split(url).join("origin") : text;
-  return named.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]*@/gi, "$1***@");
+/** The secrets a remote URL carries: its userinfo as written, user and
+ * password alone, each raw and percent-decoded. Longest first, so
+ * `user:password` is masked before its halves. */
+function urlSecrets(url: string): string[] {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/([^/@]*)@/i.exec(url) ?? /^([^/@:]+)@[^/:]+:/.exec(url);
+  if (!m || !m[1]) return [];
+  const info = m[1];
+  const cut = info.indexOf(":");
+  const raw = cut === -1 ? [info] : [info, info.slice(0, cut), info.slice(cut + 1)];
+  const out = new Set<string>();
+  for (const v of raw) {
+    out.add(v);
+    try {
+      out.add(decodeURIComponent(v));
+    } catch (e) {
+      // A malformed escape cannot be decoded, so the raw form is all git could print.
+      if (!(e instanceof URIError)) throw e;
+    }
+  }
+  return [...out].filter((v) => v.length > 0).sort((a, b) => b.length - a.length);
 }
 
+/** `text` with `url` named as `origin` and every value of its userinfo
+ * masked, wherever git printed it: with a scheme, bare in a trace, decoded. */
+export function redactRemote(text: string, url = ""): string {
+  let out = url ? text.split(url).join("origin") : text;
+  for (const secret of urlSecrets(url)) out = out.split(secret).join("***");
+  return out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]*@/gi, "$1***@");
+}
+
+/** Built from redacted parts: the fixed `git` prefix is never itself masked
+ * when the user name happens to be `git`. */
 function pullFailure(args: string[], res: git.GitResult, url = ""): GitError {
-  const msg = `git ${args.join(" ")}: ${(res.stderr || res.stdout).trim() || `exited ${res.code}`}`;
-  return new GitError(redactRemote(msg, url), redactRemote(res.stderr, url));
+  const detail = redactRemote((res.stderr || res.stdout).trim(), url) || `exited ${res.code}`;
+  return new GitError(`git ${redactRemote(args.join(" "), url)}: ${detail}`, redactRemote(res.stderr, url));
 }
 
 function pullGitOk(repo: string, args: string[], network = false): string {
@@ -1529,7 +1573,7 @@ function pullGitOk(repo: string, args: string[], network = false): string {
 }
 
 /** A network call naming the remote by URL. Every failure, including a
- * timeout, is reported with the URL redacted. */
+ * timeout, is reported with the URL and its credentials redacted. */
 function pullRemoteOk(repo: string, url: string, args: string[]): string {
   let res: git.GitResult;
   try {
@@ -1605,11 +1649,12 @@ function dirtyReason(paths: string[]): string {
   return `uncommitted changes in ${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}`;
 }
 
-let pullProbe: ((repo: string) => void) | null = null;
+type PullPhase = "fetched" | "reaped";
+let pullProbe: ((repo: string, phase: PullPhase) => void) | null = null;
 
 /** Test seam: runs after the fetch and before the ancestry check and the
  * pre-merge recheck, so a test can change the checkout mid-pull. */
-export function setPullProbe(fn: ((repo: string) => void) | null): void {
+export function setPullProbe(fn: ((repo: string, phase: PullPhase) => void) | null): void {
   pullProbe = fn;
 }
 
@@ -1655,7 +1700,7 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   // also names a configured remote with its own fetch mappings.
   pullRemoteOk(repo, url, ["fetch", "--refmap=", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", url, `+${want}:${pullRef}`]);
   const to = pullGitOk(repo, ["rev-parse", "--verify", `${pullRef}^{commit}`]);
-  pullProbe?.(repo);
+  pullProbe?.(repo, "fetched");
   if (to === from) return still(null);
   if (!pullIsAncestor(repo, from, to)) {
     const ahead = pullIsAncestor(repo, to, from);
@@ -1694,7 +1739,8 @@ export function pullDefault(world: World, cfg: Config): PullResult {
     if (out.kind === "removed") reaped.push({ pattern, link: info.link });
     else if (out.kind === "kept") kept.push({ pattern, link: info.link, reason: out.reason });
   }
-  const links = relinkWorld(world, cfg);
+  pullProbe?.(repo, "reaped");
+  const links = relinkWorld(world, cfg, { liveness: "head" });
   const gone: string[] = [];
   for (const { pattern, link } of reaped) {
     try {

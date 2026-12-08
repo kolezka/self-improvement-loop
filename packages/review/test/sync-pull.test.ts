@@ -2,9 +2,9 @@
 // origin and reconciles skill and agent links from the ledger diff.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type World } from "@sil/core";
+import { GitError, type World } from "@sil/core";
 import { git } from "@sil/curriculum";
 import * as review from "../src/index.ts";
 import { cleanupEnv, makeCfg, makeWorld, silEnv, skillBody, type TestEnv } from "../../curriculum/test/fixtures.ts";
@@ -15,7 +15,10 @@ let env: TestEnv;
 beforeEach(() => {
   env = silEnv();
 });
-afterEach(() => cleanupEnv(env));
+afterEach(() => {
+  review.setPullProbe(null);
+  cleanupEnv(env);
+});
 
 const g = (repo: string, args: string[]): string => git.git(repo, args);
 
@@ -158,7 +161,7 @@ describe("pullDefault", () => {
     const out = review.pullDefault(m.world, config);
 
     expect(out.removed).toEqual([]);
-    expect(out.kept.map((k) => k.reason)).toEqual([`points to ${gone}, outside this world's target ${m.follower}`]);
+    expect(out.kept.map((k) => k.reason)).toEqual([`points to ${gone}, outside ${m.follower}`]);
     expect(readlinkSync(skillLink())).toBe(gone);
   });
 
@@ -269,4 +272,213 @@ describe("pullDefault", () => {
 
     expect(out).toMatchObject({ pulled: false, from: before, to: before, reason: null, links: null, removed: [] });
   });
+});
+
+// --- fix round 1 -------------------------------------------------------------
+
+function globalConfig(lines: string): void {
+  writeFileSync(join(env.root, "gitconfig"), lines, "utf8");
+}
+
+const refs = (repo: string): string => g(repo, ["for-each-ref", "--format=%(refname) %(objectname)"]);
+const indexBytes = (repo: string): Buffer => readFileSync(join(repo, ".git", "index"));
+
+describe("pullDefault leaves the operator's git state alone", () => {
+  test("fetch never touches refs/remotes/origin, configured mappings or pruning", () => {
+    const m = machines();
+    g(m.follower, ["config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/remotes/mirror/*"]);
+    g(m.follower, ["config", "fetch.prune", "true"]);
+    g(m.follower, ["update-ref", "refs/remotes/origin/gone", head(m.follower)]);
+    const before = refs(m.follower).split("\n").filter((l) => l.startsWith("refs/remotes/"));
+    const sha = acceptSkill(m);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+
+    expect(out.to).toBe(sha);
+    expect(refs(m.follower).split("\n").filter((l) => l.startsWith("refs/remotes/"))).toEqual(before);
+  });
+
+  test("a refused pull leaves the index file byte-identical", () => {
+    const m = machines();
+    // A stat-stale entry: an opportunistic status refresh would rewrite the index.
+    const future = new Date(Date.now() + 60_000);
+    utimesSync(join(m.follower, "promotions.json"), future, future);
+    write(m.follower, "local.txt", "local\n");
+    commitAll(m.follower, ["local.txt"], "chore: local");
+    utimesSync(join(m.follower, "promotions.json"), future, new Date(Date.now() + 120_000));
+    acceptSkill(m);
+    const index = indexBytes(m.follower);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+
+    expect(out.reason).toContain("diverged");
+    expect(indexBytes(m.follower).equals(index)).toBe(true);
+  });
+
+  test("global squash mergeOptions and autoStash: the fast-forward still moves HEAD and leaves a clean index", () => {
+    globalConfig("[branch \"main\"]\n\tmergeOptions = --squash\n[merge]\n\tautoStash = true\n");
+    const m = machines();
+    const sha = acceptSkill(m);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+
+    expect(out.pulled).toBe(true);
+    expect(head(m.follower)).toBe(sha);
+    expect(g(m.follower, ["status", "--porcelain"])).toBe("");
+  });
+
+  test("global squash and autoStash: a refused fast-forward changes no HEAD, index or file", () => {
+    globalConfig("[branch \"main\"]\n\tmergeOptions = --squash\n[merge]\n\tautoStash = true\n");
+    const m = machines();
+    const before = head(m.follower);
+    write(m.follower, `skills/${P}/SKILL.md`, "operator draft\n");
+    acceptSkill(m);
+    const index = indexBytes(m.follower);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+
+    expect(out.pulled).toBe(false);
+    expect(out.reason).toContain("fast-forward refused");
+    expect(head(m.follower)).toBe(before);
+    expect(indexBytes(m.follower).equals(index)).toBe(true);
+    expect(readFileSync(join(m.follower, "skills", P, "SKILL.md"), "utf8")).toBe("operator draft\n");
+    expect(g(m.follower, ["stash", "list"])).toBe("");
+  });
+
+  test("an ignored file in the way is not overwritten", () => {
+    const m = machines();
+    const before = head(m.follower);
+    writeFileSync(join(m.follower, ".git", "info", "exclude"), "skills/\n", "utf8");
+    write(m.follower, `skills/${P}/SKILL.md`, "ignored local copy\n");
+    acceptSkill(m);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+
+    expect(out.pulled).toBe(false);
+    expect(out.reason).toContain("fast-forward refused");
+    expect(head(m.follower)).toBe(before);
+    expect(readFileSync(join(m.follower, "skills", P, "SKILL.md"), "utf8")).toBe("ignored local copy\n");
+  });
+});
+
+describe("pullDefault merges only what it checked", () => {
+  for (const [name, change, expected] of [
+    ["another branch checked out", (repo: string) => g(repo, ["checkout", "-q", "-b", "feat/raced"]), "branch"],
+    ["HEAD moved", (repo: string) => commitAll(repo, (write(repo, "raced.txt", "x\n"), ["raced.txt"]), "chore: raced"), "HEAD"],
+    ["tree dirtied", (repo: string) => write(repo, "promotions.json", "{}\n"), "uncommitted"],
+  ] as const) {
+    test(`${name} after the checks: nothing merges`, () => {
+      const m = machines();
+      acceptSkill(m);
+      let after = "";
+      review.setPullProbe((repo) => {
+        change(repo);
+        after = head(repo);
+      });
+
+      const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+
+      expect(out.pulled).toBe(false);
+      expect(out.reason).toContain("changed while pulling");
+      expect(out.reason).toContain(expected);
+      expect(head(m.follower)).toBe(after);
+      expect(g(m.follower, ["rev-parse", "refs/heads/main"])).not.toBe(out.to);
+    });
+  }
+
+  test("an ancestry probe that errors is a GitError, not divergence", () => {
+    const m = machines();
+    write(m.curator, "a.txt", "a\n");
+    const middle = commitAll(m.curator, ["a.txt"], "chore: a");
+    acceptSkill(m);
+    review.setPullProbe((repo) => {
+      rmSync(join(repo, ".git", "objects", middle.slice(0, 2), middle.slice(2)));
+    });
+
+    expect(() => review.pullDefault(m.world, makeCfg({ worlds: [m.world] }))).toThrow(GitError);
+  });
+});
+
+describe("pullDefault lets the ledger decide which links go", () => {
+  test("a retirement that leaves the artifact file on disk removes the link, and relinkWorld does not bring it back", () => {
+    const m = machines();
+    acceptSkill(m);
+    const config = makeCfg({ worlds: [m.world] });
+    review.pullDefault(m.world, config);
+    write(m.curator, "promotions.json", ledger({ [P]: { status: "retired", artifact_type: "skill" } }));
+    commitAll(m.curator, ["promotions.json"], `feat(skill): retire ${P}, file kept`);
+    g(m.curator, ["push", "-q", "origin", "main"]);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(existsSync(join(m.follower, "skills", P, "SKILL.md"))).toBe(true);
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(out.links!.items).toEqual([]);
+    review.relinkWorld(m.world, config);
+    expect(() => lstatSync(skillLink())).toThrow();
+  });
+
+  test("a dangling link that leaves the world through an intermediate symlink is kept", () => {
+    const m = machines();
+    acceptSkill(m);
+    const config = makeCfg({ worlds: [m.world] });
+    review.pullDefault(m.world, config);
+    // Inside the target lexically, but `escape` leads somewhere else.
+    const elsewhere = join(env.tmp, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    symlinkSync(elsewhere, join(m.follower, "escape"), "dir");
+    writeFileSync(join(m.follower, ".git", "info", "exclude"), "escape\n", "utf8");
+    const through = join(m.follower, "escape", "gone", P);
+    rmSync(skillLink());
+    symlinkSync(through, skillLink(), "dir");
+    retireSkill(m);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.pulled).toBe(true);
+    expect(out.removed).toEqual([]);
+    expect(out.kept.map((k) => k.link)).toEqual([skillLink()]);
+    expect(readlinkSync(skillLink())).toBe(through);
+  });
+
+  test("a per-item error other than absence is kept with its reason and the pass goes on", () => {
+    const m = machines();
+    acceptSkill(m);
+    const config = makeCfg({ worlds: [m.world] });
+    review.pullDefault(m.world, config);
+    // A link through a loop cannot be resolved (ELOOP), which is not absence.
+    const loop = join(env.tmp, "loop");
+    symlinkSync(loop, loop);
+    rmSync(skillLink());
+    symlinkSync(join(loop, P), skillLink(), "dir");
+    retireSkill(m);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.pulled).toBe(true);
+    expect(out.removed).toEqual([]);
+    expect(out.kept.map((k) => k.link)).toEqual([skillLink()]);
+    expect(out.kept[0]!.reason).toContain("ELOOP");
+    expect(out.links).not.toBeNull();
+    expect(readlinkSync(skillLink())).toBe(join(loop, P));
+  });
+});
+
+test("a re-home that leaves the old skill file on disk removes the skill link", () => {
+  const m = machines();
+  acceptSkill(m);
+  const config = makeCfg({ worlds: [m.world] });
+  review.pullDefault(m.world, config);
+  write(m.curator, `agents/${P}.md`, skillBody(P));
+  write(m.curator, "promotions.json", ledger({ [P]: { status: "promoted", artifact_type: "agent" } }));
+  commitAll(m.curator, [`agents/${P}.md`, "promotions.json"], `feat(agent): re-home ${P}, skill file kept`);
+  g(m.curator, ["push", "-q", "origin", "main"]);
+
+  const out = review.pullDefault(m.world, config);
+
+  expect(existsSync(join(m.follower, "skills", P, "SKILL.md"))).toBe(true);
+  expect(out.removed).toEqual([skillLink()]);
+  expect(() => lstatSync(skillLink())).toThrow();
+  expect(out.links!.items.map((i) => [i.artifact_type, i.action])).toEqual([["agent", "linked"]]);
 });

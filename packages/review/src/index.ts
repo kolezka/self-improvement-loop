@@ -14,7 +14,7 @@
 import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   type ArtifactType,
   type Config,
@@ -1195,16 +1195,20 @@ export function relink(world: World, pattern: string, artifactType: ArtifactType
   if (isLink) {
     const current = resolve(dirname(link), readlinkSync(link));
     if (current === resolve(source) && live) return link;
+    // Retired: the one guarded unlink pull also uses. A link it cannot prove
+    // is this world's stays, as another world's link always has.
+    if (!live) {
+      reapLink(link, dirname(source));
+      return null;
+    }
     // Worlds may share a link dir. A link that resolves to something real
     // outside this world's skill or agent dir belongs to another world: never
     // reap it on retire, never take it over on accept.
     if (existsSync(current) && !isWithin(realOr(current), realOr(dirname(source)))) {
-      if (!live) return null;
       throw new ReviewError(`${link} points to ${current}, outside this world's ${dirname(source)} (another world's link?); refusing to replace it. Remove it by hand and relink.`);
     }
-    // Ours (or dangling): reap it when the artifact is retired, else replace it.
+    // Ours (or dangling): replace it.
     unlinkSync(link);
-    if (!live) return null;
   } else if (existsSync(link)) {
     throw new ReviewError(refuseReplace(link));
   }
@@ -1289,6 +1293,55 @@ function realOr(p: string): string {
   }
 }
 
+export type ReapOutcome = { kind: "absent" } | { kind: "removed" } | { kind: "kept"; reason: string };
+
+/** `p` with every symlink resolved, including in the ancestors of a suffix
+ * that does not exist. Only ENOENT walks up: any other failure (ELOOP,
+ * EACCES) throws, because then nobody knows where the path leads. */
+function realThroughAncestors(p: string): string {
+  let head = p;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(head), ...tail);
+    } catch (err) {
+      if (fsx.errnoCode(err) !== "ENOENT") throw err;
+    }
+    const up = dirname(head);
+    if (up === head) return p;
+    tail.unshift(basename(head));
+    head = up;
+  }
+}
+
+/** Remove `link` only when it is a symlink whose target, resolved through
+ * every existing ancestor, lies inside `owner`. Anything else stays and says
+ * why; only a missing link is absent. Never throws. */
+export function reapLink(link: string, owner: string): ReapOutcome {
+  let current: string;
+  try {
+    if (!lstatSync(link).isSymbolicLink()) return { kind: "kept", reason: "not a symlink; never removed" };
+    current = resolve(dirname(link), readlinkSync(link));
+  } catch (err) {
+    if (fsx.errnoCode(err) === "ENOENT") return { kind: "absent" };
+    return { kind: "kept", reason: `cannot read the link: ${fsx.errnoCode(err)}` };
+  }
+  let inside: boolean;
+  try {
+    inside = isWithin(realThroughAncestors(current), realThroughAncestors(resolve(owner)));
+  } catch (err) {
+    return { kind: "kept", reason: `cannot resolve where ${current} leads: ${fsx.errnoCode(err)}` };
+  }
+  if (!inside) return { kind: "kept", reason: `points to ${current}, outside ${resolve(owner)}` };
+  try {
+    unlinkSync(link);
+  } catch (err) {
+    if (fsx.errnoCode(err) === "ENOENT") return { kind: "absent" };
+    return { kind: "kept", reason: `cannot remove the link: ${fsx.errnoCode(err)}` };
+  }
+  return { kind: "removed" };
+}
+
 /** Symlinks in other worlds' skill link dirs and agent dirs that resolve
  * into this world's target repo. Read-only: an operator decides what to
  * remove. */
@@ -1343,6 +1396,8 @@ export function relinkWorld(world: World, cfg: Config, opts: { dryRun?: boolean 
     const entry = ledger.entries[pattern]!;
     const atype = entry.artifact_type;
     if ((atype !== "skill" && atype !== "agent") || entry.external_path) continue;
+    // A retirement is the ledger's word, even with its file still on disk.
+    if (entry.status === "retired") continue;
     const info = artifacts.linkInfo(world, atype, pattern);
     if (!info || !existsSync(info.full)) continue;
     const planned = plannedLink(info.link, info.source);
@@ -1384,11 +1439,11 @@ export interface PullResult {
 const PULL_LOCAL_TIMEOUT_MS = 60_000;
 const PULL_NET_TIMEOUT_MS = 120_000;
 
-/** git in the operator's own checkout: their hooks never fire and no prompt
- * can hang a background worker. */
+/** git in the operator's own checkout: their hooks never fire, no prompt can
+ * hang a background worker, and a read never refreshes their index. */
 function pullGit(repo: string, args: string[], network = false): git.GitResult {
   const timeout = network ? PULL_NET_TIMEOUT_MS : PULL_LOCAL_TIMEOUT_MS;
-  const full = ["-c", "core.hooksPath=/dev/null", ...args];
+  const full = ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", ...args];
   const started = Date.now();
   let proc;
   try {
@@ -1409,31 +1464,50 @@ function pullGit(repo: string, args: string[], network = false): git.GitResult {
   return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString(), signal, elapsedMs, timedOut: false };
 }
 
+function pullFailure(args: string[], res: git.GitResult): GitError {
+  return new GitError(`git ${args.join(" ")}: ${(res.stderr || res.stdout).trim() || `exited ${res.code}`}`, res.stderr);
+}
+
 function pullGitOk(repo: string, args: string[], network = false): string {
   const res = pullGit(repo, args, network);
-  if (res.code !== 0) throw new GitError(`git ${args.join(" ")}: ${(res.stderr || res.stdout).trim() || `exited ${res.code}`}`, res.stderr);
+  if (res.code !== 0) throw pullFailure(args, res);
   return res.stdout.trim();
+}
+
+/** Exit 1 is "not an ancestor". Any other failure (a missing object, a bad
+ * repo) is an error, never read as divergence. */
+function pullIsAncestor(repo: string, ancestor: string, descendant: string): boolean {
+  const args = ["merge-base", "--is-ancestor", ancestor, descendant];
+  const res = pullGit(repo, args);
+  if (res.code === 0) return true;
+  if (res.code === 1) return false;
+  throw pullFailure(args, res);
+}
+
+/** Whether `rel` is in the tree of commit `sha`. */
+function pullInTree(repo: string, sha: string, rel: string): boolean {
+  const path = git.treePath(rel);
+  if (path === null) throw new ReviewError(`${JSON.stringify(rel)} is outside the repository`);
+  return pullGitOk(repo, ["--literal-pathspecs", "ls-tree", "-z", "--name-only", sha, "--", path]).split("\0").includes(path);
 }
 
 /** The ledger at a commit. Absent is an empty ledger; unreadable throws, so a
  * parse failure never reads as "every row is gone" and reaps every link. */
 function pullLedgerAt(world: World, repo: string, sha: string): Ledger {
-  const rel = git.treePath(ledgerRel(world));
-  if (rel === null) throw new ReviewError(`the ledger path ${JSON.stringify(ledgerRel(world))} is outside the repository`);
-  const listed = pullGitOk(repo, ["--literal-pathspecs", "ls-tree", "-z", "--name-only", sha, "--", rel]);
-  if (!listed.split("\0").includes(rel)) return parseLedger("{}");
-  const text = pullGit(repo, ["cat-file", "blob", `${sha}:${rel}`]);
-  if (text.code !== 0) throw new GitError(`git cat-file blob ${sha}:${rel}: exited ${text.code}`, text.stderr);
+  const rel = ledgerRel(world);
+  if (!pullInTree(repo, sha, rel)) return parseLedger("{}");
+  const path = git.treePath(rel)!;
+  const text = pullGitOk(repo, ["cat-file", "blob", `${sha}:${path}`]);
   try {
-    return parseLedger(text.stdout, `${sha}:${rel}`);
+    return parseLedger(text, `${sha}:${path}`);
   } catch (e) {
-    throw new ReviewError(`the ledger at ${sha.slice(0, 12)}:${rel} is unreadable; not reconciling links: ${(e as Error).message}`);
+    throw new ReviewError(`the ledger at ${sha.slice(0, 12)}:${path} is unreadable; not reconciling links: ${(e as Error).message}`);
   }
 }
 
-/** The branch origin's HEAD names, or null when origin reports no symref. */
-function originDefault(repo: string): string | null {
-  const out = pullGitOk(repo, ["ls-remote", "--symref", "origin", "HEAD"], true);
+/** The branch the remote's HEAD names, or null when it reports no symref. */
+function remoteDefault(repo: string, url: string): string | null {
+  const out = pullGitOk(repo, ["ls-remote", "--symref", "--", url, "HEAD"], true);
   for (const line of out.split("\n")) {
     const m = /^ref: refs\/heads\/(\S+)\tHEAD$/.exec(line);
     if (m) return m[1]!;
@@ -1441,102 +1515,114 @@ function originDefault(repo: string): string | null {
   return null;
 }
 
-/** A row that served a linkable artifact at the old commit and no longer
- * serves the same one at the new commit. Returns the old type, or null. */
-function droppedLinkType(world: World, before: PromotionEntry, after: PromotionEntry | undefined): "skill" | "agent" | null {
+/** The checked-out branch ref, or null on a detached HEAD. */
+function symbolicHead(repo: string): string | null {
+  const args = ["symbolic-ref", "-q", "HEAD"];
+  const res = pullGit(repo, args);
+  if (res.code === 0) return res.stdout.trim();
+  if (res.code === 1) return null;
+  throw pullFailure(args, res);
+}
+
+/** Tracked or staged changes. Untracked files are not counted: a
+ * fast-forward that would overwrite one refuses on its own. */
+function trackedChanges(repo: string): string[] {
+  const args = ["status", "--porcelain", "-z", "--untracked-files=no"];
+  const res = pullGit(repo, args);
+  if (res.code !== 0) throw pullFailure(args, res);
+  return res.stdout.split("\0").filter((rec) => rec.length > 3).map((rec) => rec.slice(3));
+}
+
+function dirtyReason(paths: string[]): string {
+  return `uncommitted changes in ${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}`;
+}
+
+let pullProbe: ((repo: string) => void) | null = null;
+
+/** Test seam: runs after the fetch and before the ancestry check and the
+ * pre-merge recheck, so a test can change the checkout mid-pull. */
+export function setPullProbe(fn: ((repo: string) => void) | null): void {
+  pullProbe = fn;
+}
+
+/** A row that served a linkable artifact at the old commit and does not serve
+ * the same one at the new commit, by the ledger and the new commit's tree,
+ * never by what is on disk. Returns the old type, or null. */
+function droppedLinkType(world: World, repo: string, to: string, before: PromotionEntry, after: PromotionEntry | undefined): "skill" | "agent" | null {
   const oldType = entryType(before);
   if ((oldType !== "skill" && oldType !== "agent") || before.status !== "promoted" || before.external_path) return null;
   if (!after || after.status !== "promoted" || after.external_path || entryType(after) !== oldType) return oldType;
-  const info = artifacts.linkInfo(world, oldType, before.pattern);
-  return info && existsSync(info.full) ? null : oldType;
+  return pullInTree(repo, to, artifacts.artifactRel(world, oldType, before.pattern)) ? null : oldType;
 }
 
-/** Remove one dropped pattern's link only when it is a symlink into this
- * world's target. The unlink itself goes through `relink`, the reaping path
- * accept and retire use; anything it leaves behind is reported. */
-function reapDropped(world: World, pattern: string, atype: "skill" | "agent", removed: string[], kept: KeptLink[]): void {
-  const info = artifacts.linkInfo(world, atype, pattern);
-  if (!info) return;
-  const { link } = info;
-  let isLink: boolean;
-  try {
-    isLink = lstatSync(link).isSymbolicLink();
-  } catch (err) {
-    if (fsx.errnoCode(err) === "ENOENT") return;
-    throw err;
-  }
-  if (!isLink) {
-    kept.push({ pattern, link, reason: "not a symlink; never removed" });
-    return;
-  }
-  const root = resolve(targetRoot(world));
-  const current = resolve(dirname(link), readlinkSync(link));
-  if (!isWithin(current, root) && !isWithin(realOr(current), realOr(root))) {
-    kept.push({ pattern, link, reason: `points to ${current}, outside this world's target ${root}` });
-    return;
-  }
-  try {
-    relink(world, pattern, atype);
-  } catch (e) {
-    kept.push({ pattern, link, reason: (e as Error).message });
-    return;
-  }
-  let still = true;
-  try {
-    lstatSync(link);
-  } catch {
-    still = false;
-  }
-  if (still) kept.push({ pattern, link, reason: `still resolves to ${current}; left in place` });
-  else removed.push(link);
-}
-
-/** Fast-forward the target's default branch to origin's and reconcile links.
+/** Fast-forward the target's default branch to the remote's and reconcile links.
  *
- * The caller holds the worker lock. The default branch is the one origin's
+ * The caller holds the worker lock. The default branch is the one the remote's
  * HEAD names, never a guess. Nothing moves unless that branch is checked out,
- * the tree has no tracked or staged change (untracked files are ignored: a
- * fast-forward that would overwrite one refuses on its own) and the fetched
- * commit descends from the current one. The only write to the checkout is
- * `merge --ff-only` of the exact fetched commit. */
+ * the tree has no tracked or staged change, and the fetched commit descends
+ * from the current one. The fetch writes only a private ref and the only write
+ * to the checkout is a fast-forward to the exact fetched commit, with the
+ * operator's merge options, autostash and ignored-file overwrite all off. */
 export function pullDefault(world: World, cfg: Config): PullResult {
   const repo = targetRoot(world);
   const from = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
   const still = (reason: string | null, to = from): PullResult => ({ pulled: false, from, to, reason, links: null, removed: [], kept: [] });
 
-  const branch = originDefault(repo);
+  // By URL: a fetch from the named remote applies its configured refspecs and
+  // pruning to refs/remotes/origin/*, which are the operator's.
+  const url = pullGitOk(repo, ["remote", "get-url", "origin"]);
+  const branch = remoteDefault(repo, url);
   if (branch === null) return still("origin reports no HEAD branch; not guessing the default branch");
-  const current = pullGitOk(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  if (current !== branch) {
-    const what = current === "HEAD" ? "a detached HEAD is checked out" : `branch ${current} is checked out`;
+  const want = `refs/heads/${branch}`;
+  const symref = symbolicHead(repo);
+  if (symref !== want) {
+    const what = symref === null ? "a detached HEAD is checked out" : `branch ${symref.replace(/^refs\/heads\//, "")} is checked out`;
     return still(`${what}, not the default branch ${branch}`);
   }
-  const status = pullGit(repo, ["status", "--porcelain", "-z", "--untracked-files=no"]);
-  if (status.code !== 0) throw new GitError(`git status: ${status.stderr.trim() || `exited ${status.code}`}`, status.stderr);
-  const dirty = status.stdout.split("\0").filter((rec) => rec.length > 3).map((rec) => rec.slice(3));
-  if (dirty.length > 0) return still(`uncommitted changes in ${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ` and ${dirty.length - 5} more` : ""}`);
+  const dirty = trackedChanges(repo);
+  if (dirty.length > 0) return still(dirtyReason(dirty));
 
-  const tracking = `refs/remotes/origin/${branch}`;
-  pullGitOk(repo, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "origin", `+refs/heads/${branch}:${tracking}`], true);
-  const to = pullGitOk(repo, ["rev-parse", "--verify", `${tracking}^{commit}`]);
+  const pullRef = `refs/sil/pull/${branch}`;
+  pullGitOk(repo, ["fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", url, `+${want}:${pullRef}`], true);
+  const to = pullGitOk(repo, ["rev-parse", "--verify", `${pullRef}^{commit}`]);
+  pullProbe?.(repo);
   if (to === from) return still(null);
-  if (pullGit(repo, ["merge-base", "--is-ancestor", from, to]).code !== 0) {
-    const ahead = pullGit(repo, ["merge-base", "--is-ancestor", to, from]).code === 0;
-    return still(ahead ? `${branch} is ahead of origin/${branch}; nothing to pull` : `${branch} and origin/${branch} have diverged`, to);
+  if (!pullIsAncestor(repo, from, to)) {
+    const ahead = pullIsAncestor(repo, to, from);
+    return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
   }
-
   const before = pullLedgerAt(world, repo, from);
   const after = pullLedgerAt(world, repo, to);
-  const merge = pullGit(repo, ["merge", "--ff-only", "--no-stat", to]);
+
+  // Bound to what was checked. An operator git command between this recheck
+  // and the merge is a residual race, accepted: the worker lock cannot cover it.
+  const symrefNow = symbolicHead(repo);
+  if (symrefNow !== want) return still(`checkout changed while pulling: branch is now ${symrefNow ?? "a detached HEAD"}, not ${branch}`, to);
+  const headNow = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (headNow !== from) return still(`checkout changed while pulling: HEAD moved from ${from} to ${headNow}`, to);
+  const dirtyNow = trackedChanges(repo);
+  if (dirtyNow.length > 0) return still(`checkout changed while pulling: ${dirtyReason(dirtyNow)}`, to);
+
+  const merge = pullGit(repo, [
+    "-c", `branch.${branch}.mergeOptions=`,
+    "-c", "merge.autoStash=false",
+    "merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", "--no-stat", to,
+  ]);
   if (merge.code !== 0) return still(`fast-forward refused: ${(merge.stderr || merge.stdout).trim() || `exited ${merge.code}`}`, to);
   const now = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
   if (now !== to) throw new GitError(`after merge --ff-only ${to}, HEAD is ${now}`);
 
+  const root = targetRoot(world);
   const removed: string[] = [];
   const kept: KeptLink[] = [];
   for (const pattern of Object.keys(before.entries).sort()) {
-    const atype = droppedLinkType(world, before.entries[pattern]!, Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined);
-    if (atype) reapDropped(world, pattern, atype, removed, kept);
+    const atype = droppedLinkType(world, repo, to, before.entries[pattern]!, Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined);
+    if (!atype) continue;
+    const info = artifacts.linkInfo(world, atype, pattern);
+    if (!info) continue;
+    const out = reapLink(info.link, root);
+    if (out.kind === "removed") removed.push(info.link);
+    else if (out.kind === "kept") kept.push({ pattern, link: info.link, reason: out.reason });
   }
   return { pulled: true, from, to, reason: null, links: relinkWorld(world, cfg), removed, kept };
 }

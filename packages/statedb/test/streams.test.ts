@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { paths, StateReadError, StateWriteError } from "@sil/core";
-import { appendRecord, closeState, exportJsonl, openState, readRecords, replaceStream } from "../src/index.ts";
+import { appendRecord, closeState, exportJsonl, openState, readRecords, readRowsAfter, replaceStream } from "../src/index.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};
@@ -190,5 +190,26 @@ describe("exportJsonl and replaceStream", () => {
     const read = caught(() => exportJsonl("human"));
     expect(read).toBeInstanceOf(StateReadError);
     expect((read as Error).message.startsWith("the human feedback log cannot be read (")).toBe(true);
+  });
+});
+
+describe("readRowsAfter", () => {
+  test("rows of one stream past an id, in id order, at most limit", () => {
+    appendRecord("critic", { world: "default", n: 1 });
+    appendRecord("human", { world: "default", n: 2 });
+    appendRecord("critic", { n: 3 });
+    appendRecord("critic", { world: "other", n: 4 });
+    const ids = (openState().query("SELECT id FROM log_records WHERE stream = 'critic' ORDER BY id").all() as { id: number }[]).map((r) => r.id);
+    expect(readRowsAfter("critic", 0, 10)).toEqual([
+      { id: ids[0]!, body: JSON.stringify({ world: "default", n: 1 }) },
+      { id: ids[1]!, body: JSON.stringify({ n: 3 }) },
+      { id: ids[2]!, body: JSON.stringify({ world: "other", n: 4 }) },
+    ]);
+    expect(readRowsAfter("critic", ids[0]!, 1).map((r) => r.id)).toEqual([ids[1]!]);
+    expect(readRowsAfter("critic", ids[2]!, 10)).toEqual([]);
+  });
+
+  test("a per-world stream is refused", () => {
+    expect(caught(() => readRowsAfter("payload_samples", 0, 10))).toBeInstanceOf(Error);
   });
 });

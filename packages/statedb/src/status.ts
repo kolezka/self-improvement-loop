@@ -73,7 +73,7 @@ const STREAM_NAMES = (Object.keys(STREAMS) as Stream[]).filter((stream) => !STRE
 type DocStore = DocName | "aliases";
 const DOC_STORES = (Object.keys(STORES) as StoreName[]).filter((store) => STORES[store].kind !== "stream") as DocStore[];
 const isDocStore = (store: string): store is DocStore => (DOC_STORES as string[]).includes(store);
-const PER_WORLD_DOC_STORES = DOC_STORES.filter((store) => STORES[store].perWorld) as ("refine_attempts" | "aliases")[];
+const PER_WORLD_DOC_STORES = DOC_STORES.filter((store) => STORES[store].perWorld) as Exclude<PerWorldStore, "payload_samples">[];
 const GLOBAL_DOC_STORES = DOC_STORES.filter((store) => !STORES[store].perWorld);
 const PER_WORLD_STORES: readonly PerWorldStore[] = [...PER_WORLD_DOC_STORES, "payload_samples"];
 

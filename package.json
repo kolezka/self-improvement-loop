@@ -36,6 +36,7 @@
     "@sil/review": "workspace:*",
     "@sil/statedb": "workspace:*",
     "@sil/store": "workspace:*",
+    "@sil/sync": "workspace:*",
     "@sil/transcript": "workspace:*",
     "@sil/worker": "workspace:*",
     "@types/bun": "^1.4.2",

@@ -36,6 +36,7 @@ export {
   type ReadMode,
   type ReadResult,
   readRecords,
+  readRowsAfter,
   replaceStream,
   type ReplaceResult,
   type Stream,

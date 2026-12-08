@@ -545,7 +545,7 @@ function claimByRename(target: Claimable): boolean {
 /** Global stores in import order: the streams, then the global documents.
  * A function, not a constant: stores.ts and this module import each other. */
 const globalStores = (): StoreName[] => (Object.keys(STORES) as StoreName[]).filter((store) => !STORES[store].perWorld);
-const PER_WORLD_STORES = ["refine_attempts", "aliases", "payload_samples"] as const;
+const PER_WORLD_STORES = ["refine_attempts", "aliases", "payload_samples", "sync_state"] as const;
 
 /** Import one store into `result`, collecting its failure instead of throwing. */
 function importInto(db: Database, ref: StoreRef, result: ImportAllResult): void {

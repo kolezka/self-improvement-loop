@@ -159,6 +159,26 @@ export function readRecords(stream: Stream, mode: ReadMode, world?: string): Rea
   return result;
 }
 
+/** Rows of a global stream with an id past `afterId`, in id order, at most
+ * `limit`. Bodies are the stored JSON text. Throws StateReadError. */
+export function readRowsAfter(stream: Stream, afterId: number, limit: number): { id: number; body: string }[] {
+  if (STREAMS[stream].perWorld) throw new Error(`readRowsAfter reads global streams only, not ${stream}`);
+  const { ref, label } = readTarget(stream, undefined);
+  try {
+    ensureImported(ref);
+  } catch (error) {
+    throw strictImportError(stream, error);
+  }
+  try {
+    return openState().query("SELECT id, body FROM log_records WHERE stream = ? AND id > ? ORDER BY id LIMIT ?").all(stream, afterId, limit) as {
+      id: number;
+      body: string;
+    }[];
+  } catch (error) {
+    throw new StateReadError(`${label} cannot be read (${reasonOf(error)})`);
+  }
+}
+
 const plural = (n: number, word: string): string => `${n} ${n === 1 ? word : `${word}s`}`;
 
 /** A stream's bodies in id order (of one world for a per-world stream), read

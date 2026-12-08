@@ -1,0 +1,15 @@
+{
+  "name": "@sil/sync",
+  "version": "1.10.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@sil/core": "workspace:*",
+    "@sil/statedb": "workspace:*",
+    "@sil/store": "workspace:*",
+    "@sil/curriculum": "workspace:*"
+  }
+}

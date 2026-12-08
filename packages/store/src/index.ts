@@ -1,5 +1,6 @@
 export * from "./reflections.ts";
 export * from "./reflection-heads.ts";
+export * from "./sync-evidence.ts";
 export * from "./aliases.ts";
 export * from "./alias-suggest.ts";
 export * from "./ledger.ts";

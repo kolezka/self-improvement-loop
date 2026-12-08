@@ -6,6 +6,19 @@ import { basename, join, relative } from "node:path";
 import YAML from "yaml";
 import { fsx, paths, Reflection, StateReadError, type Reflection as ReflectionT } from "@sil/core";
 
+/** A reflections dir read besides the world's own. One with a `machine` is a
+ * sync peer's: its reflections get ids and session ids qualified by it. */
+export type ExtraDir = string | { dir: string; machine: string };
+
+export const extraDirPath = (d: ExtraDir): string => (typeof d === "string" ? d : d.dir);
+export const extraDirMachine = (d: ExtraDir): string | null => (typeof d === "string" ? null : d.machine);
+
+/** A peer's record keyed by `(machine, id)`: the id and session id qualified, the path kept. */
+export function qualifyReflection<T extends { id: string; session_id: string | null }>(r: T, machine: string | null): T {
+  if (machine === null) return r;
+  return { ...r, id: `${machine}/${r.id}`, session_id: r.session_id === null ? null : `${machine}/${r.session_id}` };
+}
+
 export const PATTERN_RE = /^Pattern:\s*([a-z0-9]+(?:-[a-z0-9]+)*)\s*$/m;
 
 export function reflectionPattern(text: string): string | null {
@@ -233,11 +246,12 @@ export interface ReflectionScan {
  * StateReadError. A file gone mid-read is skipped; one that cannot be read or
  * does not parse is named in `unreadable`. The walk's symlink and loop
  * exclusions are the same as listReflections'. */
-export function scanReflections(world: string, extraDirs: string[] = []): ReflectionScan {
+export function scanReflections(world: string, extraDirs: ExtraDir[] = []): ReflectionScan {
   const out: ReflectionT[] = [];
   const seen = new Set<string>();
   const unreadable: string[] = [];
-  for (const d of [paths.reflectionsDir(world), ...extraDirs]) {
+  for (const entry of [paths.reflectionsDir(world), ...extraDirs]) {
+    const d = extraDirPath(entry);
     const label = (p: string): string => {
       const rel = relative(d, p);
       return rel === "" ? `the reflections dir of world ${JSON.stringify(world)}` : rel;
@@ -252,7 +266,7 @@ export function scanReflections(world: string, extraDirs: string[] = []): Reflec
         unreadable.push(label(p));
         continue;
       }
-      if (r && r.world === world) out.push(r);
+      if (r && r.world === world) out.push(qualifyReflection(r, extraDirMachine(entry)));
     }
   }
   sortNewestFirst(out);
@@ -261,7 +275,7 @@ export function scanReflections(world: string, extraDirs: string[] = []): Reflec
 
 /** Every reflection of the world, or StateReadError naming the ones that
  * cannot be read. For counts and lists the consoles show as complete. */
-export function listReflectionsStrict(world: string, extraDirs: string[] = []): ReflectionT[] {
+export function listReflectionsStrict(world: string, extraDirs: ExtraDir[] = []): ReflectionT[] {
   const scan = scanReflections(world, extraDirs);
   if (scan.unreadable.length > 0) {
     const n = scan.unreadable.length;
@@ -272,14 +286,15 @@ export function listReflectionsStrict(world: string, extraDirs: string[] = []): 
 
 /** All reflections of a world, newest first. `extraDirs` lets a world read a
  * V1 mirror tree read-only (import without copying). */
-export function listReflections(world: string, extraDirs: string[] = []): ReflectionT[] {
+export function listReflections(world: string, extraDirs: ExtraDir[] = []): ReflectionT[] {
   const out: ReflectionT[] = [];
   const seen = new Set<string>();
-  for (const d of [paths.reflectionsDir(world), ...extraDirs]) {
+  for (const entry of [paths.reflectionsDir(world), ...extraDirs]) {
+    const d = extraDirPath(entry);
     for (const { path: p } of walkMarkdown(d, seen)) {
       if (relative(d, p).startsWith("..")) continue;
       const r = parseReflection(p, world);
-      if (r && r.world === world) out.push(r);
+      if (r && r.world === world) out.push(qualifyReflection(r, extraDirMachine(entry)));
     }
   }
   sortNewestFirst(out);

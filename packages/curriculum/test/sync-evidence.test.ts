@@ -185,6 +185,22 @@ describe("a scorecard refine on the sync curator", () => {
       chmodSync(batch, 0o644);
     }
   });
+
+  test.skipIf(process.getuid?.() === 0)("an unreadable peer delivery receipt batch reaches the run report", async () => {
+    const world = syncWorld(true);
+    seedLive(world);
+    const batch = peerBatch(world, "laptop", "openclaw_rule_deliveries", [syncLine("laptop", 1, { ts: "2026-09-21T00:00:00Z", world: world.name, session_id: "s1", revisions: [] })]);
+    chmodSync(batch, 0o000);
+    try {
+      const report = await run(world, makeCfg(), opts({ apply: false }));
+      expect(report.scorecard_error).toMatch(/peer batch events\/openclaw_rule_deliveries\/00000001\.jsonl of machine "laptop" in world "default" cannot be read/);
+
+      const local = await run(syncWorld(false), makeCfg(), opts({ apply: false }));
+      expect(local.scorecard_error).toBeNull();
+    } finally {
+      chmodSync(batch, 0o644);
+    }
+  });
 });
 
 describe("the tolerant wrappers resolve aliases by own key", () => {

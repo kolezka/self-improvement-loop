@@ -142,8 +142,11 @@ describe("scorecards on the sync curator", () => {
     const token = managedRuleRevisions(managedRuleText(w), ledger.entries).get(PATTERN)!.token;
     const receipt = { world: w.name, session_id: "s-0", ts: daysAgo(1), revisions: [token] };
     appendRecord("openclaw_rule_deliveries", receipt);
-    peerBatch(w.name, "laptop", "openclaw_rule_deliveries", [peerLine("laptop", 1, receipt), peerLine("laptop", 2, { ...receipt, session_id: "s-1" }), "{not json"]);
+    const valid = [peerLine("laptop", 1, receipt), peerLine("laptop", 2, { ...receipt, session_id: "s-1" })];
+    peerBatch(w.name, "laptop", "openclaw_rule_deliveries", valid);
+    expect(cardOf(w, true).confirmed_delivery_since_revision).toEqual({ sessions: 3 });
 
+    peerBatch(w.name, "laptop", "openclaw_rule_deliveries", [...valid, "{not json"]);
     expect(cardOf(w).confirmed_delivery_since_revision).toEqual({ sessions: 3 });
     expect(scorecardDiagnostics(w, cfg([w]), { now: NOW }).peer_problems).toEqual(["laptop events/openclaw_rule_deliveries/00000001.jsonl line 3"]);
     expect(() => cardOf(w, true)).toThrow(/peer openclaw_rule_deliveries of world "default" has 1 malformed entry: laptop/);
@@ -172,5 +175,22 @@ describe("scorecards on the sync curator", () => {
 
     expect(complaints(w, cfg([w]), REF)).toEqual(["fired on docs", "too noisy"]);
     expect(complaints(world("default", false), cfg([w]), REF)).toEqual([]);
+  });
+
+  test("a peer receipt with an object-valued session id is named without voiding the valid receipts", () => {
+    const w = world();
+    promotedRule(w);
+    mkdirSync(targetRoot(w), { recursive: true });
+    writeFileSync(join(targetRoot(w), "RULES.md"), `${RULE_START}\n- Read every caller. <!--rule:${PATTERN}-->\n${RULE_END}\n`);
+    const ledger = JSON.parse(readFileSync(ledgerPath(w), "utf8")) as Ledger;
+    const token = managedRuleRevisions(managedRuleText(w), ledger.entries).get(PATTERN)!.token;
+    const receipt = { world: w.name, session_id: "s-0", ts: daysAgo(1), revisions: [token] };
+    appendRecord("openclaw_rule_deliveries", receipt);
+    // String() of this object throws: neither toString nor valueOf is callable.
+    const hostile = { toString: 1, valueOf: 1 };
+    peerBatch(w.name, "laptop", "openclaw_rule_deliveries", [peerLine("laptop", 1, receipt), peerLine("laptop", 2, { ...receipt, session_id: hostile })]);
+
+    expect(cardOf(w).confirmed_delivery_since_revision).toEqual({ sessions: 2 });
+    expect(scorecardDiagnostics(w, cfg([w]), { now: NOW }).peer_problems).toEqual([`a peer openclaw_rule_deliveries receipt ${JSON.stringify(hostile)} is not a valid receipt`]);
   });
 });

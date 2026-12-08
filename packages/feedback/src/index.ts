@@ -395,6 +395,10 @@ function evidenceRecords(world: World, stream: Stream, mode: "strict" | "toleran
 function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, now: Date, peerProblems: string[]): Map<string, { sessions: number }> {
   const none = new Map<string, { sessions: number }>();
   if (!world.rules_inject || !Object.values(ledger.entries).some((entry) => entry.status === "promoted" && servedType(entry) === "rule")) return none;
+  // Outside the catch below: a peer batch that cannot be read fails the build
+  // like every other peer stream, rather than reading as no deliveries.
+  const self = curatorSelf(world);
+  const peerReceipts = self === null ? null : readPeerEvents(world.name, "openclaw_rule_deliveries", self, strict ? "strict" : "tolerant");
   try {
     const live = managedRuleRevisions(managedRuleText(world), ledger.entries);
     if (live.size === 0) return none;
@@ -402,13 +406,11 @@ function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, no
     // `written` is the receipt as its machine wrote it; `sid` the session key,
     // qualified for a peer's so it stays apart from a local session of that name.
     const receipts: { written: Record<string, unknown>; sid: unknown; peer: string | null }[] = readRecords("openclaw_rule_deliveries", "strict").records.map((r) => ({ written: r, sid: r["session_id"], peer: null }));
-    const self = curatorSelf(world);
-    if (self !== null) {
+    if (peerReceipts !== null) {
       // A local receipt problem still voids every receipt, as before; a peer's
       // is that machine's problem, named and skipped by a tolerant build.
-      const peer = readPeerEvents(world.name, "openclaw_rule_deliveries", self, strict ? "strict" : "tolerant");
-      for (const b of peer.bad) peerProblems.push(b.line === 0 ? `${b.machine} ${b.file}` : `${b.machine} ${b.file} line ${b.line}`);
-      for (const r of peer.records) {
+      for (const b of peerReceipts.bad) peerProblems.push(b.line === 0 ? `${b.machine} ${b.file}` : `${b.machine} ${b.file} line ${b.line}`);
+      for (const r of peerReceipts.records) {
         const sid = r["session_id"];
         // readPeerEvents qualified a string id as "<machine>/<id>"; a machine id is a slug, so the first "/" splits it.
         const cut = typeof sid === "string" ? sid.indexOf("/") : -1;
@@ -421,7 +423,8 @@ function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, no
       const deliveredAt = event.success ? parseTs(event.data.ts) : null;
       if (!event.success || deliveredAt === null) {
         if (peer !== null && !strict) {
-          peerProblems.push(`${peer} openclaw_rule_deliveries receipt ${String(sid)} is not a valid receipt`);
+          // A string, or a value parsed from JSON, so JSON.stringify cannot throw where String() could.
+          peerProblems.push(`${peer} openclaw_rule_deliveries receipt ${typeof sid === "string" ? sid : JSON.stringify(sid)} is not a valid receipt`);
           continue;
         }
         throw new StateReadError("invalid OpenClaw rule delivery receipt");
@@ -433,7 +436,7 @@ function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, no
         const acceptedAt = parseTs(revision?.acceptedAt);
         if (revision?.token !== token || acceptedAt === null || deliveredAt < acceptedAt) continue;
         const sessions = sessionsByPattern.get(pattern) ?? new Set<string>();
-        sessions.add(peer === null ? event.data.session_id : String(sid));
+        sessions.add(peer === null ? event.data.session_id : (sid as string));
         sessionsByPattern.set(pattern, sessions);
       }
     }

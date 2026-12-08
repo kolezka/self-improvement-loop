@@ -784,39 +784,40 @@ describe("round 4: a directory that cannot be traversed has unknown ownership", 
   }
 });
 
-describe("round 4: credentials are redacted without damaging the diagnostic", () => {
-  /** pullDefault against `url`, with ssh replaced by a script made of `lines`. */
-  function pullError(url: string, lines: string[]): GitError {
-    const m = machines();
-    acceptSkill(m);
-    const shim = join(env.tmp, "ssh-round4.sh");
-    writeFileSync(shim, ["#!/bin/sh", ...lines, ""].join("\n"), { mode: 0o755 });
-    g(m.follower, ["remote", "set-url", "origin", url]);
-    const saved = process.env["GIT_SSH_COMMAND"];
-    process.env["GIT_SSH_COMMAND"] = shim;
-    let caught: unknown;
-    try {
-      review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
-    } catch (e) {
-      caught = e;
-    } finally {
-      if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
-      else process.env["GIT_SSH_COMMAND"] = saved;
-    }
-    expect(caught).toBeInstanceOf(GitError);
-    return caught as GitError;
+/** pullDefault against `url`, with ssh replaced by a script made of `lines`. */
+function pullError(url: string, lines: string[]): GitError {
+  const m = machines();
+  acceptSkill(m);
+  const shim = join(env.tmp, "ssh-round4.sh");
+  writeFileSync(shim, ["#!/bin/sh", ...lines, ""].join("\n"), { mode: 0o755 });
+  g(m.follower, ["remote", "set-url", "origin", url]);
+  const saved = process.env["GIT_SSH_COMMAND"];
+  process.env["GIT_SSH_COMMAND"] = shim;
+  let caught: unknown;
+  try {
+    review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+  } catch (e) {
+    caught = e;
+  } finally {
+    if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
+    else process.env["GIT_SSH_COMMAND"] = saved;
   }
+  expect(caught).toBeInstanceOf(GitError);
+  return caught as GitError;
+}
 
-  // git first probes the ssh variant with `-G` and discards that run's stderr:
-  // let the probe pass so the kill lands on the real connection.
-  const realCall = '[ "$1" = "-G" ] && exit 0';
-  // git may run the ssh command through a shell: signal git itself, not that shell.
-  const killGit = [
-    "p=$PPID",
-    'case "$(ps -o comm= -p "$p")" in *git*) ;; *) p=$(ps -o ppid= -p "$p" | tr -d " ") ;; esac',
-    'kill -TERM "$p"',
-    "exit 0",
-  ];
+// git first probes the ssh variant with `-G` and discards that run's stderr:
+// let the probe pass so the kill lands on the real connection.
+const realCall = '[ "$1" = "-G" ] && exit 0';
+// git may run the ssh command through a shell: signal git itself, not that shell.
+const killGit = [
+  "p=$PPID",
+  'case "$(ps -o comm= -p "$p")" in *git*) ;; *) p=$(ps -o ppid= -p "$p" | tr -d " ") ;; esac',
+  'kill -TERM "$p"',
+  "exit 0",
+];
+
+describe("round 4: credentials are redacted without damaging the diagnostic", () => {
   const MALFORMED = "ssh://alice:variant%25pass%ZZ@example.invalid/repo.git";
   const SCP = "git@example.invalid:repo.git";
 
@@ -876,5 +877,73 @@ describe("round 4: credentials are redacted without damaging the diagnostic", ()
 
     expect(review.redactRemote(text, "ssh://git:longpassword@example.invalid/repo.git")).toBe(text);
     expect(review.redactRemote(text, "git@example.invalid:repo.git")).toBe(text);
+  });
+});
+
+// --- fix round 5 -------------------------------------------------------------
+
+describe("round 5: the password is decoded the way git decodes it", () => {
+  const cases = [
+    { name: "%00 stays literal beside a decoded neighbour", raw: "prefix%25%00tail", decoded: "prefix%%00tail" },
+    { name: "a leading BOM is part of the value", raw: "%EF%BB%BFxy", decoded: "﻿xy" },
+  ];
+  for (const c of cases) {
+    const url = `ssh://alice:${c.raw}@example.invalid/repo.git`;
+    const say = `echo 'auth failed for ${c.decoded} today' >&2`;
+
+    test(`${c.name}: masked on a failed exit`, () => {
+      const err = pullError(url, [say, "exit 255"]);
+
+      expect(err.message).toMatch(/^git ls-remote /);
+      expect(err.message).toContain("auth failed for *** today");
+      expect(err.stderr).toContain("auth failed for *** today");
+      expect(err.message).not.toContain(c.decoded);
+      expect(err.stderr).not.toContain(c.decoded);
+    });
+
+    test(`${c.name}: masked when git is killed`, () => {
+      const err = pullError(url, [realCall, say, ...killGit]);
+
+      expect(err.message).toMatch(/^git ls-remote .* was killed by SIGTERM/);
+      expect(err.stderr).toContain("auth failed for *** today");
+      expect(err.stderr).not.toContain(c.decoded);
+    });
+  }
+});
+
+describe("round 5: masking runs before trimming", () => {
+  test("a decoded password ending in a space, printed last, is in neither message nor stderr", () => {
+    // The writer outlives git, so its line lands after git's own and ends the
+    // stderr: trimming first would cut the space and unmask the password.
+    const err = pullError("ssh://alice:trailpass%20@example.invalid/repo.git", [
+      realCall,
+      "p=$PPID",
+      'case "$(ps -o comm= -p "$p")" in *git*) ;; *) p=$(ps -o ppid= -p "$p" | tr -d " ") ;; esac',
+      "(while kill -0 \"$p\" 2>/dev/null; do sleep 0.05; done; printf 'rejected trailpass ' >&2) </dev/null >/dev/null &",
+      "exit 255",
+    ]);
+
+    expect(err.message).toMatch(/^git ls-remote /);
+    expect(err.message).toMatch(/rejected \*\*\*$/);
+    expect(err.stderr).toMatch(/rejected \*\*\*$/);
+    expect(err.message).not.toContain("trailpass");
+    expect(err.stderr).not.toContain("trailpass");
+  });
+});
+
+describe("round 5: only the URL argument is renamed", () => {
+  test("a remote whose URL is `HEAD` keeps the fixed HEAD literal", () => {
+    const m = machines();
+    g(m.follower, ["remote", "set-url", "origin", "HEAD"]);
+
+    let caught: unknown;
+    try {
+      review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    expect((caught as GitError).message).toMatch(/^git ls-remote --symref -- origin HEAD: /);
   });
 });

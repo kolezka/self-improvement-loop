@@ -1538,20 +1538,21 @@ function pullGit(repo: string, args: string[], network = false, url = ""): git.G
 }
 
 /** Percent decoding the way git reads a URL: a valid %XX becomes its byte,
- * a malformed escape stays as written. */
+ * a malformed escape and `%00` stay as written. */
 function gitUrlDecode(v: string): string {
   const bytes: number[] = [];
   const raw = new TextEncoder().encode(v);
   for (let i = 0; i < raw.length; i++) {
     const hex = raw[i] === 0x25 ? String.fromCharCode(raw[i + 1] ?? 0, raw[i + 2] ?? 0) : "";
-    if (/^[0-9a-f]{2}$/i.test(hex)) {
+    if (/^[0-9a-f]{2}$/i.test(hex) && hex !== "00") {
       bytes.push(Number.parseInt(hex, 16));
       i += 2;
     } else {
       bytes.push(raw[i]!);
     }
   }
-  return new TextDecoder().decode(new Uint8Array(bytes));
+  // ignoreBOM keeps a leading BOM: dropped, the value would no longer match what git prints.
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(bytes));
 }
 
 /** Too short or pure URL punctuation: masking it by value would shred the
@@ -1591,14 +1592,18 @@ export function redactRemote(text: string, url = ""): string {
   return out;
 }
 
-/** The command as shown in an error: `url` is named `origin`, and the rest,
- * written here, is left alone so a user called `git` cannot mask `git`. */
+/** The command as shown in an error: the URL argument, the one after `--`,
+ * is named `origin`. The rest is written here and left alone, so a user
+ * called `git` cannot mask `git` and a URL spelled `HEAD` cannot rename HEAD. */
 function shownArgs(args: string[], url: string): string[] {
-  return url ? args.map((a) => (a === url ? "origin" : a)) : args;
+  const at = args.indexOf("--") + 1;
+  if (!url || at === 0 || args[at] !== url) return args;
+  return args.map((a, i) => (i === at ? "origin" : a));
 }
 
 function pullFailure(args: string[], res: git.GitResult, url = ""): GitError {
-  const detail = redactRemote((res.stderr || res.stdout).trim(), url) || `exited ${res.code}`;
+  // Masked before trimming: a secret ending in whitespace no longer matches once trimmed.
+  const detail = redactRemote(res.stderr || res.stdout, url).trim() || `exited ${res.code}`;
   return new GitError(`git ${shownArgs(args, url).join(" ")}: ${detail}`, redactRemote(res.stderr, url));
 }
 

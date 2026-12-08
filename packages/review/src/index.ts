@@ -1360,4 +1360,185 @@ export function relinkWorld(world: World, cfg: Config, opts: { dryRun?: boolean 
   return { world: world.name, config_dir: ownDir, dry_run: Boolean(opts.dryRun), items, strays: strayLinks(world, cfg, ownDirs) };
 }
 
+// --- pulling the default branch on a synced machine ---------------------------
+
+export interface KeptLink {
+  pattern: string;
+  link: string;
+  reason: string;
+}
+
+export interface PullResult {
+  pulled: boolean;
+  from: string;
+  to: string;
+  /** Why nothing moved. Null when it moved or was already up to date. */
+  reason: string | null;
+  links: RelinkWorldResult | null;
+  /** Links of retired, re-homed or missing patterns that were removed. */
+  removed: string[];
+  /** Links of such patterns left in place, with why. Never deleted. */
+  kept: KeptLink[];
+}
+
+const PULL_LOCAL_TIMEOUT_MS = 60_000;
+const PULL_NET_TIMEOUT_MS = 120_000;
+
+/** git in the operator's own checkout: their hooks never fire and no prompt
+ * can hang a background worker. */
+function pullGit(repo: string, args: string[], network = false): git.GitResult {
+  const timeout = network ? PULL_NET_TIMEOUT_MS : PULL_LOCAL_TIMEOUT_MS;
+  const full = ["-c", "core.hooksPath=/dev/null", ...args];
+  const started = Date.now();
+  let proc;
+  try {
+    proc = Bun.spawnSync(["git", ...full], {
+      cwd: repo,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout,
+    });
+  } catch (e) {
+    throw new GitError(`git ${args.join(" ")} could not start: ${(e as Error).message}`);
+  }
+  const elapsedMs = Date.now() - started;
+  const signal = proc.exitCode === null ? (proc.signalCode ?? null) : null;
+  if (signal !== null) throw new GitError(git.signalMessage(args, signal, elapsedMs, timeout), proc.stderr.toString());
+  return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString(), signal, elapsedMs, timedOut: false };
+}
+
+function pullGitOk(repo: string, args: string[], network = false): string {
+  const res = pullGit(repo, args, network);
+  if (res.code !== 0) throw new GitError(`git ${args.join(" ")}: ${(res.stderr || res.stdout).trim() || `exited ${res.code}`}`, res.stderr);
+  return res.stdout.trim();
+}
+
+/** The ledger at a commit. Absent is an empty ledger; unreadable throws, so a
+ * parse failure never reads as "every row is gone" and reaps every link. */
+function pullLedgerAt(world: World, repo: string, sha: string): Ledger {
+  const rel = git.treePath(ledgerRel(world));
+  if (rel === null) throw new ReviewError(`the ledger path ${JSON.stringify(ledgerRel(world))} is outside the repository`);
+  const listed = pullGitOk(repo, ["--literal-pathspecs", "ls-tree", "-z", "--name-only", sha, "--", rel]);
+  if (!listed.split("\0").includes(rel)) return parseLedger("{}");
+  const text = pullGit(repo, ["cat-file", "blob", `${sha}:${rel}`]);
+  if (text.code !== 0) throw new GitError(`git cat-file blob ${sha}:${rel}: exited ${text.code}`, text.stderr);
+  try {
+    return parseLedger(text.stdout, `${sha}:${rel}`);
+  } catch (e) {
+    throw new ReviewError(`the ledger at ${sha.slice(0, 12)}:${rel} is unreadable; not reconciling links: ${(e as Error).message}`);
+  }
+}
+
+/** The branch origin's HEAD names, or null when origin reports no symref. */
+function originDefault(repo: string): string | null {
+  const out = pullGitOk(repo, ["ls-remote", "--symref", "origin", "HEAD"], true);
+  for (const line of out.split("\n")) {
+    const m = /^ref: refs\/heads\/(\S+)\tHEAD$/.exec(line);
+    if (m) return m[1]!;
+  }
+  return null;
+}
+
+/** A row that served a linkable artifact at the old commit and no longer
+ * serves the same one at the new commit. Returns the old type, or null. */
+function droppedLinkType(world: World, before: PromotionEntry, after: PromotionEntry | undefined): "skill" | "agent" | null {
+  const oldType = entryType(before);
+  if ((oldType !== "skill" && oldType !== "agent") || before.status !== "promoted" || before.external_path) return null;
+  if (!after || after.status !== "promoted" || after.external_path || entryType(after) !== oldType) return oldType;
+  const info = artifacts.linkInfo(world, oldType, before.pattern);
+  return info && existsSync(info.full) ? null : oldType;
+}
+
+/** Remove one dropped pattern's link only when it is a symlink into this
+ * world's target. The unlink itself goes through `relink`, the reaping path
+ * accept and retire use; anything it leaves behind is reported. */
+function reapDropped(world: World, pattern: string, atype: "skill" | "agent", removed: string[], kept: KeptLink[]): void {
+  const info = artifacts.linkInfo(world, atype, pattern);
+  if (!info) return;
+  const { link } = info;
+  let isLink: boolean;
+  try {
+    isLink = lstatSync(link).isSymbolicLink();
+  } catch (err) {
+    if (fsx.errnoCode(err) === "ENOENT") return;
+    throw err;
+  }
+  if (!isLink) {
+    kept.push({ pattern, link, reason: "not a symlink; never removed" });
+    return;
+  }
+  const root = resolve(targetRoot(world));
+  const current = resolve(dirname(link), readlinkSync(link));
+  if (!isWithin(current, root) && !isWithin(realOr(current), realOr(root))) {
+    kept.push({ pattern, link, reason: `points to ${current}, outside this world's target ${root}` });
+    return;
+  }
+  try {
+    relink(world, pattern, atype);
+  } catch (e) {
+    kept.push({ pattern, link, reason: (e as Error).message });
+    return;
+  }
+  let still = true;
+  try {
+    lstatSync(link);
+  } catch {
+    still = false;
+  }
+  if (still) kept.push({ pattern, link, reason: `still resolves to ${current}; left in place` });
+  else removed.push(link);
+}
+
+/** Fast-forward the target's default branch to origin's and reconcile links.
+ *
+ * The caller holds the worker lock. The default branch is the one origin's
+ * HEAD names, never a guess. Nothing moves unless that branch is checked out,
+ * the tree has no tracked or staged change (untracked files are ignored: a
+ * fast-forward that would overwrite one refuses on its own) and the fetched
+ * commit descends from the current one. The only write to the checkout is
+ * `merge --ff-only` of the exact fetched commit. */
+export function pullDefault(world: World, cfg: Config): PullResult {
+  const repo = targetRoot(world);
+  const from = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  const still = (reason: string | null, to = from): PullResult => ({ pulled: false, from, to, reason, links: null, removed: [], kept: [] });
+
+  const branch = originDefault(repo);
+  if (branch === null) return still("origin reports no HEAD branch; not guessing the default branch");
+  const current = pullGitOk(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (current !== branch) {
+    const what = current === "HEAD" ? "a detached HEAD is checked out" : `branch ${current} is checked out`;
+    return still(`${what}, not the default branch ${branch}`);
+  }
+  const status = pullGit(repo, ["status", "--porcelain", "-z", "--untracked-files=no"]);
+  if (status.code !== 0) throw new GitError(`git status: ${status.stderr.trim() || `exited ${status.code}`}`, status.stderr);
+  const dirty = status.stdout.split("\0").filter((rec) => rec.length > 3).map((rec) => rec.slice(3));
+  if (dirty.length > 0) return still(`uncommitted changes in ${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ` and ${dirty.length - 5} more` : ""}`);
+
+  const tracking = `refs/remotes/origin/${branch}`;
+  pullGitOk(repo, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "origin", `+refs/heads/${branch}:${tracking}`], true);
+  const to = pullGitOk(repo, ["rev-parse", "--verify", `${tracking}^{commit}`]);
+  if (to === from) return still(null);
+  if (pullGit(repo, ["merge-base", "--is-ancestor", from, to]).code !== 0) {
+    const ahead = pullGit(repo, ["merge-base", "--is-ancestor", to, from]).code === 0;
+    return still(ahead ? `${branch} is ahead of origin/${branch}; nothing to pull` : `${branch} and origin/${branch} have diverged`, to);
+  }
+
+  const before = pullLedgerAt(world, repo, from);
+  const after = pullLedgerAt(world, repo, to);
+  const merge = pullGit(repo, ["merge", "--ff-only", "--no-stat", to]);
+  if (merge.code !== 0) return still(`fast-forward refused: ${(merge.stderr || merge.stdout).trim() || `exited ${merge.code}`}`, to);
+  const now = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (now !== to) throw new GitError(`after merge --ff-only ${to}, HEAD is ${now}`);
+
+  const removed: string[] = [];
+  const kept: KeptLink[] = [];
+  for (const pattern of Object.keys(before.entries).sort()) {
+    const atype = droppedLinkType(world, before.entries[pattern]!, Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined);
+    if (atype) reapDropped(world, pattern, atype, removed, kept);
+  }
+  return { pulled: true, from, to, reason: null, links: relinkWorld(world, cfg), removed, kept };
+}
+
 export { INLINE_TYPES, type InlineType, register, type RegisterOptions, type RegisterResult } from "./register.ts";

@@ -605,6 +605,8 @@ export const RunReport = z.object({
   dropped: z.record(z.string(), z.number().int()).default({}),
   // Patterns the planner escalated, with a review link if a proposal exists.
   escalations: z.array(Escalation).default([]),
+  // On a sync curator: peer reflections this run could not read and so did not count.
+  peer_problems: z.array(z.string()).default([]),
   started: isoTs,
   finished: isoTs.nullable().default(null),
   error: z.string().nullable().default(null),

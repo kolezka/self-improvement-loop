@@ -360,6 +360,33 @@ describe("runOnce entry whose session already has a reflection", () => {
     expect(loadEntry("done", "sess-cut")!.result).toBe("done: a reflection for this session already exists");
   });
 
+  // Recovery reads this machine's own evidence only. On a sync curator, a
+  // peer's reflect run for a session of the same name must not stand in for
+  // the local record the crash lost.
+  test("a peer's reflect run does not satisfy interrupted-reflection recovery on the curator", async () => {
+    prepareEnv();
+    const curator: Config = { ...cfg(), worlds: [{ ...world(), remote: "push", sync: { enabled: true, machine_id: "desktop", push_interval_minutes: 30, curator: true } }] };
+    const entry = writePending("sess-cut", { ended: true });
+    await runOnce(curator, { reflect: true, curriculum: false, chat: goodChat });
+    expect(readRecords("reflect_runs", "tolerant").records).toHaveLength(1);
+
+    closeState();
+    const db = openState();
+    db.run("DELETE FROM log_records WHERE stream IN ('critic', 'reflect_runs')");
+    closeState();
+    rmSync(entryPath("done", "sess-cut"), { force: true });
+    const peerRuns = join(paths.syncDir("default"), "machines", "laptop", "events", "reflect_runs");
+    mkdirSync(peerRuns, { recursive: true });
+    const run = { ts: new Date(Date.now() + 60_000).toISOString(), world: "default", session_id: "sess-cut", recorded: true, pattern: "some-lesson", _src: { machine: "laptop", row: 1 } };
+    writeFileSync(join(peerRuns, "00000001.jsonl"), `${JSON.stringify(run)}\n`);
+    writeEntry("pending", entry);
+
+    await runOnce(curator, { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(loadEntry("done", "sess-cut")!.result).toContain("recorded its reflect run");
+    expect(readRecords("reflect_runs", "tolerant").records.map((r) => r["session_id"])).toEqual(["sess-cut"]);
+  });
+
   // `claude --resume` keeps the session id and appends to the same transcript,
   // so the queue entry for the resumed work is new while the id is old. Skipping
   // on the id alone would drop every lesson a resumed session ever produces.

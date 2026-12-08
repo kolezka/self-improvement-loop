@@ -116,3 +116,5 @@ export {
   type VerifyOptions,
   type VerifyResult,
 } from "./verify.ts";
+// Re-exported so curriculum callers name one source of the curator's evidence set.
+export { evidenceDirs, type ExtraDir } from "@sil/store";

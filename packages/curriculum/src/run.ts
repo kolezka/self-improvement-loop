@@ -24,6 +24,7 @@ import {
   ESCALATION_OPTIONS,
   fsx,
   GitError,
+  isSyncCurator,
   paths,
   type PlanAction,
   type PromotionEntry,
@@ -41,6 +42,7 @@ import { readDoc, saveDoc } from "@sil/statedb";
 import {
   loadLedger as loadLedgerFile,
   parseLedger,
+  peerReflectionProblems,
   type ProposalEvent,
   readProposalEvents,
   recordProposalEvent,
@@ -220,12 +222,18 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
     gated_out: {},
     dropped: {},
     escalations: [],
+    peer_problems: [],
     started: fsx.nowIso(),
     finished: null,
     error: null,
   };
   const target = targetRoot(world);
   const items = reflections(world, opts.extraDirs ?? []);
+  if (isSyncCurator(world)) {
+    const self = world.sync?.machine_id;
+    if (!self) throw new Error(`world ${JSON.stringify(world.name)} is a sync curator without a machine_id`);
+    report.peer_problems = peerReflectionProblems(world.name, self);
+  }
   const groups = new Map(cluster(items).map((c) => [c.pattern, c.items]));
   // enforceCap: false, because the cap bounds artifacts actually staged, not
   // attempts. Spending it while planning would burn slots on patterns that later

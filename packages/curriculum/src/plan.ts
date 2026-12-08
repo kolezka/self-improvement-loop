@@ -31,7 +31,7 @@ import {
 } from "@sil/core";
 import * as feedback from "@sil/feedback";
 import { readRecords } from "@sil/statedb";
-import { listReflectionHeads, listReflectionHeadsStrict, listReflections, listReflectionsStrict, loadAliases, loadAliasesStrict, loadLedger as loadLedgerFile, parseLedger, type ReflectionHead } from "@sil/store";
+import { evidenceDirs, type ExtraDir, listReflectionHeads, listReflectionHeadsStrict, listReflections, listReflectionsStrict, loadAliases, loadAliasesStrict, loadLedger as loadLedgerFile, parseLedger, type ReflectionHead } from "@sil/store";
 import * as artifacts from "./artifacts.ts";
 import * as git from "./git.ts";
 
@@ -60,39 +60,40 @@ export interface Cluster {
 /** This world's reflections with operator-approved aliases already applied.
  *
  * World filtering happened in the store; alias resolution happens here, because
- * the alias map is a property of the world's own knowledge and one hop only. */
+ * the alias map is a property of the world's own knowledge and one hop only.
+ * On the world's sync curator every peer's reflections are read too. */
 /** As reflections(), for a value shown as complete (review sources, artifact
  * counts): an unreadable reflection or aliases file raises StateReadError.
  * The world filter runs before the alias map, as in reflections(). */
-export function reflectionsStrict(world: World, extraDirs: string[] = []): Reflection[] {
+export function reflectionsStrict(world: World, extraDirs: ExtraDir[] = []): Reflection[] {
   const aliases = loadAliasesStrict(world.name);
-  return listReflectionsStrict(world.name, extraDirs).map((r) => {
+  return listReflectionsStrict(world.name, evidenceDirs(world, extraDirs)).map((r) => {
     const canonical = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });
 }
 
-export function reflections(world: World, extraDirs: string[] = []): Reflection[] {
+export function reflections(world: World, extraDirs: ExtraDir[] = []): Reflection[] {
   const aliases = loadAliases(world.name);
-  return listReflections(world.name, extraDirs).map((r) => {
+  return listReflections(world.name, evidenceDirs(world, extraDirs)).map((r) => {
     const canonical = aliases[r.pattern] ?? r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });
 }
 
 /** As reflectionsStrict(), without bodies and lessons, served from the index. */
-export function reflectionHeadsStrict(world: World, extraDirs: string[] = []): ReflectionHead[] {
+export function reflectionHeadsStrict(world: World, extraDirs: ExtraDir[] = []): ReflectionHead[] {
   const aliases = loadAliasesStrict(world.name);
-  return listReflectionHeadsStrict(world.name, extraDirs).map((r) => {
+  return listReflectionHeadsStrict(world.name, evidenceDirs(world, extraDirs)).map((r) => {
     const canonical = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });
 }
 
 /** As reflections(), without bodies and lessons, served from the index. */
-export function reflectionHeads(world: World, extraDirs: string[] = []): ReflectionHead[] {
+export function reflectionHeads(world: World, extraDirs: ExtraDir[] = []): ReflectionHead[] {
   const aliases = loadAliases(world.name);
-  return listReflectionHeads(world.name, extraDirs).map((r) => {
+  return listReflectionHeads(world.name, evidenceDirs(world, extraDirs)).map((r) => {
     const canonical = aliases[r.pattern] ?? r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });

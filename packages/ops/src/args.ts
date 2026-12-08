@@ -109,7 +109,8 @@ export const AliasArgs = z.object({
 });
 export type AliasArgs = z.infer<typeof AliasArgs>;
 
-export const ReflectionArgs = WorldArgs.extend({ id: z.string().regex(SLUG_RE).max(128) });
+// A slug, or "<machine>/<id>" for a sync peer's reflection; reflectionsGet checks the shape.
+export const ReflectionArgs = WorldArgs.extend({ id: z.string().min(1).max(193) });
 export type ReflectionArgs = z.infer<typeof ReflectionArgs>;
 
 export const ReflectionListArgs = WorldArgs.extend({

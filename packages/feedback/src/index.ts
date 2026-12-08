@@ -3,6 +3,7 @@
 
 import {
   fsx,
+  isSyncCurator,
   ledgerPath,
   OpenClawRuleDelivery,
   paths,
@@ -20,7 +21,19 @@ import {
 } from "@sil/core";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { appendRecord, ensureImported, legacyWorlds, openState, readRecords, type Stream, STREAMS } from "@sil/statedb";
-import { listReflectionHeads, listReflectionHeadsStrict, loadAliases, loadAliasesStrict, loadLedger, managedRuleRevisions, managedRuleText } from "@sil/store";
+import {
+  evidenceDirs,
+  listReflectionHeads,
+  listReflectionHeadsStrict,
+  loadAliases,
+  loadAliasesStrict,
+  loadLedger,
+  managedRuleRevisions,
+  managedRuleText,
+  peerReflectionProblems,
+  readPeerEvents,
+  SYNC_STREAMS,
+} from "@sil/store";
 import { installedArtifacts } from "@sil/critic";
 import { patternRates, sincePromotionText, splitRate, type RateWindows, type SessionDayRow } from "./rates.ts";
 
@@ -44,6 +57,9 @@ export interface ScorecardDiagnostics {
    * not resolve to exactly one installed artifact: unknown or ambiguous.
    * Excluded from every scorecard row rather than guessed into one. */
   unresolved_critic_refs: number;
+  /** On a sync curator, peer reflections and event lines a tolerant build
+   * skipped as unreadable or malformed. Empty elsewhere. */
+  peer_problems: string[];
 }
 
 /** Fold a bare critic-feedback ref ("name", no "type:" prefix) into its
@@ -135,7 +151,18 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
   const strict = opts.strict === true;
   // Every log lives in loop state, read strict for the consoles and tolerant
   // for the worker's rebuild and the planner; the labels are STREAMS'.
-  const readStream = (stream: Stream): Record<string, unknown>[] => readRecords(stream, strict ? "strict" : "tolerant").records;
+  const mode = strict ? "strict" : "tolerant";
+  // On the sync curator every peer's lines of a synced stream are evidence
+  // too; elsewhere only this machine's.
+  const self = curatorSelf(world);
+  const peerProblems = self === null ? [] : peerReflectionProblems(world.name, self);
+  const readStream = (stream: Stream): Record<string, unknown>[] => {
+    const local = readRecords(stream, mode).records;
+    if (self === null || !SYNC_STREAMS.includes(stream)) return local;
+    const peer = readPeerEvents(world.name, stream, self, mode);
+    for (const b of peer.bad) peerProblems.push(b.line === 0 ? `${b.machine} ${b.file}` : `${b.machine} ${b.file} line ${b.line}`);
+    return [...local, ...peer.records];
+  };
   const ledger = strict ? loadLedger(ledgerPath(world)) : loadLedgerSafe(world);
   // Frozen before usage, fires or human feedback add anything: a bare critic
   // ref may only resolve against this world's own installed artifacts, never
@@ -246,7 +273,8 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
   const allSessionRows: SessionDayRow[] = [];
   const hitsByPattern = new Map<string, SessionDayRow[]>();
   const aliases = strict ? loadAliasesStrict(world.name) : loadAliases(world.name);
-  for (const r of strict ? listReflectionHeadsStrict(world.name) : listReflectionHeads(world.name)) {
+  const dirs = evidenceDirs(world);
+  for (const r of strict ? listReflectionHeadsStrict(world.name, dirs) : listReflectionHeads(world.name, dirs)) {
     // Own keys only: a pattern named like a prototype member ("constructor")
     // is an ordinary pattern, not an alias of an inherited function.
     const pattern = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
@@ -338,7 +366,7 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
       ...(splitRecurrence && { split_recurrence: splitRecurrence }),
     });
   }
-  return { cards: out, diagnostics: { unresolved_critic_refs: unresolvedCriticRefs } };
+  return { cards: out, diagnostics: { unresolved_critic_refs: unresolvedCriticRefs, peer_problems: peerProblems } };
 }
 
 export function scorecards(world: World, cfg: Config, opts: ScorecardOptions = {}): Scorecard[] {
@@ -350,6 +378,14 @@ export function scorecardDiagnostics(world: World, cfg: Config, opts: ScorecardO
   return buildScorecards(world, cfg, opts).diagnostics;
 }
 
+/** This machine's id when it is the world's sync curator, else null. */
+function curatorSelf(world: World): string | null {
+  if (!isSyncCurator(world)) return null;
+  const self = world.sync?.machine_id;
+  if (!self) throw new Error(`world ${JSON.stringify(world.name)} is a sync curator without a machine_id`);
+  return self;
+}
+
 function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, now: Date): Map<string, { sessions: number }> {
   const none = new Map<string, { sessions: number }>();
   if (!world.rules_inject || !Object.values(ledger.entries).some((entry) => entry.status === "promoted" && servedType(entry) === "rule")) return none;
@@ -357,7 +393,10 @@ function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, no
     const live = managedRuleRevisions(managedRuleText(world), ledger.entries);
     if (live.size === 0) return none;
     const sessionsByPattern = new Map<string, Set<string>>();
-    for (const raw of readRecords("openclaw_rule_deliveries", "strict").records) {
+    const receipts = readRecords("openclaw_rule_deliveries", "strict").records;
+    const self = curatorSelf(world);
+    if (self !== null) receipts.push(...readPeerEvents(world.name, "openclaw_rule_deliveries", self, "strict").records);
+    for (const raw of receipts) {
       if (raw["world"] !== world.name) continue;
       const event = OpenClawRuleDelivery.safeParse(raw);
       const deliveredAt = event.success ? parseTs(event.data.ts) : null;

@@ -84,7 +84,7 @@ async function withBrowser<T>(fetch: (req: Request, pathname: string) => Promise
     if (url.pathname === "/" || url.pathname === "/index.html") return new Response(Bun.file(join(import.meta.dir, "../../../../dist/web/index.html")));
     return new Response("not found", { status: 404 });
   } });
-  const context = await chromium.launchPersistentContext(profileDir, { executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true, viewport: { width: 390, height: 844 } });
+  const context = await chromium.launchPersistentContext(profileDir, { channel: "chrome", headless: true, viewport: { width: 390, height: 844 } });
   try {
     const page = context.pages()[0] ?? await context.newPage();
     return await run(page, server.port);

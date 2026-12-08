@@ -101,6 +101,8 @@ jobs:
         if: ${{ !inputs.dry_run }}
         run: |
           git add --force dist
+          # dist/ needs no packages. Claude Code refuses a multi-workspace bun.lock, so omit it.
+          git rm --cached --quiet bun.lock
           git commit -m "chore(release): build dist for v$VERSION"
           git tag "v$VERSION"
           git push origin "refs/tags/v$VERSION"

@@ -240,7 +240,7 @@ function defaultLine(repo: string, defaultRef: string): Array<{ sha: string; dat
  * ledger fails to parse is skipped, not fatal. */
 export function ledgerHistory(world: World, repo: string): LedgerSnapshot[] {
   const rel = ledgerRel(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const blobs = new Map<string, string | null>();
   const readBlob = (oid: string): string | null => {
     if (!blobs.has(oid)) {
@@ -307,7 +307,7 @@ export function repairPromotedAt(world: World, _cfg: Config, opts: RepairOptions
     if (!rows.some((r) => r.changed)) return { rows, applied: false, commit: null };
 
     const rel = ledgerRel(world);
-    const defaultRef = git.defaultBranch(repo);
+    const defaultRef = git.worldDefaultBranch(world, repo);
     const commit = commitOnDefault(world, repo, defaultRef, "chore(ledger): repair promoted_at from history", (tree) => {
       const ledger = loadLedgerFile(join(tree, rel));
       saveLedger(join(tree, rel), applyRepair(ledger, rows));

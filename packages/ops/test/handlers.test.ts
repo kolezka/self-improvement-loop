@@ -153,6 +153,30 @@ describe("skill.accept", () => {
   });
 });
 
+describe("skill.reject", () => {
+  test("passes the reviewed digest through to review.reject, and none when the caller sent none", async () => {
+    const seen: (string | undefined)[] = [];
+    const restore = setDeps({
+      review: {
+        ...deps.review,
+        reject: (_world: World, _cfg, pattern: string, opts?: { reviewedState?: string }) => {
+          seen.push(opts?.reviewedState);
+          return { pattern, deleted: "b", sha: "s", rejected_at_count: 1, commit: "c" } as never;
+        },
+      },
+    });
+    try {
+      const digest = "b".repeat(64);
+      await invoke("skill.reject", { world: "default", pattern: "foo-bar", reviewed_state: digest });
+      await invoke("skill.reject", { world: "default", pattern: "foo-bar" });
+      expect(seen).toEqual([digest, undefined]);
+      await expect(invoke("skill.reject", { world: "default", pattern: "foo-bar", reviewed_state: "nope" })).rejects.toThrow();
+    } finally {
+      restore();
+    }
+  });
+});
+
 describe("router.retire", () => {
   test("passes a World object and the pattern through to review.retire", async () => {
     const seen: { world: unknown; pattern: string }[] = [];

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cmdReviewReject } from "../src/commands/review.ts";
+import type { Deps } from "../src/deps.ts";
 import { run } from "../src/main.ts";
 
 let tmp: string;
@@ -104,5 +106,25 @@ describe("sil review accept remote warning", () => {
     } finally {
       console.log = origLog;
     }
+  });
+});
+
+describe("sil review reject", () => {
+  test("passes --reviewed-state through and prints a failed publish as a warning", async () => {
+    expect(await run(["init"])).toBe(0);
+    const seen: (string | undefined)[] = [];
+    const deps = {
+      review: {
+        reject: (_w: unknown, _c: unknown, pattern: string, opts?: { reviewedState?: string }) => {
+          seen.push(opts?.reviewedState);
+          return { pattern, deleted: "b", sha: "s", rejected_at_count: 1, commit: "c", remote_error: "merged locally, not pushed: network down" };
+        },
+      },
+    } as unknown as Deps;
+    const digest = "c".repeat(64);
+    const { code, stderr } = await captureStderr(async () => cmdReviewReject("some-pattern", { world: "default", reviewedState: digest }, deps));
+    expect(code).toBe(0);
+    expect(seen).toEqual([digest]);
+    expect(stderr).toContain("warning: merged locally, not pushed: network down");
   });
 });

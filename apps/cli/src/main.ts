@@ -137,6 +137,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .command("reject")
     .argument("<pattern>")
     .requiredOption("--world <name>")
+    .option("--reviewed-state <hash>", "required on a synced world, where a reject publishes")
     .action(wire((pattern: string, opts) => cmdReviewReject(pattern, opts, deps)));
   review
     .command("rehome")

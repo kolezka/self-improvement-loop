@@ -49,7 +49,7 @@ export async function revise(
 ): Promise<ReviseResult> {
   requireCurator(world, "revise");
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (reviewedState !== snap.reviewed_state) {
     throw new ReviewError("proposal changed since you opened it; reload");

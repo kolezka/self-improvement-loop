@@ -125,7 +125,7 @@ export async function refineInner(
   const repo = targetRoot(world);
   if (!git.isRepo(repo)) throw new ReviewError(`${repo} is not a git repository`);
   const branch = branchName(world.name, pattern);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
 
   if (git.refExists(repo, `refs/heads/${branch}`)) {
     if (isConsumedByAutoMerge(repo, branch, defaultRef)) {

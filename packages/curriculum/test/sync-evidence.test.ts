@@ -7,13 +7,13 @@ import { join } from "node:path";
 import { ledgerPath, paths, type PromotionEntry, RULE_END, RULE_START, ruleTag, Scorecard, type World } from "@sil/core";
 import { branchName, evidenceDirs, git, plan, reflectionHeads, reflections, run, type RunOptions } from "@sil/curriculum";
 import { managedRuleRevisions, managedRuleText, saveLedger, writeReflection } from "@sil/store";
-import { reject } from "../../review/src/index.ts";
+import { detail, reject } from "../../review/src/index.ts";
 import {
   cleanupEnv,
   commitFile,
   FakeChat,
   fakeGateRunner,
-  initTarget,
+  syncedTarget,
   installFakeNudge,
   makeCfg,
   makeWorld,
@@ -69,7 +69,7 @@ describe("evidence on the sync curator", () => {
   test("reflections split across self and two peers reach the threshold and stage on the curator", async () => {
     const world = syncWorld(true);
     splitEvidence(world);
-    const repo = initTarget(world);
+    const repo = syncedTarget(world);
 
     const report = await run(world, makeCfg({ threshold: 3 }), opts({ apply: true, chat: new FakeChat({ draft: skillDraft(PATTERN, QUOTE) }).fn }));
 
@@ -83,7 +83,7 @@ describe("evidence on the sync curator", () => {
   test("the same tree on a non-curator does not stage", async () => {
     const world = syncWorld(false);
     splitEvidence(world);
-    const repo = initTarget(world);
+    const repo = syncedTarget(world);
 
     await expect(run(world, makeCfg({ threshold: 3 }), opts({ apply: true, chat: new FakeChat({ draft: skillDraft(PATTERN, QUOTE) }).fn }))).rejects.toThrow(
       "curriculum apply runs on the sync curator unknown; this machine is desktop",
@@ -97,7 +97,7 @@ describe("evidence on the sync curator", () => {
     // A curator publishes, and reject pulls origin first.
     const world = { ...syncWorld(true), remote: "push" as const };
     splitEvidence(world);
-    const repo = initTarget(world);
+    const repo = syncedTarget(world);
     const origin = join(env.tmp, "origin.git");
     mkdirSync(origin, { recursive: true });
     git.git(origin, ["init", "-q", "--bare", "-b", "main"]);
@@ -106,7 +106,7 @@ describe("evidence on the sync curator", () => {
     const cfg = makeCfg({ threshold: 3 });
     await run(world, cfg, opts({ apply: true, chat: new FakeChat({ draft: skillDraft(PATTERN, QUOTE) }).fn }));
 
-    const out = reject(world, cfg, PATTERN);
+    const out = reject(world, cfg, PATTERN, { reviewedState: detail(world, cfg, PATTERN).reviewed_state });
     expect(out.rejected_at_count).toBe(3);
 
     peerReflection(world, "laptop", "2026-09-04", "s-c");
@@ -121,7 +121,7 @@ describe("evidence on the sync curator", () => {
     splitEvidence(curator);
     const bad = join(paths.syncDir(curator.name), "machines", "laptop", "reflections", "broken.md");
     writeFileSync(bad, "---\nid: broken\nPattern: verify-callsites\n");
-    initTarget(curator);
+    syncedTarget(curator);
 
     const report = await run(curator, makeCfg({ threshold: 3 }), opts({ apply: false }));
     expect(report.peer_problems).toEqual(["laptop/broken.md"]);
@@ -148,7 +148,7 @@ describe("a scorecard refine on the sync curator", () => {
   /** A live managed rule. With `promotedAt` it has a dated revision, so the
    * scorecard needs delivery receipts; without one it has none to confirm. */
   function seedLive(world: World, promotedAt: string | null = null): string {
-    const repo = initTarget(world);
+    const repo = syncedTarget(world);
     commitFile(repo, "RULES.md", `# Rules\n\n${RULE_START}\n- Run \`rg\` over the changed symbol before calling the change safe. ${ruleTag(PATTERN)}\n${RULE_END}\n`, "chore: rules");
     saveLedger(ledgerPath(world), {
       version: 1,
@@ -179,7 +179,7 @@ describe("a scorecard refine on the sync curator", () => {
   test.skipIf(process.getuid?.() === 0)("an unreadable peer batch is a recorded scorecard error, not an empty scorecard set", async () => {
     const world = syncWorld(true);
     splitEvidence(world);
-    initTarget(world);
+    syncedTarget(world);
     const batch = peerBatch(world, "laptop", "human", [syncLine("laptop", 1, { ts: "2026-09-21T00:00:00Z", world: world.name, ref: "rule:x", vote: "bad", note: "", session_id: null })]);
     chmodSync(batch, 0o000);
     try {

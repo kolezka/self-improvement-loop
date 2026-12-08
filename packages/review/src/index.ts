@@ -269,7 +269,7 @@ function reviewRepo(world: World): string | null {
 export function queue(world: World, _cfg: Config): ReviewItem[] {
   const repo = reviewRepo(world);
   if (repo === null) return [];
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const prefix = `curriculum/${world.name.toLowerCase()}/`;
   const listing = readGit(world, repo, ["branch", "--list", `${prefix}*`, "--no-merged", defaultRef, "--format=%(refname:short)"]);
   const rows: ReviewItem[] = [];
@@ -346,7 +346,7 @@ function alreadyMergedProblem(repo: string, snap: Snapshot): string | null {
 /** The body on the branch, its evidence, and whether accept is blocked. */
 export function detail(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): ReviewDetail {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to review`);
 
@@ -416,7 +416,7 @@ function patchProblem(world: World, patch: Parameters<typeof validatePatch>[1]):
  * is checked again here: a tool must never apply a patch sil would refuse. */
 export function skillPatchView(world: World, _cfg: Config, pattern: string): SkillPatchView {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to show`);
   const entry = branchEntry(world, repo, snap.branch_sha, pattern, { strict: true });
@@ -460,7 +460,7 @@ function liveOnDefault(world: World, pattern: string): boolean {
 /** What accepting this exact commit would change on the default branch. */
 export function diff(world: World, _cfg: Config, pattern: string): ReviewDiff {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha || !snap.base_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; no diff`);
   // A skill-patch's diff is the proposed change to the other repo, not this
@@ -563,7 +563,7 @@ function pullBeforeDeciding(world: World, cfg: Config, action: string): void {
   try {
     out = pullDefault(world, cfg);
   } catch (e) {
-    throw new ReviewError(`could not pull origin before ${action}: ${(e as Error).message}. Nothing was changed.`);
+    throw new ReviewError(`could not pull origin before ${action}: ${(e as Error).message}. The ${action} was not applied.`);
   }
   if (out.pulled || out.reason === null) return;
   const repo = targetRoot(world);
@@ -571,16 +571,16 @@ function pullBeforeDeciding(world: World, cfg: Config, action: string): void {
     const branch = git.currentBranch(repo);
     throw new ReviewError(
       `${action} needs the default branch level with origin: ${out.reason}. Check the unpublished commits ` +
-        `(git -C ${repo} log ${out.to.slice(0, 12)}..${branch}), then run \`git -C ${repo} push origin ${branch}\` and retry; nothing was changed.`,
+        `(git -C ${repo} log ${out.to.slice(0, 12)}..${branch}), then run \`git -C ${repo} push origin ${branch}\` and retry. The ${action} was not applied.`,
     );
   }
-  throw new ReviewError(`${action} needs the default branch level with origin: ${out.reason}. Reconcile it and retry; nothing was changed.`);
+  throw new ReviewError(`${action} needs the default branch level with origin: ${out.reason}. Reconcile it and retry. The ${action} was not applied.`);
 }
 
 function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: string): AcceptResult {
   const repo = targetRoot(world);
   if (!git.isRepo(repo)) throw new ReviewError(`${repo} is not a git repository`);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to accept`);
   const merged = alreadyMergedProblem(repo, snap);
@@ -858,7 +858,13 @@ function ledgerAt(world: World, repo: string, ref: string): Ledger {
  * The watermark costs the same as a promotion: `threshold` new reflections
  * before the pattern can be proposed again, never a permanent veto. A lesson can
  * genuinely improve on a second attempt. */
-export function reject(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): RejectResult {
+export interface RejectOptions extends ReviewOptions {
+  /** The digest of the snapshot the human saw. Required on a synced world,
+   * where a reject publishes; ignored on a sync-off one. */
+  reviewedState?: string;
+}
+
+export function reject(world: World, cfg: Config, pattern: string, opts: RejectOptions = {}): RejectResult {
   requireCurator(world, "reject");
   return withWorkerLock(() => {
     pullBeforeDeciding(world, cfg, "reject");
@@ -866,11 +872,19 @@ export function reject(world: World, cfg: Config, pattern: string, opts: ReviewO
   });
 }
 
-function rejectInner(world: World, cfg: Config, pattern: string, opts: ReviewOptions): RejectResult {
+function rejectInner(world: World, cfg: Config, pattern: string, opts: RejectOptions): RejectResult {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to reject`);
+  if (syncOn(world)) {
+    if (!opts.reviewedState) {
+      throw new ReviewError("a synced reject needs the reviewed_state of the proposal you saw; reload the review and reject again");
+    }
+    if (opts.reviewedState !== snap.reviewed_state) {
+      throw new ReviewError("reviewed state changed since preview; reload the review and reject again");
+    }
+  }
   requireLiveReady(world, repo, defaultRef);
 
   const branchRow = branchEntry(world, repo, snap.branch_sha, pattern);
@@ -988,7 +1002,7 @@ function stageOnBranch(
   mutate: (tree: string) => [string[], string],
   newProposal = false,
 ): string {
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const branch = branchName(world.name, pattern);
   const stage = newProposal ? git.withNewProposal : withTree;
   stage(repo, branch, defaultRef, (tree) => {
@@ -1145,7 +1159,7 @@ export function remove(world: World, cfg: Config, pattern: string, opts: ReviewO
 
 function removeInner(world: World, _cfg: Config, pattern: string, opts: ReviewOptions): RemoveResult {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   requireLiveReady(world, repo, defaultRef);
   const rel = ledgerRel(world);
   const branch = branchName(world.name, pattern);
@@ -1763,6 +1777,8 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   const url = pullGitOk(repo, ["remote", "get-url", "origin"]);
   const branch = remoteDefault(repo, url);
   if (branch === null) return still("origin reports no HEAD branch; not guessing the default branch");
+  // What every later step of this world's decisions reads as the default branch.
+  git.recordOriginHead(repo, branch);
   const want = `refs/heads/${branch}`;
   const symref = symbolicHead(repo);
   if (symref !== want) {

@@ -17,6 +17,7 @@ import {
   FakeChat,
   holdLoopStateWriteLock,
   initTarget,
+  syncedTarget,
   installFakeNudge,
   makeCfg,
   makeWorld,
@@ -276,7 +277,7 @@ describe("revise on a sync curator", () => {
       const id = `${day}-${PATTERN}-peer`;
       writeFileSync(join(dir, `${id}.md`), `---\nid: ${id}\nworld: ${world.name}\ncreated: ${day}\n---\n${reflectionBody(PATTERN, day, peerLesson)}`);
     }
-    initTarget(world);
+    syncedTarget(world);
     await stage(world);
     const before = review.detail(world, cfg(), PATTERN);
     // Every distinctive term is the peer lesson's: the local lesson and the

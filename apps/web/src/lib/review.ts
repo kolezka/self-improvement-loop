@@ -104,6 +104,13 @@ export function actionTarget(selected: string | null, detail: { pattern: string 
 
 /** The toast for an accept: a remote refusal keeps the local verb but turns
  * the toast into an error that carries the refusal text and commit list. */
+/** The toast for a reject: a publish failure stays visible, since the
+ * rejection is recorded locally but origin does not have it. */
+export function rejectOutcome(res: { remote_error?: string } | null | undefined): { verb: string; kind: "ok" | "error" } {
+  if (res?.remote_error) return { verb: `rejected locally; publish failed: ${res.remote_error}`, kind: "error" };
+  return { verb: "rejected", kind: "ok" };
+}
+
 export function acceptOutcome(res: { status?: string; remote_error?: string } | null | undefined): {
   verb: string;
   kind: "ok" | "error";

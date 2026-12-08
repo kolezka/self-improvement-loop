@@ -8,6 +8,7 @@
   import { formatTime, plural } from "../lib/format.ts";
   import {
     acceptOutcome,
+    rejectOutcome,
     actionTarget,
     escalationInstructionFor,
     escalationRows,
@@ -248,7 +249,12 @@
   function reject() {
     const pattern = actionTarget(selectedPattern, detail);
     if (!pattern) return;
-    void act(() => call("skill.reject", { world: appState.world, pattern }), "rejected");
+    void act(async (digest) => {
+      const res = (await call("skill.reject", { world: appState.world, pattern, ...(digest ? { reviewed_state: digest } : {}) })) as {
+        remote_error?: string;
+      };
+      return rejectOutcome(res);
+    }, "rejected");
   }
 
   function discard() {

@@ -12,7 +12,7 @@ import {
   cleanupEnv,
   FakeChat,
   fakeGateRunner,
-  initTarget,
+  syncedTarget,
   installFakeNudge,
   makeCfg,
   makeWorld,
@@ -43,7 +43,7 @@ describe("curriculum apply on a synced world", () => {
   test("a non-curator refuses with the curator's id and stages nothing; a dry run still reports", async () => {
     const world = synced(false, "laptop");
     addReflections(world, P, 3);
-    const repo = initTarget(world);
+    const repo = syncedTarget(world);
     const dir = join(paths.syncDir(world.name), "machines", "desk");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "MACHINE.json"), JSON.stringify({ id: "desk", curator: true, updated: "2026-12-08T00:00:00Z" }));
@@ -62,7 +62,7 @@ describe("curriculum apply on a synced world", () => {
   test("a synced curator never auto-merges, even with auto_merge on", async () => {
     const world = synced(true, "desk");
     addReflections(world, P, 3);
-    const repo = initTarget(world);
+    const repo = syncedTarget(world);
     const head = git.head(repo);
 
     const report = await run(world, makeCfg({ auto_merge: true }), opts(true));
@@ -78,7 +78,7 @@ describe("curriculum apply on a synced world", () => {
     writeFileSync(join(env.root, "gitconfig"), "[branch \"main\"]\n\tmergeOptions = --squash\n[merge]\n\tautoStash = true\n", "utf8");
     const world = makeWorld({ llm: "cloud" });
     addReflections(world, P, 3);
-    const repo = initTarget(world);
+    const repo = syncedTarget(world);
 
     const report = await run(world, makeCfg({ auto_merge: true }), opts(true));
 

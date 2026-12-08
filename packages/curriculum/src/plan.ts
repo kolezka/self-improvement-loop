@@ -347,7 +347,7 @@ function placeholderPatterns(world: World): Set<string> {
   const prefix = `${git.branchName(world.name, "")}`;
   const listing = git.git(
     repo,
-    ["branch", "--list", `${prefix}*`, "--no-merged", git.defaultBranch(repo), "--format=%(refname:short)"],
+    ["branch", "--list", `${prefix}*`, "--no-merged", git.worldDefaultBranch(world, repo), "--format=%(refname:short)"],
     { check: false },
   );
   for (const line of listing.split("\n")) {

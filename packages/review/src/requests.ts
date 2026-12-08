@@ -13,7 +13,7 @@ export async function executeOperatorRequest(world: World, cfg: Config, request:
   requireCurator(world, `${kind} request`);
   const repo = targetRoot(world);
   const branch = branchName(world.name, pattern);
-  const base = git.defaultBranch(repo);
+  const base = git.worldDefaultBranch(world, repo);
   const ref = `refs/heads/${branch}`;
   const baseRef = `refs/heads/${base}`;
   const exists = git.refExists(repo, ref);

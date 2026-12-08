@@ -58,7 +58,7 @@ export function register(
     if (type !== "hook" && isInside(resolved, canonical(repo))) {
       throw new ReviewError(`${path} is inside the target repo ${repo}; that is the loop's tree, register it there through the loop or pick a path outside`);
     }
-    const defaultRef = git.defaultBranch(repo);
+    const defaultRef = git.worldDefaultBranch(world, repo);
     // Checked here as well as inside commitOnDefault so a dry run reports it.
     requireLiveReady(world, repo, defaultRef);
     if (git.refExists(repo, `refs/heads/${branchName(world.name, pattern)}`)) {

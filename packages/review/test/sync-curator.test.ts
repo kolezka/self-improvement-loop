@@ -2,7 +2,7 @@
 // origin first, and reject publishes its watermark commit like accept.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths, ReviewError, type World } from "@sil/core";
 import { branchName, git, run, type RunOptions } from "@sil/curriculum";
@@ -14,6 +14,7 @@ import {
   FakeChat,
   fakeGateRunner,
   initTarget,
+  syncedTarget,
   installFakeNudge,
   makeCfg,
   makeWorld,
@@ -69,6 +70,8 @@ function curatorFixture(remote: World["remote"] = "push"): Fixture {
   const repo = initTarget(world);
   g(repo, ["remote", "add", "origin", origin]);
   g(repo, ["push", "-q", "origin", "main"]);
+  // The worker's pass pulls before anything stages; that pull records origin's HEAD branch.
+  review.pullDefault(world, cfg());
   return { world, repo, origin };
 }
 
@@ -91,6 +94,7 @@ function peerPush(origin: string, file = "peer.txt"): string {
   return g(peer, ["rev-parse", "HEAD"]);
 }
 
+const seen = (world: World, pattern: string) => ({ reviewedState: review.detail(world, cfg(), pattern).reviewed_state });
 const originMain = (origin: string): string => g(origin, ["rev-parse", "refs/heads/main"]);
 const branchRef = (pattern = P) => `refs/heads/${branchName("default", pattern)}`;
 
@@ -177,7 +181,7 @@ describe("accept and reject pull origin first", () => {
     const head = git.head(repo);
     const staged = g(repo, ["rev-parse", branchRef()]);
 
-    const call = () => (action === "accept" ? review.accept(world, cfg(), P, reviewed) : review.reject(world, cfg(), P));
+    const call = () => (action === "accept" ? review.accept(world, cfg(), P, reviewed) : review.reject(world, cfg(), P, { reviewedState: reviewed }));
     expect(call).toThrow(/main and origin's main have diverged/);
     expect(git.head(repo)).toBe(head);
     expect(g(repo, ["rev-parse", branchRef()])).toBe(staged);
@@ -219,7 +223,7 @@ describe("reject publishes", () => {
     await stage(world, Q);
     expect(git.refExists(repo, branchRef(Q))).toBe(true);
 
-    const out = review.reject(world, cfg(), P);
+    const out = review.reject(world, cfg(), P, seen(world, P));
     expect(out.pushed).toBe(true);
     expect(out.remote_error).toBeUndefined();
     expect(originMain(origin)).toBe(git.head(repo));
@@ -254,7 +258,7 @@ describe("reject publishes", () => {
       },
     });
     // pr mode pulls through the real origin; keep it reachable and unchanged.
-    const out = review.reject(world, cfg(), P);
+    const out = review.reject(world, cfg(), P, seen(world, P));
 
     expect(out.remote_error).toBeUndefined();
     expect(out.pr).toBe(7);
@@ -307,7 +311,7 @@ describe("every other staging and decision path is gated", () => {
 
   test("read-only forms stay open on a non-curator, and a sync-off world is not gated", () => {
     const w = follower();
-    initTarget(w);
+    syncedTarget(w);
     expect(review.repairPromotedAt(w, cfg(), { apply: false }).applied).toBe(false);
 
     const off = makeWorld();
@@ -372,5 +376,127 @@ describe("scoped to synced worlds", () => {
 
     expect(review.accept(world, cfg(), P, review.detail(world, cfg(), P).reviewed_state).merged).toBe(true);
     expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe("a synced reject is bound to the reviewed digest", () => {
+  test("without a digest it refuses and changes nothing", async () => {
+    const { world, repo, origin } = curatorFixture();
+    await stage(world);
+    const head = git.head(repo);
+    expect(() => review.reject(world, cfg(), P)).toThrow("a synced reject needs the reviewed_state of the proposal you saw");
+    expect(git.head(repo)).toBe(head);
+    expect(originMain(origin)).toBe(head);
+    expect(git.refExists(repo, branchRef())).toBe(true);
+  });
+
+  test("with a stale digest it refuses", async () => {
+    const { world, repo, origin } = curatorFixture();
+    await stage(world);
+    const stale = seen(world, P);
+    peerPush(origin);
+    expect(() => review.reject(world, cfg(), P, stale)).toThrow("reviewed state changed since preview; reload the review and reject again");
+    expect(git.refExists(repo, branchRef())).toBe(true);
+  });
+
+  test("a sync-off reject needs no digest and ignores a wrong one", async () => {
+    const world = makeWorld();
+    const repo = initTarget(world);
+    await stage(world, P);
+    await stage(world, Q);
+    expect(review.reject(world, cfg(), P).commit).toBe(git.head(repo).slice(0, 12));
+    expect(review.reject(world, cfg(), Q, { reviewedState: "0".repeat(64) }).commit).toBe(git.head(repo).slice(0, 12));
+  });
+});
+
+describe("a failed reject publish is reported, not hidden", () => {
+  test("push fails after a good pull: remote_error set, watermark committed locally, origin unchanged, next accept names the push", async () => {
+    const { world, repo, origin } = curatorFixture();
+    await stage(world, P);
+    await stage(world, Q);
+    const before = originMain(origin);
+    review.setRemoteOps({ push: () => { throw new Error("network down"); } });
+
+    const out = review.reject(world, cfg(), P, seen(world, P));
+    expect(out.pushed).toBeUndefined();
+    expect(out.remote_error).toContain("network down");
+    expect(g(repo, ["log", "-1", "--format=%s"])).toBe(`chore(curriculum): reject ${P}`);
+    expect(originMain(origin)).toBe(before);
+
+    review.setRemoteOps(null);
+    const reviewed = review.detail(world, cfg(), Q).reviewed_state;
+    expect(() => review.accept(world, cfg(), Q, reviewed)).toThrow(`git -C ${repo} log ${before.slice(0, 12)}..main`);
+    expect(() => review.accept(world, cfg(), Q, reviewed)).toThrow(`run \`git -C ${repo} push origin main\` and retry`);
+  });
+});
+
+describe("one default branch on a synced world", () => {
+  test("origin's HEAD branch trunk is used for staging, preview, decision and publish, not the local main", async () => {
+    const world = synced(true, "desk");
+    const origin = join(env.tmp, "origin.git");
+    mkdirSync(origin, { recursive: true });
+    g(origin, ["init", "-q", "--bare", "-b", "trunk"]);
+    const repo = initTarget(world);
+    g(repo, ["checkout", "-q", "-b", "trunk"]);
+    g(repo, ["commit", "-q", "--allow-empty", "-m", "chore: trunk only"]);
+    g(repo, ["remote", "add", "origin", origin]);
+    g(repo, ["push", "-q", "origin", "trunk", "main"]);
+    review.pullDefault(world, cfg());
+    const main = g(repo, ["rev-parse", "main"]);
+    const trunk = g(repo, ["rev-parse", "trunk"]);
+    await stage(world);
+    expect(git.isAncestor(repo, trunk, branchRef())).toBe(true);
+
+    const out = review.accept(world, cfg(), P, review.detail(world, cfg(), P).reviewed_state);
+    expect(out.merged).toBe(true);
+    expect(out.remote_error).toBeUndefined();
+    expect(g(origin, ["rev-parse", "refs/heads/trunk"])).toBe(git.head(repo));
+    expect(g(repo, ["rev-parse", "main"])).toBe(main);
+    expect(g(origin, ["rev-parse", "refs/heads/main"])).toBe(main);
+  });
+
+  test("a sync-off world keeps the main-first heuristic", () => {
+    const world = makeWorld();
+    const repo = initTarget(world);
+    g(repo, ["checkout", "-q", "-b", "trunk"]);
+    expect(git.worldDefaultBranch(world, repo)).toBe("main");
+  });
+});
+
+describe("curator claims are read like peer evidence", () => {
+  test("a symlinked machine dir, a symlinked MACHINE.json and a non-ISO updated are ignored and reported", () => {
+    const follower = synced(false, "laptop");
+    const machines = join(paths.syncDir(follower.name), "machines");
+    claim(follower, "desk", machineJson("desk", true, "2026-12-01T00:00:00Z"));
+    const elsewhere = join(env.tmp, "elsewhere");
+    mkdirSync(join(elsewhere, "linked"), { recursive: true });
+    writeFileSync(join(elsewhere, "linked", "MACHINE.json"), JSON.stringify(machineJson("linked", true, "2026-12-09T00:00:00Z")));
+    symlinkSync(join(elsewhere, "linked"), join(machines, "linked"));
+    mkdirSync(join(machines, "filelink"), { recursive: true });
+    symlinkSync(join(elsewhere, "linked", "MACHINE.json"), join(machines, "filelink", "MACHINE.json"));
+    claim(follower, "badtime", machineJson("badtime", true, "yesterday"));
+
+    expect(() => review.requireCurator(follower, "accept")).toThrow(
+      "accept runs on the sync curator desk; this machine is laptop " +
+        "(ignored: machines/badtime/MACHINE.json has no ISO updated time; machines/filelink/MACHINE.json is a symlink; machines/linked is a symlink)",
+    );
+  });
+
+  test.each(["sync", "machines"] as const)("a symlinked %s dir means the curator cannot be told", (which) => {
+    const follower = synced(false, "laptop");
+    const real = join(env.tmp, "real-sync");
+    mkdirSync(join(real, "machines", "desk"), { recursive: true });
+    writeFileSync(join(real, "machines", "desk", "MACHINE.json"), JSON.stringify(machineJson("desk", true, "2026-12-01T00:00:00Z")));
+    const sync = paths.syncDir(follower.name);
+    if (which === "sync") {
+      mkdirSync(join(sync, ".."), { recursive: true });
+      symlinkSync(real, sync);
+    } else {
+      mkdirSync(sync, { recursive: true });
+      symlinkSync(join(real, "machines"), join(sync, "machines"));
+    }
+    expect(() => review.requireCurator(follower, "accept")).toThrow(
+      `accept runs on the sync curator, which cannot be told from the sync tree (the sync ${which === "sync" ? "dir" : "machines dir"} is a symlink); this machine is laptop`,
+    );
   });
 });

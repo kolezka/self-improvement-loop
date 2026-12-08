@@ -7,7 +7,7 @@
 import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
-import { GitError } from "@sil/core";
+import { GitError, syncOn, type World } from "@sil/core";
 
 // A local git command that has not answered in a minute is stuck, not slow.
 export const DEFAULT_TIMEOUT_MS = 60_000;
@@ -130,6 +130,29 @@ export function defaultBranch(repo: string): string {
     if (refExists(repo, `refs/heads/${name}`)) return name;
   }
   return currentBranch(repo) || "main";
+}
+
+/** Where a pull of a synced world records the branch origin's HEAD names. */
+export const ORIGIN_HEAD_REF = "refs/sil/origin-head";
+
+export function recordOriginHead(repo: string, branch: string): void {
+  git(repo, ["symbolic-ref", ORIGIN_HEAD_REF, `refs/heads/${branch}`]);
+}
+
+/** The branch a world stages on, previews, decides and publishes against.
+ *
+ * Sync-off: `defaultBranch`. Synced: the branch origin's HEAD names, as the
+ * last pull recorded it, so every step of one decision agrees with the pull and
+ * no read reaches the network. Not yet recorded is a refusal, not a guess. */
+export function worldDefaultBranch(world: World, repo: string): string {
+  if (!syncOn(world)) return defaultBranch(repo);
+  const res = gitRaw(repo, ["symbolic-ref", "-q", ORIGIN_HEAD_REF]);
+  const ref = res.stdout.trim();
+  if (res.code === 0 && ref.startsWith("refs/heads/") && ref.length > "refs/heads/".length) return ref.slice("refs/heads/".length);
+  if (res.code === 1) {
+    throw new GitError(`origin's default branch is not recorded for world ${JSON.stringify(world.name)} yet; a pull of the default branch records it`);
+  }
+  throw new GitError(`cannot read ${ORIGIN_HEAD_REF}: ${(res.stderr || ref).trim() || `exited ${res.code}`}`, res.stderr);
 }
 
 const LOOP_EMAIL = "loop@self-improvement-loop.local";

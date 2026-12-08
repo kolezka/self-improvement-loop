@@ -297,7 +297,7 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
   // model, which is also what an unreadable llm.yaml looks like here; the chat
   // path then raises the real config error.
   const judgeEndpoint = providers.systemOneEndpoint("judge", world);
-  const defaultRef = git.defaultBranch(target);
+  const defaultRef = git.worldDefaultBranch(world, target);
   const payloads = loadPayloadCorpus(world);
   const ledger = loadLedger(world);
   const ledgerRel = world.layout.ledger.replace(/^\/+|\/+$/g, "");

@@ -224,6 +224,14 @@ export function initTarget(world: World, root?: string): string {
   return git.ensureRepo(root ?? targetRoot(world));
 }
 
+/** A target as a synced world sees it after its first pull: origin's HEAD
+ * branch recorded as main. */
+export function syncedTarget(world: World, root?: string): string {
+  const repo = initTarget(world, root);
+  git.recordOriginHead(repo, "main");
+  return repo;
+}
+
 export function commitFile(repo: string, rel: string, text: string, message = "chore: fixture"): void {
   const path = join(repo, rel);
   mkdirSync(dirname(path), { recursive: true });

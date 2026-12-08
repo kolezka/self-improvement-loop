@@ -40,9 +40,10 @@ export interface SyncPassResult {
   pull_detail: string | null;
 }
 
-/** ok: moved, or level with origin and fully reconciled. blocked: nothing
- * moved for a reason, readiness could not be recorded, or the pull threw.
- * incomplete: it moved or was level, but links were not fully reconciled. */
+/** ok: moved, or level with origin, and fully reconciled; a note alone is
+ * information. blocked: nothing moved for a reason, readiness could not be
+ * recorded, or the pull threw. incomplete: links were not fully reconciled
+ * (problems, so neither ready ref was written) or a link was kept. */
 export type PullOutcome = "ok" | "blocked" | "incomplete";
 
 export function pullOutcome(pull: PullRecord | null, error: string | null): { outcome: PullOutcome; detail: string | null } | null {
@@ -50,7 +51,7 @@ export function pullOutcome(pull: PullRecord | null, error: string | null): { ou
   if (pull === null) return null;
   if (pull.ready_error !== null) return { outcome: "blocked", detail: `not recorded as ready: ${pull.ready_error}` };
   if (!pull.pulled && pull.reason !== null) return { outcome: "blocked", detail: pull.reason };
-  if (pull.note !== null) return { outcome: "incomplete", detail: pull.note };
+  if (pull.problems.length > 0) return { outcome: "incomplete", detail: pull.problems.join("; ") };
   if (pull.kept.length > 0) return { outcome: "incomplete", detail: `kept ${pull.kept.length} link(s): ${pull.kept.map((k) => `${k.link} (${k.reason})`).join("; ")}` };
   return { outcome: "ok", detail: null };
 }
@@ -104,6 +105,7 @@ export async function syncPass(world: World, cfg: Config, now: Date, opts: SyncP
       ready_error: pulled.ready_error,
       removed: pulled.removed,
       kept: pulled.kept.map(({ pattern, link, reason }) => ({ pattern, link, reason })),
+      problems: pulled.problems,
     };
     out.done.pull = pulled.pulled ? `pulled ${pulled.to.slice(0, 12)}` : pulled.reason === null ? "up to date" : `not pulled: ${pulled.reason}`;
   } else {

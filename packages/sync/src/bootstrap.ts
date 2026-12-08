@@ -3,21 +3,14 @@
 
 import { type Dirent, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fsx, paths, redactRemote, requireSyncRoot, type World } from "@sil/core";
-import { failure, g, isRepo, refExists, run, type RunResult, SyncError } from "./run.ts";
+import { fsx, paths, requireSyncRoot, type World } from "@sil/core";
+import { failure, g, isRepo, refExists, remoteFailure, run, SyncError } from "./run.ts";
 
 const CHECK_REF = "refs/sil/enable-check";
 const MAX_CLAIM_BYTES = 64 * 1024;
 
 const clone = (target: string, why: string): SyncError =>
   new SyncError(`${why}; clone origin into ${target} instead (move the current one away first), then enable sync again`);
-
-/** A failed call to origin, with what git or the remote wrote masked: a
- * credential in the URL must not reach the terminal or a log. */
-function remoteFailure(args: string[], res: RunResult, url: string): SyncError {
-  const detail = redactRemote(res.stderr || res.stdout.toString(), url).trim() || `exited ${res.code}`;
-  return new SyncError(`git ${args.join(" ")}: ${detail}`);
-}
 
 /** Throws SyncError unless `target` is a repo with an origin whose default
  * branch shares history with the local one. Returns that branch name, read
@@ -30,7 +23,7 @@ export function checkOriginHistory(target: string): { branch: string } {
   }
   const lsArgs = ["ls-remote", "--symref", "origin", "HEAD"];
   const ls = run(target, lsArgs, { network: true });
-  if (ls.code !== 0) throw remoteFailure(lsArgs, ls, url);
+  if (ls.code !== 0) throw remoteFailure(target, lsArgs, ls);
   const m = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(ls.stdout.toString());
   if (!m) {
     throw new SyncError(`origin has no default branch yet; on the first machine push it with git -C ${target} push -u origin <branch>`);
@@ -38,7 +31,7 @@ export function checkOriginHistory(target: string): { branch: string } {
   const branch = m[1]!;
   const fetchArgs = ["fetch", "-q", "--no-tags", "--refmap=", "origin", `+refs/heads/${branch}:${CHECK_REF}`];
   const fetched = run(target, fetchArgs, { network: true });
-  if (fetched.code !== 0) throw remoteFailure(fetchArgs, fetched, url);
+  if (fetched.code !== 0) throw remoteFailure(target, fetchArgs, fetched);
   try {
     const local = refExists(target, `refs/heads/${branch}`) ? `refs/heads/${branch}` : refExists(target, "HEAD") ? "HEAD" : null;
     if (local === null) throw clone(target, `${target} has no commits`);

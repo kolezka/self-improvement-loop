@@ -135,7 +135,8 @@ export function readPeerEvents(world: string, stream: Stream, self: string, mode
   if (!SYNC_STREAMS.includes(stream)) throw new Error(`${stream} is not a synced stream`);
   const records: Record<string, unknown>[] = [];
   const bad: PeerEvents["bad"] = [];
-  const byMachine: Record<string, number> = {};
+  // A Map: peer dir names are untrusted, and `constructor` or `__proto__` must count like any other.
+  const byMachine = new Map<string, number>();
   const seen = new Set<string>();
   const root = syncRootLink(world);
   if (root !== null) bad.push({ machine: "", file: root, line: 0 });
@@ -199,7 +200,7 @@ export function readPeerEvents(world: string, stream: Stream, self: string, mode
         seen.add(key);
         if (typeof rec["session_id"] === "string") rec["session_id"] = `${machine}/${rec["session_id"]}`;
         records.push(rec);
-        byMachine[machine] = (byMachine[machine] ?? 0) + 1;
+        byMachine.set(machine, (byMachine.get(machine) ?? 0) + 1);
       }
     }
   }
@@ -207,5 +208,5 @@ export function readPeerEvents(world: string, stream: Stream, self: string, mode
     const where = bad.map((b) => (b.line === 0 ? `${b.machine} ${b.file}` : `${b.machine} ${b.file} line ${b.line}`)).join(", ");
     throw new StateReadError(`peer ${stream} of world ${JSON.stringify(world)} has ${bad.length} malformed ${bad.length === 1 ? "entry" : "entries"}: ${where}`);
   }
-  return { records, bad, by_machine: byMachine };
+  return { records, bad, by_machine: Object.fromEntries(byMachine) };
 }

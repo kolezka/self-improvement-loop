@@ -37,6 +37,8 @@ export interface PullRecord {
   ready_error: string | null;
   removed: string[];
   kept: { pattern: string; link: string; reason: string }[];
+  /** Why links were not fully reconciled; empty when they were. */
+  problems: string[];
 }
 
 export type SyncStep = "tree" | "export" | "push" | "fetch";
@@ -85,6 +87,9 @@ function pullRecord(raw: unknown, label: string): PullRecord {
   const removed = r["removed"];
   const kept = r["kept"];
   if (!Array.isArray(removed) || !removed.every(isText) || !Array.isArray(kept)) throw bad();
+  // Absent in a record written before problems were split from the note.
+  const problems = Object.hasOwn(r, "problems") ? r["problems"] : [];
+  if (!Array.isArray(problems) || !problems.every(isText)) throw bad();
   for (const k of kept) {
     if (k === null || typeof k !== "object" || Array.isArray(k)) throw bad();
     const e = k as Record<string, unknown>;
@@ -98,6 +103,7 @@ function pullRecord(raw: unknown, label: string): PullRecord {
     note: r["note"] as string | null,
     ready_error: r["ready_error"] as string | null,
     removed: [...removed],
+    problems: [...problems],
     kept: kept.map((k) => {
       const e = k as Record<string, string>;
       return { pattern: e["pattern"]!, link: e["link"]!, reason: e["reason"]! };

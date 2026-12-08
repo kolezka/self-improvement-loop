@@ -6,7 +6,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSy
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { fsx, isSyncCurator, paths, syncOn, targetRoot, type World } from "@sil/core";
-import { ensureIdentity, failure, g, isAncestor, isRepo, refExists, run, type RunResult, SyncError } from "./run.ts";
+import { ensureIdentity, g, isAncestor, isRepo, refExists, remoteFailure, run, type RunResult, SyncError } from "./run.ts";
 import { readSyncState, type SyncStep, writeSyncState } from "./state.ts";
 
 export { SyncError } from "./run.ts";
@@ -32,14 +32,14 @@ function remoteHead(target: string): string | null {
   const res = run(target, args, { network: true });
   if (res.code === 2) return null;
   const sha = res.stdout.toString().split(/\s/)[0] ?? "";
-  if (res.code !== 0 || !/^[0-9a-f]{40,64}$/.test(sha)) throw failure(args, res);
+  if (res.code !== 0 || !/^[0-9a-f]{40,64}$/.test(sha)) throw remoteFailure(target, args, res);
   return sha;
 }
 
 function fetchBranch(repo: string): string {
   const args = ["fetch", "-q", "origin", `+refs/heads/${BRANCH}:${REMOTE_REF}`];
   const res = run(repo, args, { network: true });
-  if (res.code !== 0) throw failure(args, res);
+  if (res.code !== 0) throw remoteFailure(repo, args, res);
   return g(repo, ["rev-parse", REMOTE_REF]);
 }
 
@@ -433,7 +433,7 @@ export function pushIfDue(world: World, now: Date, force = false, opts: PushOpti
     let { sha, res } = attempt(1, remote);
     if (res.code !== 0) {
       ({ sha, res } = attempt(2, fetchAndIntegrate(world, dir)));
-      if (res.code !== 0) throw new SyncError(`git push origin HEAD:refs/heads/${BRANCH}: ${(res.stderr || res.stdout.toString()).trim() || `exited ${res.code}`}`);
+      if (res.code !== 0) throw remoteFailure(dir, ["push", "origin", `HEAD:refs/heads/${BRANCH}`], res);
     }
     const s = readSyncState(world.name);
     writeSyncState(world.name, {

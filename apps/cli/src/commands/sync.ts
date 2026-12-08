@@ -93,7 +93,11 @@ export async function cmdSyncEnable(opts: SyncEnableOptions, deps: Deps = defaul
     fetchData(probe);
     if (opts.curator) requireNoOtherCurator(probe, machineId);
     const result = await deps.worker.syncPass(probe, next, new Date(), { push: false, fetch: false });
-    const ready = (result.pull_outcome === "ok" || result.pull_outcome === "incomplete") && git.readOriginHead(target) === branch;
+    // Both refs, written by this pull: problems or a ready error mean it wrote neither, whatever an earlier attempt left.
+    const pull = result.pull;
+    const ready =
+      pull !== null && pull.ready_error === null && pull.problems.length === 0 && (pull.pulled || pull.reason === null) &&
+      git.readOriginHead(target) === branch && git.readReadyTip(target) === pull.to;
     if (!ready) return { result, branch, saved: false, claim: null };
     saveConfig(next);
     writeHookSnapshot(next);
@@ -175,11 +179,8 @@ function printReport(r: SyncReport, deps: Deps): void {
   for (const problem of deps.worker.syncProblems(r)) console.log(`  error: ${problem}`);
   if (r.peers.length === 0) console.log("  peers: none seen");
   for (const peer of r.peers) {
-    if (peer.problem !== null) {
-      console.log(`  peer ${peer.id}: ${peer.problem}`);
-      continue;
-    }
-    console.log(`  peer ${peer.id}: updated ${peer.updated ?? "?"}${peer.curator ? ` (curator, ${peer.pending_proposals!.length} pending)` : ""}`);
+    if (peer.problem !== null) console.log(`  peer ${peer.id}: ${peer.problem}`);
+    else console.log(`  peer ${peer.id}: updated ${peer.updated ?? "?"}${peer.curator ? ` (curator, ${peer.pending_proposals!.length} pending)` : ""}`);
     const events = Object.entries(peer.events ?? {}).filter(([, c]) => c.readable > 0 || c.bad > 0);
     for (const [stream, c] of events) console.log(`    ${stream}: ${c.readable} readable${c.bad > 0 ? `, ${c.bad} malformed` : ""}`);
   }

@@ -445,8 +445,12 @@ Under `worker.lock`:
    recorded in the sync state and the run summary (`sync.<world>`), and the
    steps after it still run. The pull ends ok, blocked or incomplete; a pull
    that is not ok is logged with its reason, note, kept links and ready error.
-   A checkout with no recorded ready tip (a fresh clone) gets a full link
-   reconciliation before it is marked ready.
+   Ready means both `refs/sil/ready-tip` and `refs/sil/origin-head`,
+   written together and only after links were fully reconciled. A checkout
+   with no ready tip (a fresh clone, or a branch switch without one) gets a
+   full scan of its link dirs first; a link counts as this world's only when
+   this world's target is the longest configured target holding what it
+   points at, so a world nested inside keeps its links.
 1. **Reflect.** For each pending queue entry that is `ended` or idle for
    `idle_minutes` and has at least `min_tool_uses`: build an evidence pack
    (`evidencePack` in `@sil/transcript`), list existing pattern slugs for the world,

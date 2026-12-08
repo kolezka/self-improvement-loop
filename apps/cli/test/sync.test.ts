@@ -428,3 +428,69 @@ describe("worker loop", () => {
     expect(synced).toEqual([true, false]);
   });
 });
+
+describe("fix round 2", () => {
+  test("a link dir that cannot be listed on the first pull: neither ready ref, config unchanged, exit 1", async () => {
+    promoteOnOrigin();
+    const m = machine("a");
+    const dir = join(m.root, "claude_config_dir", "skills");
+    mkdirSync(dir, { recursive: true });
+    chmodSync(dir, 0o000);
+    let r: Ran;
+    try {
+      r = await sil(["sync", "enable", "--world", W, "--machine-id", "a"]);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("EACCES");
+    expect(world().sync).toBeUndefined();
+    expect(git.readOriginHead(m.target)).toBeNull();
+    expect(git.readReadyTip(m.target)).toBeNull();
+  });
+
+  test("a fallback reconciliation that finishes cleanly is ok: sync now exits 0 and the stale link is gone", async () => {
+    const m = machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a"])).code).toBe(0);
+    // The remembered tip names a commit whose ledger cannot be parsed.
+    writeFileSync(join(tmp, "broken-ledger"), "{ not json");
+    const brokenBlob = git.git(m.target, ["hash-object", "-w", join(tmp, "broken-ledger")]);
+    const idx = join(tmp, "broken-index");
+    const env = { ...process.env, GIT_INDEX_FILE: idx };
+    Bun.spawnSync(["git", "read-tree", "HEAD"], { cwd: m.target, env });
+    Bun.spawnSync(["git", "update-index", "--add", "--cacheinfo", `100644,${brokenBlob},promotions.json`], { cwd: m.target, env });
+    const t = Bun.spawnSync(["git", "write-tree"], { cwd: m.target, env }).stdout.toString().trim();
+    const broken = git.git(m.target, ["commit-tree", t, "-p", "HEAD", "-m", "broken ledger"]);
+    git.git(m.target, ["update-ref", git.READY_TIP_REF, broken]);
+    // An owned link the new commit does not serve.
+    mkdirSync(join(m.target, "skills", "stale-skill"), { recursive: true });
+    const stale = join(m.root, "claude_config_dir", "skills", "stale-skill");
+    mkdirSync(join(stale, ".."), { recursive: true });
+    symlinkSync(join(m.target, "skills", "stale-skill"), stale);
+    const tip = advanceOrigin("NEW.md");
+
+    const r = await sil(["sync", "now"]);
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("pull note: fallback reconciliation");
+    expect(existsSync(stale)).toBe(false);
+    expect(git.readReadyTip(m.target)).toBe(tip);
+    expect((JSON.parse((await sil(["sync", "status", "--json"])).out) as { worlds: Record<string, unknown>[] }).worlds[0]!["pull_outcome"]).toBe("ok");
+  });
+
+  test("a peer named constructor counts as a number, and a peer without a claim still shows its event counts", async () => {
+    machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a", "--curator"])).code).toBe(0);
+    const dir = join(paths.syncDir(W), "machines", "constructor", "events", "usage_events");
+    mkdirSync(dir, { recursive: true });
+    const line = { ts: "2026-12-08T10:00:00.000Z", world: W, session_id: "s1", artifact: "skill:x", _src: { machine: "constructor", row: 1 } };
+    writeFileSync(join(dir, "00000001.jsonl"), `${JSON.stringify(line)}\n`);
+    const report = (JSON.parse((await sil(["sync", "status", "--json"])).out) as { worlds: Record<string, unknown>[] }).worlds[0]!;
+    const peer = (report["peers"] as Record<string, unknown>[]).find((p) => p["id"] === "constructor")!;
+    expect(peer["problem"]).toContain("MACHINE.json cannot be read");
+    expect((peer["events"] as Record<string, unknown>)["usage_events"]).toEqual({ readable: 1, bad: 0 });
+    const text = (await sil(["sync", "status"])).out;
+    expect(text).toContain("peer constructor: MACHINE.json cannot be read");
+    expect(text).toContain("    usage_events: 1 readable");
+  });
+});

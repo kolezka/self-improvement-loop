@@ -478,7 +478,7 @@ describe("health.report", () => {
 
   test("a blocked or incomplete pull is a problem with its reason; an ok one is not", async () => {
     saveConfig(Config.parse({ worlds: [{ name: "default", target: join(tmp, "t1"), remote: "push", sync: { enabled: true, machine_id: "laptop" } }] }));
-    const base: PullRecord = { pulled: false, from: "a", to: "a", reason: null, note: null, ready_error: null, removed: [], kept: [] };
+    const base: PullRecord = { pulled: false, from: "a", to: "a", reason: null, note: null, ready_error: null, removed: [], kept: [], problems: [] };
     const sync = async (pull: PullRecord, pullError: string | null = null) => {
       writeSyncState("default", { ...emptySyncState(), last_pull: "2026-12-08T10:00:00.000Z", pull_error: pullError, last_pull_result: pull });
       return ((await invoke("health.report", {})) as { sync: Record<string, { line: string; problems: string[] }> }).sync["default"]!;
@@ -490,7 +490,9 @@ describe("health.report", () => {
       expect(blocked.line).toContain("blocked");
       expect((await sync({ ...base, ready_error: "ref locked" })).problems).toEqual(["pull blocked: not recorded as ready: ref locked"]);
       expect((await sync(base, "git fetch: denied")).problems).toEqual(["pull blocked: git fetch: denied"]);
-      expect((await sync({ ...base, pulled: true, note: "links not fully reconciled" })).problems).toEqual(["pull incomplete: links not fully reconciled"]);
+      // A note is information: a clean fallback is ok. Problems make it incomplete.
+      expect((await sync({ ...base, pulled: true, note: "fallback reconciliation (ledger unreadable): removed 1, kept 0" })).problems).toEqual([]);
+      expect((await sync({ ...base, pulled: true, problems: ["cannot list /x: EACCES"] })).problems).toEqual(["pull incomplete: cannot list /x: EACCES"]);
       const kept = await sync({ ...base, pulled: true, kept: [{ pattern: "p", link: "/l", reason: "not a symlink" }] });
       expect(kept.problems).toEqual(["pull incomplete: kept 1 link(s): /l (not a symlink)"]);
     } finally {

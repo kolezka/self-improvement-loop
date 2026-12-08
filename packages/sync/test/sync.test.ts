@@ -705,7 +705,8 @@ describe("pushIfDue and fetchData", () => {
     git.git(a.target, ["remote", "set-url", "origin", join(tmp, "gone.git")]);
     const err = thrown(() => pushIfDue(world(a), new Date(), true));
     expect(err).toBeInstanceOf(SyncError);
-    expect(readSyncState(W).errors.push).toContain("gone.git");
+    // The shared redactor names the URL origin, as pullDefault does.
+    expect(readSyncState(W).errors.push).toContain("'origin' does not appear to be a git repository");
   });
 
   test("the race loser refuses to replay commits outside its own machine dir", () => {
@@ -1082,12 +1083,65 @@ describe("sync state", () => {
     const { last_pull_result: _, ...legacy } = emptySyncState();
     saveDoc("sync_state", W, legacy);
     expect(readSyncState(W).last_pull_result).toBeNull();
-    const pull = { pulled: false, from: "a", to: "b", reason: "dirty", note: null, ready_error: null, removed: [], kept: [{ pattern: "p", link: "/l", reason: "r" }] };
+    const pull = { pulled: false, from: "a", to: "b", reason: "dirty", note: null, ready_error: null, removed: [], kept: [{ pattern: "p", link: "/l", reason: "r" }], problems: ["p1"] };
     writeSyncState(W, { ...emptySyncState(), last_pull_result: pull });
     expect(readSyncState(W).last_pull_result).toEqual(pull);
+    // A record from before problems were split from the note has none.
+    const { problems: _p, ...older } = pull;
+    saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: older });
+    expect(readSyncState(W).last_pull_result?.problems).toEqual([]);
+    saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: { ...pull, problems: [3] } });
+    expect(thrown(() => readSyncState(W))?.message).toContain("last_pull_result is not a pull record");
     saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: { ...pull, kept: [{ pattern: "p" }] } });
     expect(thrown(() => readSyncState(W))?.message).toContain("last_pull_result is not a pull record");
     saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: "pulled" });
     expect(thrown(() => readSyncState(W))).toBeInstanceOf(StateReadError);
+  });
+});
+
+describe("origin's diagnostics", () => {
+  /** A fake ssh that fails and echoes a URL with a password, as a remote might. */
+  function fakeSsh(): string {
+    const ssh = join(tmp, "fake-ssh");
+    writeFileSync(ssh, "#!/bin/sh\necho 'fatal: could not read from ssh://git:hunter2pass@example.invalid/repo.git' >&2\nexit 128\n");
+    chmodSync(ssh, 0o755);
+    return ssh;
+  }
+
+  test("a failing ls-remote or fetch names no credential", () => {
+    const a = machine("laptop");
+    use(a);
+    const saved = process.env["GIT_SSH_COMMAND"];
+    process.env["GIT_SSH_COMMAND"] = fakeSsh();
+    try {
+      git.git(a.target, ["remote", "set-url", "origin", "ssh://git:hunter2pass@example.invalid/repo.git"]);
+      const err = thrown(() => ensureDataTree(world(a)));
+      expect(err).toBeInstanceOf(SyncError);
+      expect(err?.message).toContain("git ls-remote");
+      expect(err?.message).not.toContain("hunter2pass");
+      expect(readSyncState(W).errors.tree).not.toContain("hunter2pass");
+    } finally {
+      if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
+      else process.env["GIT_SSH_COMMAND"] = saved;
+    }
+  });
+
+  test("a failing push names no credential", () => {
+    const a = machine("laptop");
+    use(a);
+    ensureDataTree(world(a));
+    const saved = process.env["GIT_SSH_COMMAND"];
+    process.env["GIT_SSH_COMMAND"] = fakeSsh();
+    try {
+      git.git(a.target, ["remote", "set-url", "--push", "origin", "ssh://git:hunter2pass@example.invalid/repo.git"]);
+      const err = thrown(() => pushIfDue(world(a), new Date(), true));
+      expect(err).toBeInstanceOf(SyncError);
+      expect(err?.message).toContain("git push");
+      expect(err?.message).not.toContain("hunter2pass");
+      expect(readSyncState(W).errors.push).not.toContain("hunter2pass");
+    } finally {
+      if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
+      else process.env["GIT_SSH_COMMAND"] = saved;
+    }
   });
 });

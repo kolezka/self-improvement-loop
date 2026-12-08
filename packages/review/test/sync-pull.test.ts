@@ -1069,16 +1069,21 @@ describe("a ready-branch switch reconciles links", () => {
     expect(git.readReadyTip(m.follower)).toBe(tip);
   });
 
-  test("without a remembered tip the old branch's tip is the fallback", () => {
+  test("without a remembered tip a switch scans every link, even with the old branch present", () => {
     const { m, config, tip } = renamedWithLedgerChange();
     g(m.follower, ["update-ref", "-d", git.READY_TIP_REF]);
     g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
+    // Owned, but in no ledger of the old branch: only a full scan finds it.
+    mkdirSync(join(m.follower, "skills", "old-stray"), { recursive: true });
+    const stray = join(dirname(skillLink()), "old-stray");
+    symlinkSync(join(m.follower, "skills", "old-stray"), stray);
 
     const out = review.pullDefault(m.world, config);
 
     expect(out.reason).toBeNull();
     expect(out.note).toBeNull();
-    expect(out.removed).toEqual([skillLink()]);
+    expect(out.problems).toEqual([]);
+    expect(out.removed.sort()).toEqual([stray, skillLink()].sort());
     expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
     expect(git.readReadyTip(m.follower)).toBe(tip);
   });
@@ -1099,9 +1104,8 @@ describe("a ready-branch switch reconciles links", () => {
 
     expect(out.reason).toBeNull();
     expect(out.ready_error).toBeNull();
-    expect(out.note).toContain("no record of where links were last reconciled");
-    expect(out.note).toContain("fallback reconciliation");
-    expect(out.note).toContain("removed 1, kept 0");
+    expect(out.note).toBeNull();
+    expect(out.problems).toEqual([]);
     expect(out.removed).toEqual([skillLink()]);
     expect(out.kept).toEqual([]);
     expect(() => lstatSync(skillLink())).toThrow();
@@ -1128,6 +1132,8 @@ describe("a ready-branch switch reconciles links", () => {
     expect(out.note).toContain("fallback reconciliation");
     expect(out.note).toContain("removed 1, kept 0");
     expect(out.note).not.toContain("not reconciling links");
+    // A fallback that finished cleanly is information, not a problem.
+    expect(out.problems).toEqual([]);
     expect(out.removed).toEqual([skillLink()]);
     expect(() => lstatSync(skillLink())).toThrow();
     expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
@@ -1136,7 +1142,7 @@ describe("a ready-branch switch reconciles links", () => {
     expect(git.readReadyTip(m.follower)).toBe(tip);
   });
 
-  test("an agents dir that cannot be listed does not block the fallback: the skills dir is processed and readiness recorded", () => {
+  test("an agents dir that cannot be listed: the skills dir is processed, but neither ready ref is written", () => {
     const { m, config, tip } = renamedWithLedgerChange();
     g(m.follower, ["update-ref", "-d", git.READY_TIP_REF]);
     g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
@@ -1156,12 +1162,12 @@ describe("a ready-branch switch reconciles links", () => {
     expect(out.removed).toEqual([skillLink()]);
     expect(() => lstatSync(skillLink())).toThrow();
     expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
-    expect(git.readOriginHead(m.follower)).toBe("trunk");
-    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBeNull();
-    expect(out.note).toContain(agents);
-    expect(out.note).toContain("EACCES");
-    // Not every dir was checked, so this commit is not recorded as reconciled.
+    expect(out.problems.join("\n")).toContain(agents);
+    expect(out.problems.join("\n")).toContain("EACCES");
+    // Not every dir was checked: readiness is both refs or neither.
     expect(git.readReadyTip(m.follower)).toBeNull();
+    expect(git.readOriginHead(m.follower)).toBe("main");
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBe("trunk");
   });
 });
 
@@ -1212,11 +1218,49 @@ describe("the ready tip names only a commit whose links were reconciled", () => 
     expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
     expect(git.readOriginHead(m.follower)).toBe("main");
     expect(git.readReadyTip(m.follower)).toBe(served);
-    expect(out.note).toContain(`${git.READY_TIP_REF} not advanced`);
+    expect(out.problems.join("\n")).toContain(skillLink());
+    expect(out.note).toBeNull();
 
     const retry = review.pullDefault(m.world, config);
     expect(retry.removed).toEqual([skillLink()]);
     expect(git.readReadyTip(m.follower)).toBe(retired);
     expect(retry.note).toBeNull();
+  });
+});
+
+describe("a first pull reconciles in full before anything is ready", () => {
+  test("a link dir that cannot be listed records neither ready ref", () => {
+    const m = machines();
+    acceptSkill(m);
+    g(m.follower, ["pull", "-q", "--ff-only"]);
+    const dir = dirname(skillLink());
+    mkdirSync(dir, { recursive: true });
+    chmodSync(dir, 0o000);
+    let out: review.PullResult;
+    try {
+      out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+    expect(out.problems.join("\n")).toContain("EACCES");
+    expect(git.readOriginHead(m.follower)).toBeNull();
+    expect(git.readReadyTip(m.follower)).toBeNull();
+  });
+
+  test("a nested world's link in a shared link dir survives the parent's first pull", () => {
+    const m = machines();
+    const childTarget = join(m.follower, "nested-target");
+    mkdirSync(join(childTarget, "skills", "child-skill"), { recursive: true });
+    writeFileSync(join(childTarget, "skills", "child-skill", "SKILL.md"), skillBody("child-skill"));
+    const child = makeWorld({ name: "child", target: childTarget, repos: [join(env.tmp, "child-repo")] });
+    const childLink = join(dirname(skillLink()), "child-skill");
+    mkdirSync(dirname(childLink), { recursive: true });
+    symlinkSync(join(childTarget, "skills", "child-skill"), childLink);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world, child] }));
+
+    expect(out.removed).toEqual([]);
+    expect(readlinkSync(childLink)).toBe(join(childTarget, "skills", "child-skill"));
+    expect(out.problems).toEqual([]);
   });
 });

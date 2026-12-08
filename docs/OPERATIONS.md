@@ -607,7 +607,9 @@ Overview show one sync line per world.
 
 A pull ends `ok` (moved, or level and fully reconciled), `blocked` (nothing
 moved for a reason, the branch could not be recorded as ready, or git failed)
-or `incomplete` (links not fully reconciled: a note or kept links).
+or `incomplete` (links not fully reconciled, or a link kept). A note alone,
+such as a fallback reconciliation that finished cleanly, is information and
+the pull is `ok`.
 `sil sync now` exits 1 on `blocked` or `incomplete`, and both show as
 errors in the status line and the console.
 

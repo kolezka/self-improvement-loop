@@ -1438,7 +1438,7 @@ function physicalPath(p: string): string {
  * inside `owner`. Anything else stays and says why; `owned` marks a link
  * proven ours that still could not be removed. Only a missing link is
  * absent. Never throws. */
-export function reapLink(link: string, owner: string): ReapOutcome {
+export function reapLink(link: string, owner: string, nested: string[] = []): ReapOutcome {
   let raw: string;
   try {
     if (!lstatSync(link).isSymbolicLink()) return { kind: "kept", reason: "not a symlink; never removed", owned: false };
@@ -1459,6 +1459,17 @@ export function reapLink(link: string, owner: string): ReapOutcome {
     return { kind: "kept", reason: `cannot tell where ${raw} leads (${why}); ownership unknown`, owned: false };
   }
   if (!inside) return { kind: "kept", reason: `points to ${raw}, outside ${owner}`, owned: false };
+  // Inside `owner`, but inside another world's target nested there: that world's link.
+  for (const other of nested) {
+    let otherRoot: string;
+    try {
+      otherRoot = physicalPath(resolve(other));
+    } catch (err) {
+      const why = err instanceof OwnershipUnknown ? err.message : fsx.errnoCode(err);
+      return { kind: "kept", reason: `cannot tell where the target ${other} leads (${why}); ownership unknown`, owned: false };
+    }
+    if (isWithin(physicalPath(target), otherRoot)) return { kind: "kept", reason: `points into ${other}, another world's target`, owned: false };
+  }
   try {
     unlinkSync(link);
   } catch (err) {
@@ -1584,6 +1595,8 @@ export interface PullResult {
   ready_error: string | null;
   /** Something the operator should know that blocked nothing, or null. */
   note: string | null;
+  /** Why links were not fully reconciled; neither ready ref was written then. */
+  problems: string[];
 }
 
 const PULL_LOCAL_TIMEOUT_MS = 60_000;
@@ -1804,7 +1817,7 @@ function unservedLinks(world: World, repo: string, to: string, after: Ledger): {
 export function pullDefault(world: World, cfg: Config): PullResult {
   const repo = targetRoot(world);
   const from = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
-  const still = (reason: string | null, to = from): PullResult => ({ pulled: false, from, to, reason, links: null, removed: [], kept: [], ready_error: null, note: null });
+  const still = (reason: string | null, to = from): PullResult => ({ pulled: false, from, to, reason, links: null, removed: [], kept: [], ready_error: null, note: null, problems: [] });
 
   // By URL: a fetch from the named remote applies its configured refspecs and
   // pruning to refs/remotes/origin/*, which are the operator's.
@@ -1827,17 +1840,17 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   const dirty = trackedChanges(repo);
   if (dirty.length > 0) return still(dirtyReason(dirty));
 
-  /** Mark `branch` ready only if it is still what is checked out, at `tip`.
-   * `reconciled` also records `tip` as the commit links match. Returns why
-   * not, or null once recorded. */
-  const markReady = (tip: string, reconciled: boolean): string | null => {
+  /** Mark `branch` ready at `tip`, whose links were fully reconciled: the
+   * ready tip and the ready branch, together, only if `branch` is still what
+   * is checked out at `tip`. Returns why not, or null once recorded. */
+  const markReady = (tip: string): string | null => {
     const symrefNow = symbolicHead(repo);
     if (symrefNow !== want) return `checkout changed while pulling: branch is now ${symrefNow ?? "a detached HEAD"}, not ${branch}`;
     const headNow = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
     if (headNow !== tip) return `checkout changed while pulling: HEAD moved from ${tip} to ${headNow}`;
     try {
       // Tip first: if the branch record then fails, the retry diffs from here.
-      if (reconciled) git.recordReadyTip(repo, tip);
+      git.recordReadyTip(repo, tip);
       git.recordOriginHead(repo, branch);
     } catch (e) {
       return `could not record ${branch} as origin's default branch: ${(e as Error).message}`;
@@ -1859,25 +1872,19 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   const tip = git.readReadyTip(repo);
   // No recorded tip (a fresh clone, or a checkout from before the tip was
   // recorded) is never level with anything: it gets the full pass below.
-  if (level && !switching && tip === to) return still(markReady(to, true));
+  if (level && !switching && tip === to) return still(markReady(to));
   if (!level && !pullIsAncestor(repo, from, to)) {
     const ahead = pullIsAncestor(repo, to, from);
     return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
   }
   const after = pullLedgerAt(world, repo, to);
   // The new branch's own history may never have served what the links point
-  // at, so a switch diffs from the recorded tip too. The old branch tip stands
-  // in only for a checkout from before the tip was recorded. Without a tip and
-  // without a switch there is nothing to diff from: the scan below checks every
-  // link against what HEAD serves.
-  let base = tip;
-  /** Why there is no ledger to diff from, when there is none. */
+  // at, so a switch diffs from the recorded tip too. Without a tip there is
+  // nothing reconciled to diff from, switch or not: the scan below checks
+  // every link against what HEAD serves. An old branch tip is no record.
+  const base = tip;
+  /** Why the recorded tip's ledger could not be diffed from, when it could not. */
   let fallback: string | null = null;
-  if (base === null && switching) {
-    const old = pullGit(repo, ["rev-parse", "--verify", "-q", `refs/heads/${ready}^{commit}`]);
-    if (old.code === 0) base = old.stdout.trim();
-    else fallback = `no record of where links were last reconciled: no ${git.READY_TIP_REF}, and branch ${ready} is gone`;
-  }
   let before: Ledger | null = null;
   if (base !== null) {
     try {
@@ -1924,10 +1931,17 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   }
 
   const root = targetRoot(world);
+  // A link is this world's only when this target is the longest configured
+  // target holding what it points at: a world nested inside shares link dirs.
+  const rootPath = resolve(root);
+  const nested = cfg.worlds
+    .filter((w) => w.name !== world.name)
+    .map((w) => resolve(targetRoot(w)))
+    .filter((t) => t !== rootPath && isWithin(t, rootPath));
   const reaped: { pattern: string; link: string }[] = [];
   const kept: KeptLink[] = [];
   for (const { pattern, link, scanned } of candidates) {
-    const out = reapLink(link, root);
+    const out = reapLink(link, root, nested);
     if (out.kind === "removed") reaped.push({ pattern, link });
     // A scanned entry that is not ours was never a candidate: not worth a line.
     else if (out.kind === "kept" && (out.owned || !scanned)) kept.push({ pattern, link, reason: out.reason });
@@ -1948,12 +1962,11 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   for (const item of links.items) {
     if (item.action === "refused") problems.push(`${item.link}: ${item.detail ?? "not linked"}`);
   }
-  const notes: string[] = [];
-  if (fallback !== null) notes.push(`fallback reconciliation (${fallback}): removed ${gone.length}, kept ${kept.length}`);
-  // The tip stays behind an incomplete pass, so the next pull, level or not, runs it again.
-  if (problems.length > 0) notes.push(`links not fully reconciled (${problems.join("; ")}); ${git.READY_TIP_REF} not advanced, the next pull retries`);
-  // After reconciliation: a bookkeeping failure must not skip it.
-  return { pulled: !level, from, to, reason: null, links, removed: gone, kept, ready_error: markReady(to, problems.length === 0), note: notes.length > 0 ? notes.join(". ") : null };
+  const note = fallback === null ? null : `fallback reconciliation (${fallback}): removed ${gone.length}, kept ${kept.length}`;
+  // Readiness is both refs or neither, and only after a full reconciliation:
+  // with problems the next pull, level or not, runs it again. After
+  // reconciliation, so a bookkeeping failure cannot skip it.
+  return { pulled: !level, from, to, reason: null, links, removed: gone, kept, ready_error: problems.length === 0 ? markReady(to) : null, note, problems };
 }
 
 export { requireCurator } from "@sil/core";

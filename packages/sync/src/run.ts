@@ -4,6 +4,7 @@
 // start otherwise).
 
 import { statSync } from "node:fs";
+import { redactRemote } from "@sil/core";
 import { git as curriculumGit } from "@sil/curriculum";
 
 const NO_HOOKS = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"];
@@ -56,6 +57,18 @@ export function run(repo: string, args: string[], opts: RunOptions = {}): RunRes
 
 export const failure = (args: string[], res: RunResult): SyncError =>
   new SyncError(`git ${args.join(" ")}: ${(res.stderr || res.stdout.toString()).trim() || `exited ${res.code}`}`);
+
+/** A failed call to origin, with what git or the remote wrote masked against
+ * origin's fetch and push URLs: a credential in either must not reach an
+ * error, the sync state or a log. */
+export function remoteFailure(repo: string, args: string[], res: RunResult): SyncError {
+  let detail = res.stderr || res.stdout.toString();
+  for (const which of [[], ["--push"]]) {
+    const url = run(repo, ["remote", "get-url", ...which, "origin"]);
+    detail = redactRemote(detail, url.code === 0 ? url.stdout.toString().trim() : "");
+  }
+  return new SyncError(`git ${args.join(" ")}: ${detail.trim() || `exited ${res.code}`}`);
+}
 
 /** Run git and return stdout trimmed; a non-zero exit throws SyncError, or
  * gives "" with `check: false`. */

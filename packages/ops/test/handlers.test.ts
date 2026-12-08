@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config, LlmConfig, loadLlm, paths, QueueEntry, saveConfig, saveLlm, type World } from "@sil/core";
-import { closeState, emptySyncState, type PullRecord, writeSyncState } from "@sil/statedb";
+import { closeState, emptySyncState, type PullRecord, saveDoc, writeSyncState } from "@sil/statedb";
 import { setQueueCleared, writeEntry, type Bucket } from "@sil/store";
 import { deps, invoke, setDeps, type Deps } from "../src/index.ts";
 
@@ -493,6 +493,11 @@ describe("health.report", () => {
       // A note is information: a clean fallback is ok. Problems make it incomplete.
       expect((await sync({ ...base, pulled: true, note: "fallback reconciliation (ledger unreadable): removed 1, kept 0" })).problems).toEqual([]);
       expect((await sync({ ...base, pulled: true, problems: ["cannot list /x: EACCES"] })).problems).toEqual(["pull incomplete: cannot list /x: EACCES"]);
+      // A legacy record without problems: its failure note is the problem.
+      const { problems: _p, ...legacy } = base;
+      saveDoc("sync_state", "default", { ...emptySyncState(), last_pull_result: { ...legacy, pulled: true, note: "links not fully reconciled (cannot list /x: EACCES)" } });
+      const legacyReport = ((await invoke("health.report", {})) as { sync: Record<string, { problems: string[] }> }).sync["default"]!;
+      expect(legacyReport.problems).toEqual(["pull incomplete: links not fully reconciled (cannot list /x: EACCES)"]);
       const kept = await sync({ ...base, pulled: true, kept: [{ pattern: "p", link: "/l", reason: "not a symlink" }] });
       expect(kept.problems).toEqual(["pull incomplete: kept 1 link(s): /l (not a symlink)"]);
     } finally {

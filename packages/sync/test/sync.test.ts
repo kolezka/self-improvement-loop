@@ -1090,6 +1090,9 @@ describe("sync state", () => {
     const { problems: _p, ...older } = pull;
     saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: older });
     expect(readSyncState(W).last_pull_result?.problems).toEqual([]);
+    // A legacy failure note counts as a problem until the next pull overwrites it.
+    saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: { ...older, note: "links not fully reconciled (cannot list /x: EACCES)" } });
+    expect(readSyncState(W).last_pull_result?.problems).toEqual(["links not fully reconciled (cannot list /x: EACCES)"]);
     saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: { ...pull, problems: [3] } });
     expect(thrown(() => readSyncState(W))?.message).toContain("last_pull_result is not a pull record");
     saveDoc("sync_state", W, { ...emptySyncState(), last_pull_result: { ...pull, kept: [{ pattern: "p" }] } });
@@ -1100,10 +1103,10 @@ describe("sync state", () => {
 });
 
 describe("origin's diagnostics", () => {
-  /** A fake ssh that fails and echoes a URL with a password, as a remote might. */
+  /** A fake ssh that fails and echoes a URL with a password, and bare secrets, as a remote might. */
   function fakeSsh(): string {
     const ssh = join(tmp, "fake-ssh");
-    writeFileSync(ssh, "#!/bin/sh\necho 'fatal: could not read from ssh://git:hunter2pass@example.invalid/repo.git' >&2\nexit 128\n");
+    writeFileSync(ssh, "#!/bin/sh\necho 'fatal: could not read from ssh://git:hunter2pass@example.invalid/repo.git' >&2\necho 'remote: tokens hunter2pass firstpush0ne secondpush2wo refused' >&2\nexit 128\n");
     chmodSync(ssh, 0o755);
     return ssh;
   }
@@ -1124,6 +1127,24 @@ describe("origin's diagnostics", () => {
       if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
       else process.env["GIT_SSH_COMMAND"] = saved;
     }
+    // The fetch itself failing, after ls-remote answered.
+    git.git(a.target, ["remote", "set-url", "origin", origin]);
+    expect(pushIfDue(world(a), new Date(), true)).toBe("pushed");
+    const ssh = fakeSsh();
+    const fetchErr = thrown(() =>
+      fetchData(world(a), {
+        interrupt: () => {
+          process.env["GIT_SSH_COMMAND"] = ssh;
+          git.git(a.target, ["remote", "set-url", "origin", "ssh://git:hunter2pass@example.invalid/repo.git"]);
+        },
+      }),
+    );
+    if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
+    else process.env["GIT_SSH_COMMAND"] = saved;
+    expect(fetchErr).toBeInstanceOf(SyncError);
+    expect(fetchErr?.message).toContain("git fetch");
+    expect(fetchErr?.message).not.toContain("hunter2pass");
+    expect(readSyncState(W).errors.fetch).not.toContain("hunter2pass");
   });
 
   test("a failing push names no credential", () => {
@@ -1134,10 +1155,14 @@ describe("origin's diagnostics", () => {
     process.env["GIT_SSH_COMMAND"] = fakeSsh();
     try {
       git.git(a.target, ["remote", "set-url", "--push", "origin", "ssh://git:hunter2pass@example.invalid/repo.git"]);
+      git.git(a.target, ["remote", "set-url", "--add", "--push", "origin", "ssh://git:firstpush0ne@one.invalid/repo.git"]);
+      git.git(a.target, ["remote", "set-url", "--add", "--push", "origin", "ssh://git:secondpush2wo@two.invalid/repo.git"]);
       const err = thrown(() => pushIfDue(world(a), new Date(), true));
       expect(err).toBeInstanceOf(SyncError);
       expect(err?.message).toContain("git push");
       expect(err?.message).not.toContain("hunter2pass");
+      expect(err?.message).not.toContain("firstpush0ne");
+      expect(err?.message).not.toContain("secondpush2wo");
       expect(readSyncState(W).errors.push).not.toContain("hunter2pass");
     } finally {
       if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];

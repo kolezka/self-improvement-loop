@@ -87,8 +87,10 @@ function pullRecord(raw: unknown, label: string): PullRecord {
   const removed = r["removed"];
   const kept = r["kept"];
   if (!Array.isArray(removed) || !removed.every(isText) || !Array.isArray(kept)) throw bad();
-  // Absent in a record written before problems were split from the note.
-  const problems = Object.hasOwn(r, "problems") ? r["problems"] : [];
+  // Absent in a record written before problems were split from the note,
+  // when the note also carried failures: it counts as one until the next pull.
+  const legacyNote = typeof r["note"] === "string" && r["note"] !== "" ? [r["note"]] : [];
+  const problems = Object.hasOwn(r, "problems") ? r["problems"] : legacyNote;
   if (!Array.isArray(problems) || !problems.every(isText)) throw bad();
   for (const k of kept) {
     if (k === null || typeof k !== "object" || Array.isArray(k)) throw bad();

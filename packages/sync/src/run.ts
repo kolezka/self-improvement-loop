@@ -63,9 +63,11 @@ export const failure = (args: string[], res: RunResult): SyncError =>
  * error, the sync state or a log. */
 export function remoteFailure(repo: string, args: string[], res: RunResult): SyncError {
   let detail = res.stderr || res.stdout.toString();
-  for (const which of [[], ["--push"]]) {
-    const url = run(repo, ["remote", "get-url", ...which, "origin"]);
-    detail = redactRemote(detail, url.code === 0 ? url.stdout.toString().trim() : "");
+  // Every URL: a remote can have several, and each push URL its own credential.
+  for (const which of [["--all"], ["--push", "--all"]]) {
+    const urls = run(repo, ["remote", "get-url", ...which, "origin"]);
+    if (urls.code !== 0) continue;
+    for (const url of urls.stdout.toString().split("\n").map((u) => u.trim()).filter(Boolean)) detail = redactRemote(detail, url);
   }
   return new SyncError(`git ${args.join(" ")}: ${detail.trim() || `exited ${res.code}`}`);
 }

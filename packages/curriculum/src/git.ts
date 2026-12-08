@@ -169,6 +169,28 @@ export function recordReadyTip(repo: string, sha: string): void {
   git(repo, ["update-ref", READY_TIP_REF, sha]);
 }
 
+/** Record `branch` as ready at `tip`: the ready tip, the ready branch and
+ * the removal of a pending branch in one `update-ref --stdin` transaction,
+ * so a failure leaves every one of them as it was. The ready branch stays a
+ * symref (`symref-update`, git 2.46 or later); an older git fails loud. */
+export function recordReady(repo: string, branch: string, tip: string): void {
+  const lines = ["start", `update ${READY_TIP_REF} ${tip}`, `symref-update ${ORIGIN_HEAD_REF} refs/heads/${branch}`];
+  if (readOriginHead(repo, ORIGIN_HEAD_PENDING_REF) !== null) lines.push(`symref-delete ${ORIGIN_HEAD_PENDING_REF}`);
+  lines.push("prepare", "commit");
+  // --no-deref: symref-delete refuses to run in deref mode.
+  const args = ["update-ref", "--no-deref", "--stdin"];
+  let proc;
+  try {
+    proc = Bun.spawnSync(["git", ...args], { cwd: repo, env: { ...process.env }, stdin: Buffer.from(`${lines.join("\n")}\n`), stdout: "pipe", stderr: "pipe", timeout: DEFAULT_TIMEOUT_MS });
+  } catch (e) {
+    throw new GitError(`git ${args.join(" ")} could not start: ${(e as Error).message}`);
+  }
+  if (proc.exitCode !== 0) {
+    const err = proc.stderr.toString();
+    throw new GitError(`git update-ref --stdin (ready refs): ${err.trim() || `exited ${proc.exitCode ?? proc.signalCode}`}`, err);
+  }
+}
+
 export function recordPendingOriginHead(repo: string, branch: string): void {
   git(repo, ["symbolic-ref", ORIGIN_HEAD_PENDING_REF, `refs/heads/${branch}`]);
 }

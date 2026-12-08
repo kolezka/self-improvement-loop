@@ -494,3 +494,28 @@ describe("fix round 2", () => {
     expect(text).toContain("    usage_events: 1 readable");
   });
 });
+
+describe("fix round 3", () => {
+  test("the worker logs a pull with problems even when it moved", async () => {
+    const m = machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a"])).code).toBe(0);
+    // A skill promoted on origin that cannot be linked here: a problem, nothing kept.
+    promoteOnOrigin();
+    const dir = join(m.root, "claude_config_dir", "skills");
+    mkdirSync(dir, { recursive: true });
+    chmodSync(dir, 0o555);
+    let summary: worker.RunSummary;
+    try {
+      summary = await worker.runOnce(loadConfig(), { reflect: false });
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+    expect(summary.sync?.[W]?.pull?.pulled).toBe(true);
+    expect(summary.sync?.[W]?.pull?.kept).toEqual([]);
+    expect(summary.sync?.[W]?.pull?.problems.length).toBeGreaterThan(0);
+    const lines = (await Bun.file(paths.logFile("worker")).text()).split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+    const logged = lines.filter((l) => l["action"] === "sync_pull");
+    expect(logged).toHaveLength(1);
+    expect(JSON.stringify(logged[0]!["result"])).toContain(P);
+  });
+});

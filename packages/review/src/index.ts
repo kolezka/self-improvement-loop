@@ -1849,9 +1849,7 @@ export function pullDefault(world: World, cfg: Config): PullResult {
     const headNow = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
     if (headNow !== tip) return `checkout changed while pulling: HEAD moved from ${tip} to ${headNow}`;
     try {
-      // Tip first: if the branch record then fails, the retry diffs from here.
-      git.recordReadyTip(repo, tip);
-      git.recordOriginHead(repo, branch);
+      git.recordReady(repo, branch, tip);
     } catch (e) {
       return `could not record ${branch} as origin's default branch: ${(e as Error).message}`;
     }
@@ -1878,11 +1876,11 @@ export function pullDefault(world: World, cfg: Config): PullResult {
     return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
   }
   const after = pullLedgerAt(world, repo, to);
-  // The new branch's own history may never have served what the links point
-  // at, so a switch diffs from the recorded tip too. Without a tip there is
-  // nothing reconciled to diff from, switch or not: the scan below checks
-  // every link against what HEAD serves. An old branch tip is no record.
-  const base = tip;
+  // Without a tip there is nothing reconciled to diff from, and a switch
+  // moves to a branch whose history may never have served what the links
+  // point at: both get the scan below, which checks every link against what
+  // HEAD serves. Only a pull on the same ready branch diffs from its tip.
+  const base = switching ? null : tip;
   /** Why the recorded tip's ledger could not be diffed from, when it could not. */
   let fallback: string | null = null;
   let before: Ledger | null = null;
@@ -1933,10 +1931,11 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   const root = targetRoot(world);
   // A link is this world's only when this target is the longest configured
   // target holding what it points at: a world nested inside shares link dirs.
-  const rootPath = resolve(root);
+  // Compared physically: a world may be configured through an alias path.
+  const rootPath = realOr(resolve(root));
   const nested = cfg.worlds
     .filter((w) => w.name !== world.name)
-    .map((w) => resolve(targetRoot(w)))
+    .map((w) => realOr(resolve(targetRoot(w))))
     .filter((t) => t !== rootPath && isWithin(t, rootPath));
   const reaped: { pattern: string; link: string }[] = [];
   const kept: KeptLink[] = [];

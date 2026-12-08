@@ -1069,6 +1069,23 @@ describe("a ready-branch switch reconciles links", () => {
     expect(git.readReadyTip(m.follower)).toBe(tip);
   });
 
+  test("with a remembered tip a switch still scans every link before it is ready", () => {
+    const { m, config, tip } = renamedWithLedgerChange();
+    expect(git.readReadyTip(m.follower)).not.toBeNull();
+    g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
+    // Owned, but in no ledger the remembered tip had: only a full scan finds it.
+    mkdirSync(join(m.follower, "skills", "tip-stray"), { recursive: true });
+    const stray = join(dirname(skillLink()), "tip-stray");
+    symlinkSync(join(m.follower, "skills", "tip-stray"), stray);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.problems).toEqual([]);
+    expect(out.removed.sort()).toEqual([stray, skillLink()].sort());
+    expect(git.readReadyTip(m.follower)).toBe(tip);
+    expect(git.readOriginHead(m.follower)).toBe("trunk");
+  });
+
   test("without a remembered tip a switch scans every link, even with the old branch present", () => {
     const { m, config, tip } = renamedWithLedgerChange();
     g(m.follower, ["update-ref", "-d", git.READY_TIP_REF]);
@@ -1116,7 +1133,7 @@ describe("a ready-branch switch reconciles links", () => {
     expect(git.readReadyTip(m.follower)).toBe(tip);
   });
 
-  test("an unparseable ledger at the remembered tip does not block the switch, and the parse error is noted", () => {
+  test("an unparseable ledger at the remembered tip does not matter to a switch: it scans in full", () => {
     const { m, config, tip } = renamedWithLedgerChange();
     g(m.follower, ["checkout", "-q", "main"]);
     write(m.follower, "promotions.json", "{ not json");
@@ -1128,11 +1145,9 @@ describe("a ready-branch switch reconciles links", () => {
 
     expect(out.reason).toBeNull();
     expect(out.ready_error).toBeNull();
-    expect(out.note).toContain(`the ledger at ${broken.slice(0, 12)}:promotions.json is unreadable`);
-    expect(out.note).toContain("fallback reconciliation");
-    expect(out.note).toContain("removed 1, kept 0");
-    expect(out.note).not.toContain("not reconciling links");
-    // A fallback that finished cleanly is information, not a problem.
+    // A switch never diffs from the remembered tip, so its ledger is never read.
+    void broken;
+    expect(out.note).toBeNull();
     expect(out.problems).toEqual([]);
     expect(out.removed).toEqual([skillLink()]);
     expect(() => lstatSync(skillLink())).toThrow();
@@ -1262,5 +1277,49 @@ describe("a first pull reconciles in full before anything is ready", () => {
     expect(out.removed).toEqual([]);
     expect(readlinkSync(childLink)).toBe(join(childTarget, "skills", "child-skill"));
     expect(out.problems).toEqual([]);
+  });
+});
+
+describe("fix round 3", () => {
+  test("the two ready refs are written in one transaction: a failure on one leaves both unchanged", () => {
+    const m = machines();
+    acceptSkill(m);
+    g(m.follower, ["pull", "-q", "--ff-only"]);
+    const sil = join(m.follower, ".git", "refs", "sil");
+    mkdirSync(sil, { recursive: true });
+    // Held by someone else: the origin-head update cannot take its lock.
+    writeFileSync(join(sil, "origin-head.lock"), "");
+    let out: review.PullResult;
+    try {
+      out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+    } finally {
+      rmSync(join(sil, "origin-head.lock"));
+    }
+    expect(out.ready_error).toContain("could not record main");
+    expect(git.readReadyTip(m.follower)).toBeNull();
+    expect(git.readOriginHead(m.follower)).toBeNull();
+
+    const retry = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+    expect(retry.ready_error).toBeNull();
+    expect(git.readReadyTip(m.follower)).toBe(head(m.follower));
+    expect(git.readOriginHead(m.follower)).toBe("main");
+  });
+
+  test("a nested world configured through an alias outside the parent keeps its link", () => {
+    const m = machines();
+    const real = join(m.follower, "nested-target");
+    mkdirSync(join(real, "skills", "child-skill"), { recursive: true });
+    writeFileSync(join(real, "skills", "child-skill", "SKILL.md"), skillBody("child-skill"));
+    const alias = join(env.tmp, "child-alias");
+    symlinkSync(real, alias);
+    const child = makeWorld({ name: "child", target: alias, repos: [join(env.tmp, "child-repo")] });
+    const childLink = join(dirname(skillLink()), "child-skill");
+    mkdirSync(dirname(childLink), { recursive: true });
+    symlinkSync(join(alias, "skills", "child-skill"), childLink);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world, child] }));
+
+    expect(out.removed).toEqual([]);
+    expect(readlinkSync(childLink)).toBe(join(alias, "skills", "child-skill"));
   });
 });

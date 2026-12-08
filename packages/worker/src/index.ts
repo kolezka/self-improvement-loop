@@ -728,7 +728,7 @@ async function reflectPending(
 function logSync(world: string, result: SyncPassResult): void {
   for (const [step, error] of Object.entries(result.errors)) log({ action: `sync_${step}`, world, result: `failed: ${error}` });
   const p = result.pull;
-  if (p !== null && (!p.pulled || p.note !== null || p.ready_error !== null || p.kept.length > 0)) {
+  if (p !== null && (!p.pulled || p.note !== null || p.ready_error !== null || p.kept.length > 0 || p.problems.length > 0)) {
     log({ action: "sync_pull", world, result: p });
   }
 }

@@ -1311,8 +1311,9 @@ class OwnershipUnknown extends Error {}
  * so `..` applies to where the walk has got to, never lexically before it.
  * A missing plain component ends the walk with the rest appended. Any step
  * through an existing non-directory (`file/..`, `file/.`, `file/`), a
- * symlink that dangles or loops, a `.` or `..` past a missing component, or
- * any other error throws OwnershipUnknown. */
+ * symlink that dangles or loops, a `.` or `..` past a missing component or
+ * out of a directory that cannot be searched, or any other error throws
+ * OwnershipUnknown. */
 function physicalPath(p: string): string {
   const parts = p.split("/").filter((c) => c !== "");
   const trailingSlash = p.endsWith("/") && parts.length > 0;
@@ -1321,9 +1322,16 @@ function physicalPath(p: string): string {
   for (let i = 0; i < parts.length; i++) {
     const c = parts[i]!;
     if (!atIsDir) throw new OwnershipUnknown(`${at} is not a directory`);
-    if (c === ".") continue;
-    if (c === "..") {
-      at = dirname(at);
+    if (c === "." || c === "..") {
+      // Asked of the kernel, not computed: a directory without search
+      // permission refuses `.` and `..` (EACCES) where dirname() would not.
+      const step = `${at === "/" ? "" : at}/${c}`;
+      try {
+        lstatSync(step);
+      } catch (err) {
+        throw new OwnershipUnknown(`${step}: ${fsx.errnoCode(err)}`);
+      }
+      if (c === "..") at = dirname(at);
       continue;
     }
     const next = join(at, c);
@@ -1506,7 +1514,7 @@ const PULL_NET_TIMEOUT_MS = 120_000;
 
 /** git in the operator's own checkout: their hooks never fire, no prompt can
  * hang a background worker, and a read never refreshes their index. */
-function pullGit(repo: string, args: string[], network = false): git.GitResult {
+function pullGit(repo: string, args: string[], network = false, url = ""): git.GitResult {
   const timeout = network ? PULL_NET_TIMEOUT_MS : PULL_LOCAL_TIMEOUT_MS;
   const full = ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", ...args];
   const started = Date.now();
@@ -1521,49 +1529,77 @@ function pullGit(repo: string, args: string[], network = false): git.GitResult {
       timeout,
     });
   } catch (e) {
-    throw new GitError(`git ${args.join(" ")} could not start: ${(e as Error).message}`);
+    throw new GitError(`git ${shownArgs(args, url).join(" ")} could not start: ${(e as Error).message}`);
   }
   const elapsedMs = Date.now() - started;
   const signal = proc.exitCode === null ? (proc.signalCode ?? null) : null;
-  if (signal !== null) throw new GitError(git.signalMessage(args, signal, elapsedMs, timeout), proc.stderr.toString());
+  if (signal !== null) throw new GitError(git.signalMessage(shownArgs(args, url), signal, elapsedMs, timeout), redactRemote(proc.stderr.toString(), url));
   return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString(), signal, elapsedMs, timedOut: false };
 }
 
-/** The secrets a remote URL carries: its userinfo as written, user and
- * password alone, each raw and percent-decoded. Longest first, so
- * `user:password` is masked before its halves. */
-function urlSecrets(url: string): string[] {
-  const m = /^[a-z][a-z0-9+.-]*:\/\/([^/@]*)@/i.exec(url) ?? /^([^/@:]+)@[^/:]+:/.exec(url);
-  if (!m || !m[1]) return [];
-  const info = m[1];
-  const cut = info.indexOf(":");
-  const raw = cut === -1 ? [info] : [info, info.slice(0, cut), info.slice(cut + 1)];
-  const out = new Set<string>();
-  for (const v of raw) {
-    out.add(v);
-    try {
-      out.add(decodeURIComponent(v));
-    } catch (e) {
-      // A malformed escape cannot be decoded, so the raw form is all git could print.
-      if (!(e instanceof URIError)) throw e;
+/** Percent decoding the way git reads a URL: a valid %XX becomes its byte,
+ * a malformed escape stays as written. */
+function gitUrlDecode(v: string): string {
+  const bytes: number[] = [];
+  const raw = new TextEncoder().encode(v);
+  for (let i = 0; i < raw.length; i++) {
+    const hex = raw[i] === 0x25 ? String.fromCharCode(raw[i + 1] ?? 0, raw[i + 2] ?? 0) : "";
+    if (/^[0-9a-f]{2}$/i.test(hex)) {
+      bytes.push(Number.parseInt(hex, 16));
+      i += 2;
+    } else {
+      bytes.push(raw[i]!);
     }
   }
-  return [...out].filter((v) => v.length > 0).sort((a, b) => b.length - a.length);
+  return new TextDecoder().decode(new Uint8Array(bytes));
 }
 
-/** `text` with `url` named as `origin` and every value of its userinfo
- * masked, wherever git printed it: with a scheme, bare in a trace, decoded. */
-export function redactRemote(text: string, url = ""): string {
-  let out = url ? text.split(url).join("origin") : text;
+/** Too short or pure URL punctuation: masking it by value would shred the
+ * text, including the `scheme://` that the userinfo mask depends on. */
+function maskable(v: string): boolean {
+  return v.length >= 3 && !/^[:/?#[\]@!$&'()*+,;=._~%-]+$/.test(v);
+}
+
+/** The values of a remote URL to mask wherever they appear: the password,
+ * and for http(s) the user name too, where a token is commonly put. An ssh
+ * or scp-like user name (`git`) is not a secret and is never masked. Each
+ * raw and decoded, longest first. */
+function urlSecrets(url: string): string[] {
+  const m = /^([a-z][a-z0-9+.-]*):\/\/([^/@]*)@/i.exec(url);
+  if (!m) return [];
+  const info = m[2]!;
+  const cut = info.indexOf(":");
+  const values = cut === -1 ? [] : [info.slice(cut + 1)];
+  if (/^https?$/i.test(m[1]!)) values.push(cut === -1 ? info : info.slice(0, cut));
+  const out = new Set<string>();
+  for (const v of values) for (const form of [v, gitUrlDecode(v)]) if (maskable(form)) out.add(form);
+  return [...out].sort((a, b) => b.length - a.length);
+}
+
+function maskRemote(text: string, url: string): string {
+  let out = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1***@");
   for (const secret of urlSecrets(url)) out = out.split(secret).join("***");
-  return out.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]*@/gi, "$1***@");
+  return out;
 }
 
-/** Built from redacted parts: the fixed `git` prefix is never itself masked
- * when the user name happens to be `git`. */
+/** For text git or the remote wrote, never for words written here: any
+ * `scheme://userinfo@` is masked first, then the secrets of `url` by value,
+ * then `url` is named `origin`. */
+export function redactRemote(text: string, url = ""): string {
+  let out = maskRemote(text, url);
+  if (url) for (const form of new Set([url, maskRemote(url, url)])) out = out.split(form).join("origin");
+  return out;
+}
+
+/** The command as shown in an error: `url` is named `origin`, and the rest,
+ * written here, is left alone so a user called `git` cannot mask `git`. */
+function shownArgs(args: string[], url: string): string[] {
+  return url ? args.map((a) => (a === url ? "origin" : a)) : args;
+}
+
 function pullFailure(args: string[], res: git.GitResult, url = ""): GitError {
   const detail = redactRemote((res.stderr || res.stdout).trim(), url) || `exited ${res.code}`;
-  return new GitError(`git ${redactRemote(args.join(" "), url)}: ${detail}`, redactRemote(res.stderr, url));
+  return new GitError(`git ${shownArgs(args, url).join(" ")}: ${detail}`, redactRemote(res.stderr, url));
 }
 
 function pullGitOk(repo: string, args: string[], network = false): string {
@@ -1575,13 +1611,7 @@ function pullGitOk(repo: string, args: string[], network = false): string {
 /** A network call naming the remote by URL. Every failure, including a
  * timeout, is reported with the URL and its credentials redacted. */
 function pullRemoteOk(repo: string, url: string, args: string[]): string {
-  let res: git.GitResult;
-  try {
-    res = pullGit(repo, args, true);
-  } catch (e) {
-    if (e instanceof GitError) throw new GitError(redactRemote(e.message, url), redactRemote(e.stderr, url));
-    throw e;
-  }
+  const res = pullGit(repo, args, true, url);
   if (res.code !== 0) throw pullFailure(args, res, url);
   return res.stdout.trim();
 }

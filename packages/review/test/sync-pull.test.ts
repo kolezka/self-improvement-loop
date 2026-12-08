@@ -700,8 +700,10 @@ describe("round 3: credentials are redacted by value", () => {
 
     expect(caught).toBeInstanceOf(GitError);
     const err = caught as GitError;
-    expect(err.stderr).toContain("***");
-    for (const secret of ["s3cr%t", "s3cr%25t", "alice"]) {
+    // The ssh user name is not a secret (R14): only the password is masked by value.
+    expect(err.stderr).toContain("Authenticating as alice with ***");
+    expect(err.stderr).toContain("alice:*** rejected");
+    for (const secret of ["s3cr%t", "s3cr%25t"]) {
       expect(err.message).not.toContain(secret);
       expect(err.stderr).not.toContain(secret);
     }
@@ -742,4 +744,137 @@ test("a re-home to none removes the link even with the skill file still committe
   expect(out.removed).toEqual([skillLink()]);
   expect(out.links!.items).toEqual([]);
   expect(() => lstatSync(skillLink())).toThrow();
+});
+
+// --- fix round 4 -------------------------------------------------------------
+
+describe("round 4: a directory that cannot be traversed has unknown ownership", () => {
+  for (const suffix of ["/.", "/.."]) {
+    // Root traverses a mode 000 directory, so the kernel refusal cannot be staged.
+    test.skipIf(process.getuid?.() === 0)(`a link to <mode 000 dir>${suffix} inside the target is kept`, () => {
+      const m = machines();
+      acceptSkill(m);
+      const config = makeCfg({ worlds: [m.world] });
+      review.pullDefault(m.world, config);
+      // Lexically `locked/..` is the target root; the kernel answers EACCES.
+      const locked = join(m.follower, "locked");
+      const through = `${locked}${suffix}`;
+      mkdirSync(locked);
+      writeFileSync(join(m.follower, ".git", "info", "exclude"), "locked\n", "utf8");
+      rmSync(skillLink());
+      symlinkSync(through, skillLink());
+      retireSkill(m);
+      chmodSync(locked, 0o000);
+
+      let out: ReturnType<typeof review.pullDefault>;
+      try {
+        expect(() => lstatSync(through)).toThrow(/EACCES/);
+        out = review.pullDefault(m.world, config);
+      } finally {
+        chmodSync(locked, 0o755);
+      }
+
+      expect(out.pulled).toBe(true);
+      expect(out.removed).toEqual([]);
+      expect(out.kept.map((k) => k.link)).toEqual([skillLink()]);
+      expect(out.kept[0]!.reason).toContain("ownership unknown");
+      expect(out.kept[0]!.reason).toContain("EACCES");
+      expect(readlinkSync(skillLink())).toBe(through);
+    });
+  }
+});
+
+describe("round 4: credentials are redacted without damaging the diagnostic", () => {
+  /** pullDefault against `url`, with ssh replaced by a script made of `lines`. */
+  function pullError(url: string, lines: string[]): GitError {
+    const m = machines();
+    acceptSkill(m);
+    const shim = join(env.tmp, "ssh-round4.sh");
+    writeFileSync(shim, ["#!/bin/sh", ...lines, ""].join("\n"), { mode: 0o755 });
+    g(m.follower, ["remote", "set-url", "origin", url]);
+    const saved = process.env["GIT_SSH_COMMAND"];
+    process.env["GIT_SSH_COMMAND"] = shim;
+    let caught: unknown;
+    try {
+      review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+    } catch (e) {
+      caught = e;
+    } finally {
+      if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
+      else process.env["GIT_SSH_COMMAND"] = saved;
+    }
+    expect(caught).toBeInstanceOf(GitError);
+    return caught as GitError;
+  }
+
+  // git first probes the ssh variant with `-G` and discards that run's stderr:
+  // let the probe pass so the kill lands on the real connection.
+  const realCall = '[ "$1" = "-G" ] && exit 0';
+  // git may run the ssh command through a shell: signal git itself, not that shell.
+  const killGit = [
+    "p=$PPID",
+    'case "$(ps -o comm= -p "$p")" in *git*) ;; *) p=$(ps -o ppid= -p "$p" | tr -d " ") ;; esac',
+    'kill -TERM "$p"',
+    "exit 0",
+  ];
+  const MALFORMED = "ssh://alice:variant%25pass%ZZ@example.invalid/repo.git";
+  const SCP = "git@example.invalid:repo.git";
+
+  test("a password with a malformed escape is masked in its decoded form on a failed exit", () => {
+    const err = pullError(MALFORMED, ["echo 'auth failed for variant%pass%ZZ' >&2", "exit 255"]);
+
+    expect(err.message).toMatch(/^git ls-remote /);
+    expect(err.stderr).toContain("auth failed for ***");
+    for (const secret of ["variant%pass%ZZ", "variant%25pass%ZZ"]) {
+      expect(err.message).not.toContain(secret);
+      expect(err.stderr).not.toContain(secret);
+    }
+  });
+
+  test("a password with a malformed escape is masked in its decoded form when git is killed", () => {
+    const err = pullError(MALFORMED, [realCall, "echo 'auth failed for variant%pass%ZZ' >&2", ...killGit]);
+
+    expect(err.message).toMatch(/^git ls-remote .* was killed by SIGTERM/);
+    expect(err.stderr).toContain("auth failed for ***");
+    for (const secret of ["variant%pass%ZZ", "variant%25pass%ZZ"]) {
+      expect(err.message).not.toContain(secret);
+      expect(err.stderr).not.toContain(secret);
+    }
+  });
+
+  test("an scp-like remote keeps git-upload-pack and .git readable on a failed exit", () => {
+    const err = pullError(SCP, ["echo \"fatal: git-upload-pack 'repo.git' refused\" >&2", "exit 255"]);
+
+    expect(err.message).toMatch(/^git ls-remote /);
+    expect(err.message).toContain("git-upload-pack 'repo.git' refused");
+    expect(err.stderr).toContain("git-upload-pack 'repo.git' refused");
+    expect(err.message).not.toContain("***");
+  });
+
+  test("an scp-like remote keeps the git prefix, git-upload-pack and .git when git is killed", () => {
+    const err = pullError(SCP, [realCall, "echo \"fatal: git-upload-pack 'repo.git' refused\" >&2", ...killGit]);
+
+    expect(err.message).toMatch(/^git ls-remote --symref -- origin HEAD was killed by SIGTERM/);
+    expect(err.stderr).toContain("git-upload-pack 'repo.git' refused");
+    expect(err.stderr).not.toContain("***");
+  });
+
+  test("a password of `:` does not stop a second URL in the same text being masked", () => {
+    const out = review.redactRemote("fatal: unable to access ssh://bob:hunter2secret@other.invalid/x.git: denied", "ssh://alice::@example.invalid/repo.git");
+
+    expect(out).toBe("fatal: unable to access ssh://***@other.invalid/x.git: denied");
+  });
+
+  test("an https token used as the user name is masked by value", () => {
+    const url = "https://tok3n-as-user@example.invalid/repo.git";
+
+    expect(review.redactRemote("remote: tok3n-as-user is not authorized to fetch", url)).toBe("remote: *** is not authorized to fetch");
+  });
+
+  test("an ssh user name is never masked by value", () => {
+    const text = "git@example.invalid: Permission denied (publickey) for git-upload-pack";
+
+    expect(review.redactRemote(text, "ssh://git:longpassword@example.invalid/repo.git")).toBe(text);
+    expect(review.redactRemote(text, "git@example.invalid:repo.git")).toBe(text);
+  });
 });

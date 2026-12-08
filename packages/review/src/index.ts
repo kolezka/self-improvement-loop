@@ -21,6 +21,7 @@ import {
   declaredType,
   fsx,
   GitError,
+  isSlug,
   type Ledger,
   LockHeld,
   type PromotionEntry,
@@ -1568,6 +1569,8 @@ export interface PullResult {
   kept: KeptLink[];
   /** Why the branch could not be recorded as ready after links were reconciled, or null. */
   ready_error: string | null;
+  /** Something the operator should know that blocked nothing, or null. */
+  note: string | null;
 }
 
 const PULL_LOCAL_TIMEOUT_MS = 60_000;
@@ -1760,8 +1763,49 @@ export function setPullProbe(fn: ((repo: string, phase: PullPhase) => void) | nu
 function droppedLinkType(world: World, repo: string, to: string, before: PromotionEntry, after: PromotionEntry | undefined): "skill" | "agent" | null {
   const oldType = servedLinkType(before);
   if (!oldType) return null;
-  if (servedLinkType(after) !== oldType) return oldType;
-  return pullInTree(repo, to, artifacts.artifactRel(world, oldType, before.pattern)) ? null : oldType;
+  return servedAt(world, repo, to, oldType, before.pattern, after) ? null : oldType;
+}
+
+/** Whether commit `to` serves `pattern` as `atype`: its ledger row says so and
+ * its tree has the artifact. */
+function servedAt(world: World, repo: string, to: string, atype: "skill" | "agent", pattern: string, after: PromotionEntry | undefined): boolean {
+  return servedLinkType(after) === atype && pullInTree(repo, to, artifacts.artifactRel(world, atype, pattern));
+}
+
+interface LinkCandidate {
+  pattern: string;
+  link: string;
+  /** Found by listing the link dirs, not named by a ledger. */
+  scanned: boolean;
+}
+
+/** Every entry in this world's link dirs that commit `to` does not serve, for
+ * a pull with no earlier ledger to diff against. `reapLink` still decides
+ * ownership, so an entry that is not ours stays. */
+function unservedLinks(world: World, repo: string, to: string, after: Ledger): LinkCandidate[] {
+  const out: LinkCandidate[] = [];
+  const dirs: { atype: "skill" | "agent"; dir: string; suffix: string }[] = [
+    { atype: "skill", dir: worldSkillsLinkDir(world), suffix: "" },
+    { atype: "agent", dir: join(worldClaudeConfigDir(world), "agents"), suffix: ".md" },
+  ];
+  for (const { atype, dir, suffix } of dirs) {
+    let names: string[];
+    try {
+      names = readdirSync(dir).sort();
+    } catch (err) {
+      if (fsx.errnoCode(err) === "ENOENT") continue;
+      throw err;
+    }
+    for (const name of names) {
+      if (!name.endsWith(suffix)) continue;
+      const pattern = name.slice(0, name.length - suffix.length);
+      // Not a slug: nothing the loop could have linked.
+      if (!isSlug(pattern)) continue;
+      const row = Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined;
+      if (!servedAt(world, repo, to, atype, pattern, row)) out.push({ pattern, link: join(dir, name), scanned: true });
+    }
+  }
+  return out;
 }
 
 /** Fast-forward the target's default branch to the remote's and reconcile links.
@@ -1775,7 +1819,7 @@ function droppedLinkType(world: World, repo: string, to: string, before: Promoti
 export function pullDefault(world: World, cfg: Config): PullResult {
   const repo = targetRoot(world);
   const from = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
-  const still = (reason: string | null, to = from): PullResult => ({ pulled: false, from, to, reason, links: null, removed: [], kept: [], ready_error: null });
+  const still = (reason: string | null, to = from): PullResult => ({ pulled: false, from, to, reason, links: null, removed: [], kept: [], ready_error: null, note: null });
 
   // By URL: a fetch from the named remote applies its configured refspecs and
   // pruning to refs/remotes/origin/*, which are the operator's.
@@ -1806,6 +1850,8 @@ export function pullDefault(world: World, cfg: Config): PullResult {
     const headNow = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
     if (headNow !== tip) return `checkout changed while pulling: HEAD moved from ${tip} to ${headNow}`;
     try {
+      // Tip first: if the branch record then fails, the retry diffs from here.
+      git.recordReadyTip(repo, tip);
       git.recordOriginHead(repo, branch);
     } catch (e) {
       return `could not record ${branch} as origin's default branch: ${(e as Error).message}`;
@@ -1827,22 +1873,44 @@ export function pullDefault(world: World, cfg: Config): PullResult {
     const ahead = pullIsAncestor(repo, to, from);
     return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
   }
-  let before: Ledger;
+  const after = pullLedgerAt(world, repo, to);
+  let before: Ledger | null;
+  let note: string | null = null;
   if (switching) {
-    // The links on disk were last reconciled at the old ready branch's tip. The
-    // new branch's own history may never have served what they point at.
-    const old = pullGit(repo, ["rev-parse", "--verify", "-q", `refs/heads/${ready}^{commit}`]);
-    if (old.code !== 0) return still(`the last ready branch ${ready} does not resolve in ${repo}, so links cannot be reconciled for the switch to ${branch}`, to);
-    try {
-      before = pullLedgerAt(world, repo, old.stdout.trim());
-    } catch (e) {
-      if (!(e instanceof ReviewError)) throw e;
-      return still(`cannot reconcile links for the switch from ${ready} to ${branch}: ${e.message}`, to);
+    // The links on disk were last reconciled at the recorded tip. The new
+    // branch's own history may never have served what they point at. The old
+    // branch tip stands in only for a checkout from before the tip was recorded.
+    let base = git.readReadyTip(repo);
+    if (base === null) {
+      const old = pullGit(repo, ["rev-parse", "--verify", "-q", `refs/heads/${ready}^{commit}`]);
+      if (old.code === 0) base = old.stdout.trim();
+    }
+    if (base === null) {
+      before = null;
+      note = `no record of where links were last reconciled (no ${git.READY_TIP_REF}, and branch ${ready} is gone); removed every link into ${repo} that ${branch} does not serve`;
+    } else {
+      try {
+        before = pullLedgerAt(world, repo, base);
+      } catch (e) {
+        if (!(e instanceof ReviewError)) throw e;
+        return still(`cannot reconcile links for the switch from ${ready} to ${branch}: ${e.message}`, to);
+      }
     }
   } else {
     before = pullLedgerAt(world, repo, from);
   }
-  const after = pullLedgerAt(world, repo, to);
+  // Listed before anything moves: a link dir that cannot be read stops the pull here.
+  const candidates: LinkCandidate[] = [];
+  if (before === null) {
+    candidates.push(...unservedLinks(world, repo, to, after));
+  } else {
+    for (const pattern of Object.keys(before.entries).sort()) {
+      const atype = droppedLinkType(world, repo, to, before.entries[pattern]!, Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined);
+      if (!atype) continue;
+      const info = artifacts.linkInfo(world, atype, pattern);
+      if (info) candidates.push({ pattern, link: info.link, scanned: false });
+    }
+  }
 
   // Bound to what was checked. An operator git command between this recheck
   // and the merge is a residual race, accepted: the worker lock cannot cover it.
@@ -1867,14 +1935,11 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   const root = targetRoot(world);
   const reaped: { pattern: string; link: string }[] = [];
   const kept: KeptLink[] = [];
-  for (const pattern of Object.keys(before.entries).sort()) {
-    const atype = droppedLinkType(world, repo, to, before.entries[pattern]!, Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined);
-    if (!atype) continue;
-    const info = artifacts.linkInfo(world, atype, pattern);
-    if (!info) continue;
-    const out = reapLink(info.link, root);
-    if (out.kind === "removed") reaped.push({ pattern, link: info.link });
-    else if (out.kind === "kept") kept.push({ pattern, link: info.link, reason: out.reason });
+  for (const { pattern, link, scanned } of candidates) {
+    const out = reapLink(link, root);
+    if (out.kind === "removed") reaped.push({ pattern, link });
+    // A scanned entry that is not ours was never a candidate: not worth a line.
+    else if (out.kind === "kept" && (out.owned || !scanned)) kept.push({ pattern, link, reason: out.reason });
   }
   pullProbe?.(repo, "reaped");
   const links = relinkWorld(world, cfg, { liveness: "head" });
@@ -1890,7 +1955,7 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   }
   // After reconciliation: a bookkeeping failure must not skip it, and the next
   // pull at equal tips would not run it again.
-  return { pulled: !level, from, to, reason: null, links, removed: gone, kept, ready_error: markReady(to) };
+  return { pulled: !level, from, to, reason: null, links, removed: gone, kept, ready_error: markReady(to), note };
 }
 
 export { requireCurator } from "@sil/core";

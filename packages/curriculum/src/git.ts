@@ -153,6 +153,22 @@ export function recordOriginHead(repo: string, branch: string): void {
   if (readOriginHead(repo, ORIGIN_HEAD_PENDING_REF) !== null) git(repo, ["symbolic-ref", "--delete", ORIGIN_HEAD_PENDING_REF]);
 }
 
+/** The commit links were last reconciled at. A sha, not a branch: the branch
+ * that was ready then may since have been deleted or moved. */
+export const READY_TIP_REF = "refs/sil/ready-tip";
+
+/** The commit READY_TIP_REF names, or null when it is not there. */
+export function readReadyTip(repo: string): string | null {
+  const res = gitRaw(repo, ["rev-parse", "--verify", "-q", `${READY_TIP_REF}^{commit}`]);
+  if (res.code === 0) return res.stdout.trim();
+  if (refExists(repo, READY_TIP_REF)) throw new GitError(`cannot read ${READY_TIP_REF}: ${res.stderr.trim() || `exited ${res.code}`}`, res.stderr);
+  return null;
+}
+
+export function recordReadyTip(repo: string, sha: string): void {
+  git(repo, ["update-ref", READY_TIP_REF, sha]);
+}
+
 export function recordPendingOriginHead(repo: string, branch: string): void {
   git(repo, ["symbolic-ref", ORIGIN_HEAD_PENDING_REF, `refs/heads/${branch}`]);
 }

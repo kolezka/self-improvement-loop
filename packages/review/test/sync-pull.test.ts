@@ -1023,6 +1023,7 @@ describe("a ready-branch switch reconciles links", () => {
     expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
     expect(git.readOriginHead(m.follower)).toBe("trunk");
     expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBeNull();
+    expect(out.note).toBeNull();
   });
 
   test("a fast-forward on the new branch still reconciles against the old ready branch", () => {
@@ -1042,23 +1043,70 @@ describe("a ready-branch switch reconciles links", () => {
     expect(git.readOriginHead(m.follower)).toBe("trunk");
   });
 
-  test("an old ready branch that no longer resolves is reported and the new branch is not marked ready", () => {
+  test("a deleted old branch does not block the pull: links are reconciled from the remembered tip", () => {
     const { m, config, tip } = renamedWithLedgerChange();
+    const mainTip = g(m.follower, ["rev-parse", "refs/heads/main"]);
+    expect(git.readReadyTip(m.follower)).toBe(mainTip);
     g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
     g(m.follower, ["branch", "-q", "-D", "main"]);
 
     const out = review.pullDefault(m.world, config);
 
-    expect(out.pulled).toBe(false);
-    expect(out.reason).toContain("the last ready branch main does not resolve");
-    expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
-    expect(() => lstatSync(otherLink())).toThrow();
-    expect(git.readOriginHead(m.follower)).toBe("main");
-    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBe("trunk");
+    expect(out.reason).toBeNull();
+    expect(out.ready_error).toBeNull();
+    expect(out.note).toBeNull();
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
+    expect(git.readOriginHead(m.follower)).toBe("trunk");
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBeNull();
+    expect(git.readReadyTip(m.follower)).toBe(tip);
+  });
+
+  test("without a remembered tip the old branch's tip is the fallback", () => {
+    const { m, config, tip } = renamedWithLedgerChange();
+    g(m.follower, ["update-ref", "-d", git.READY_TIP_REF]);
+    g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.reason).toBeNull();
+    expect(out.note).toBeNull();
+    expect(out.removed).toEqual([skillLink()]);
+    expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
+    expect(git.readReadyTip(m.follower)).toBe(tip);
+  });
+
+  test("with neither a remembered tip nor the old branch, only owned links the new branch does not serve go, and it is noted", () => {
+    const { m, config, tip } = renamedWithLedgerChange();
+    g(m.follower, ["update-ref", "-d", git.READY_TIP_REF]);
+    g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
+    g(m.follower, ["branch", "-q", "-D", "main"]);
+    const elsewhere = join(env.tmp, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    const foreign = join(dirname(skillLink()), "someone-elses");
+    symlinkSync(elsewhere, foreign);
+    const plain = join(dirname(skillLink()), "hand-made");
+    mkdirSync(plain);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.reason).toBeNull();
+    expect(out.ready_error).toBeNull();
+    expect(out.note).toContain("no record of where links were last reconciled");
+    expect(out.removed).toEqual([skillLink()]);
+    expect(out.kept).toEqual([]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(foreign)).toBe(elsewhere);
+    expect(lstatSync(plain).isDirectory()).toBe(true);
+    expect(git.readOriginHead(m.follower)).toBe("trunk");
+    expect(git.readReadyTip(m.follower)).toBe(tip);
   });
 
   test("an unreadable ledger at the old ready tip is reported and the new branch is not marked ready", () => {
     const { m, config, tip } = renamedWithLedgerChange();
+    g(m.follower, ["update-ref", "-d", git.READY_TIP_REF]);
     g(m.follower, ["checkout", "-q", "main"]);
     write(m.follower, "promotions.json", "{ not json");
     commitAll(m.follower, ["promotions.json"], "chore: break the ledger");

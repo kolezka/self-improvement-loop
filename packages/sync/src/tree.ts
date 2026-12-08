@@ -26,13 +26,14 @@ export function selfId(world: World): string {
   return id;
 }
 
-/** Whether origin has the sil-data branch (`git ls-remote`). */
-function remoteHasBranch(target: string): boolean {
+/** Origin's sil-data head (`git ls-remote`), or null when origin has none. */
+function remoteHead(target: string): string | null {
   const args = ["ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${BRANCH}`];
   const res = run(target, args, { network: true });
-  if (res.code === 0) return true;
-  if (res.code === 2) return false;
-  throw failure(args, res);
+  if (res.code === 2) return null;
+  const sha = res.stdout.toString().split(/\s/)[0] ?? "";
+  if (res.code !== 0 || !/^[0-9a-f]{40,64}$/.test(sha)) throw failure(args, res);
+  return sha;
 }
 
 function fetchBranch(repo: string): string {
@@ -42,9 +43,11 @@ function fetchBranch(repo: string): string {
   return g(repo, ["rev-parse", REMOTE_REF]);
 }
 
-/** Push HEAD of the data tree to origin's sil-data; a rejection is a non-zero code. */
-function pushBranch(dir: string): RunResult {
-  return run(dir, ["push", "-q", "origin", `HEAD:refs/heads/${BRANCH}`], { network: true });
+/** Push HEAD of the data tree to origin's sil-data, leased on `expected`:
+ * origin must still be at that sha, or have no branch when it is "" (the
+ * creating push only). A rejection is a non-zero code. */
+function pushBranch(dir: string, expected: string): RunResult {
+  return run(dir, ["push", "-q", `--force-with-lease=refs/heads/${BRANCH}:${expected}`, "origin", `HEAD:refs/heads/${BRANCH}`], { network: true });
 }
 
 /** The proposal branches of the world in its target, sorted. */
@@ -122,15 +125,18 @@ export interface TreeOptions {
 function createDataTree(world: World, target: string, dir: string, opts: TreeOptions): void {
   g(target, ["worktree", "prune"]);
   const local = `refs/heads/${BRANCH}`;
-  if (refExists(target, local)) {
+  const existing = refExists(target, local);
+  const head = existing ? null : remoteHead(target);
+  if (existing) {
     // Reused only when sync made it: started here, or tracking origin's branch.
     const seen = readSyncState(world.name).remote_seen;
     const tracksOrigin =
       (refExists(target, REMOTE_REF) && run(target, ["merge-base", local, REMOTE_REF]).code === 0) ||
       (seen !== null && refExists(target, seen) && isAncestor(target, seen, local));
     if (!startedHere(target, local) && !tracksOrigin) throw notOurs(`the local ${BRANCH} branch of ${target}`);
-  } else if (remoteHasBranch(target)) {
-    fetchBranch(target);
+  } else if (head !== null) {
+    markSeen(world.name, head);
+    markSeen(world.name, fetchBranch(target));
     g(target, ["branch", "--no-track", BRANCH, REMOTE_REF]);
     g(target, ["config", `branch.${BRANCH}.remote`, "origin"]);
     g(target, ["config", `branch.${BRANCH}.merge`, local]);
@@ -313,17 +319,31 @@ function markSeen(world: string, sha: string): void {
  * origin has never had sil-data. A branch fetched or pushed before that is
  * gone from origin now throws SyncError. */
 function fetchAndIntegrate(world: World, dir: string): string | null {
-  if (!remoteHasBranch(targetRoot(world))) {
-    const seen = readSyncState(world.name).remote_seen;
-    if (seen !== null) {
-      throw new SyncError(`origin's ${BRANCH} branch vanished: it was seen at ${seen}, and origin no longer has it; not recreating it`);
-    }
+  const head = remoteHead(targetRoot(world));
+  if (head === null) {
+    const seen = seenEvidence(world, dir);
+    if (seen !== null) throw new SyncError(`origin's ${BRANCH} branch vanished: ${seen}, and origin no longer has it; not recreating it`);
     return null;
   }
+  markSeen(world.name, head);
   const remote = fetchBranch(dir);
-  integrate(world, dir, remote);
   markSeen(world.name, remote);
+  integrate(world, dir, remote);
   return remote;
+}
+
+/** Why origin's sil-data counts as seen before, or null when nothing says so:
+ * the recorded observation, the tracking ref, or another machine's dir in the
+ * local history. Any one is enough, so a lost state database alone does not
+ * let a deleted branch be recreated. */
+function seenEvidence(world: World, dir: string): string | null {
+  const seen = readSyncState(world.name).remote_seen;
+  if (seen !== null) return `it was seen at ${seen}`;
+  if (refExists(dir, REMOTE_REF)) return `${REMOTE_REF} exists`;
+  const self = selfId(world);
+  const peers = g(dir, ["ls-tree", "-d", "--name-only", "HEAD", "machines/"]).split("\n").filter((p) => p !== "" && p !== `machines/${self}`);
+  if (peers.length > 0) return `the local history has ${peers[0]}`;
+  return null;
 }
 
 /** Fetch origin's sil-data into the data tree without pushing. */
@@ -358,11 +378,12 @@ export function pushIfDue(world: World, now: Date, force = false, opts: PushOpti
       return "nothing";
     }
     opts.beforePush?.(1);
-    let res = pushBranch(dir);
+    // Only the push that creates the branch, with nothing ever seen, expects it absent.
+    let res = pushBranch(dir, remote ?? "");
     if (res.code !== 0) {
-      fetchAndIntegrate(world, dir);
+      const again = fetchAndIntegrate(world, dir);
       opts.beforePush?.(2);
-      res = pushBranch(dir);
+      res = pushBranch(dir, again ?? "");
       if (res.code !== 0) throw new SyncError(`git push origin HEAD:refs/heads/${BRANCH}: ${(res.stderr || res.stdout.toString()).trim() || `exited ${res.code}`}`);
     }
     const s = readSyncState(world.name);

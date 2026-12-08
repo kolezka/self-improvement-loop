@@ -112,7 +112,8 @@ function copyReflections(world: string, dest: string): { copied: number; skipped
     const tmp = tempFile(world, bytes);
     if (!isWorldReflection(tmp, bytes, world, e.name)) {
       unlinkSync(tmp);
-      if (present !== null) unlinkSync(to);
+      // The copy goes only when it is this same invalid file or invalid itself; a valid committed copy stays.
+      if (present !== null && (present.equals(bytes) || !isWorldReflection(to, present, world, e.name))) unlinkSync(to);
       skipped += 1;
       continue;
     }

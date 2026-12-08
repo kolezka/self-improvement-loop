@@ -9,7 +9,7 @@ import { paths, StateReadError, World } from "@sil/core";
 import { git } from "@sil/curriculum";
 import { appendRecord, closeState, openState, saveDoc } from "@sil/statedb";
 import { readPeerEvents, writeReflection } from "@sil/store";
-import { ensureDataTree, exportNew, fetchData, pushIfDue, readSyncState, SyncError, writeSyncState } from "../src/index.ts";
+import { emptySyncState, ensureDataTree, exportNew, fetchData, pushIfDue, readSyncState, SyncError, writeSyncState } from "../src/index.ts";
 
 const W = "default";
 const ENV_KEYS = ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_PLUGIN_ROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"];
@@ -29,12 +29,17 @@ beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "sil-sync-"));
   for (const k of ENV_KEYS) saved[k] = process.env[k];
   process.env["SIL_CONFIG_DIR"] = join(tmp, "config");
+  // Never the real state or data dir, even before a test picks its machine.
+  process.env["SIL_STATE_DIR"] = join(tmp, "no-machine", "state");
+  process.env["SIL_DATA_DIR"] = join(tmp, "no-machine", "data");
   process.env["CLAUDE_CONFIG_DIR"] = join(tmp, "claude");
   delete process.env["CLAUDE_PLUGIN_ROOT"];
   const gitconfig = join(tmp, "gitconfig");
   writeFileSync(gitconfig, "[user]\n\tname = sync test\n\temail = sync@test.local\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n");
   process.env["GIT_CONFIG_GLOBAL"] = gitconfig;
-  process.env["GIT_CONFIG_SYSTEM"] = gitconfig;
+  const systemConfig = join(tmp, "gitconfig-system");
+  writeFileSync(systemConfig, "");
+  process.env["GIT_CONFIG_SYSTEM"] = systemConfig;
 
   origin = join(tmp, "origin.git");
   mkdirSync(origin);
@@ -347,6 +352,29 @@ describe("exportNew", () => {
     expect(readSyncState(W).worldless["usage_events"]).toBe(1);
     exportNew(world(a));
     expect(readSyncState(W).worldless["usage_events"]).toBe(1);
+  });
+
+  test("a malformed source never removes a valid committed copy; an invalid copy is removed", () => {
+    const a = machine("laptop");
+    use(a);
+    const src = writeReflection(W, { session_id: "s-1" }, "Pattern: some-pattern\n\n## Reusable lesson\nlesson\n");
+    const valid = readFileSync(src);
+    expect(exportNew(world(a)).reflections).toBe(1);
+    const dir = paths.syncDir(W);
+    const rel = `machines/laptop/reflections/${src.split("/").pop()!}`;
+
+    writeFileSync(src, "---\nid: broken\nworld: default\nPattern: some-pattern\n");
+    const out = exportNew(world(a));
+    expect(out.reflections_skipped).toBe(1);
+    expect(readFileSync(join(dir, rel))).toEqual(valid);
+    expect(headFiles(dir)).toContain(rel);
+
+    // A copy that is itself invalid (and differs from the source) goes.
+    writeFileSync(join(dir, rel), "not a reflection at all\n");
+    git.git(dir, ["commit", "-q", "-am", "corrupt copy"]);
+    exportNew(world(a));
+    expect(existsSync(join(dir, rel))).toBe(false);
+    expect(headFiles(dir)).not.toContain(rel);
   });
 
   test("a reflection copy that differs from its source is copied again", () => {
@@ -683,6 +711,40 @@ describe("pushIfDue and fetchData", () => {
     expect(err?.message).toContain("git push");
     expect(readSyncState(W).errors.push).toContain("git push");
     expect(originFiles()).not.toContain("machines/laptop/events/usage_events/00000002.jsonl");
+  });
+
+  test("a branch deleted after the fetch and before the push is not recreated", () => {
+    const a = machine("laptop");
+    use(a);
+    exportNew(world(a));
+    pushIfDue(world(a), new Date(), true);
+    appendRecord("usage_events", usage("s-1"));
+    exportNew(world(a));
+    const err = thrown(() =>
+      pushIfDue(world(a), new Date(), true, {
+        beforePush: (attempt) => {
+          if (attempt === 1) git.git(origin, ["branch", "-D", "sil-data"]);
+        },
+      }),
+    );
+    expect(err).toBeInstanceOf(SyncError);
+    expect(readSyncState(W).errors.push).toContain("vanished");
+    expect(git.git(origin, ["branch", "--list", "sil-data"])).toBe("");
+  });
+
+  test("a vanished branch is not recreated when only the tracking ref remembers it", () => {
+    const a = machine("laptop");
+    use(a);
+    exportNew(world(a));
+    pushIfDue(world(a), new Date(), true);
+    fetchData(world(a));
+    expect(git.refExists(a.target, "refs/remotes/origin/sil-data")).toBe(true);
+    git.git(origin, ["branch", "-D", "sil-data"]);
+    writeSyncState(W, emptySyncState());
+    const err = thrown(() => pushIfDue(world(a), new Date(), true));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("vanished");
+    expect(git.git(origin, ["branch", "--list", "sil-data"])).toBe("");
   });
 
   test("fetchData: a branch origin never had is fine, one that vanished is an error", () => {

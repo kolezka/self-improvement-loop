@@ -83,14 +83,14 @@ function isWorldReflection(tmp: string, bytes: Buffer, world: string, label: str
   }
 }
 
-/** Whether HEAD of the data tree holds `rel` as a plain blob that is a valid
+/** Whether HEAD of the data tree holds `rel` as a regular blob (executable or not) that is a valid
  * reflection of `world`. The blob is judged, never its checkout, which
  * line-ending conversion or a stray edit can change. */
 function committedCopyIsValid(dir: string, world: string, rel: string, label: string): boolean {
   for (const entry of g(dir, ["ls-tree", "-z", "HEAD", "--", rel]).split("\0").filter(Boolean)) {
     const tab = entry.indexOf("\t");
     const [mode, type, id] = entry.slice(0, tab).split(" ");
-    if (entry.slice(tab + 1) !== rel || mode !== "100644" || type !== "blob" || !id) continue;
+    if (entry.slice(tab + 1) !== rel || (mode !== "100644" && mode !== "100755") || type !== "blob" || !id) continue;
     const blob = catBlobs(dir, [id])[0]!;
     const tmp = tempFile(world, blob);
     try {

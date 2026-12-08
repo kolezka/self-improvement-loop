@@ -432,6 +432,29 @@ describe("exportNew", () => {
     expect(readFileSync(join(dir, rel))).toEqual(valid);
   });
 
+  test("an invalid source keeps a valid committed copy that is executable", () => {
+    const a = machine("laptop");
+    use(a);
+    const src = writeReflection(W, { session_id: "s-1" }, REFLECTION);
+    const valid = readFileSync(src);
+    exportNew(world(a));
+    const dir = paths.syncDir(W);
+    const rel = `machines/laptop/reflections/${src.split("/").pop()!}`;
+    git.git(dir, ["update-index", "--chmod=+x", "--", rel]);
+    git.git(dir, ["commit", "-q", "-m", "executable copy"]);
+    expect(git.git(dir, ["ls-tree", "HEAD", "--", rel])).toStartWith("100755 blob");
+
+    appendFileSync(process.env["GIT_CONFIG_GLOBAL"]!, "[core]\n\tautocrlf = true\n");
+    rmSync(join(dir, rel));
+    git.git(dir, ["checkout", "-q", "--", rel]);
+    expect(readFileSync(join(dir, rel)).includes("\r\n")).toBe(true);
+
+    writeFileSync(src, BROKEN);
+    expect(exportNew(world(a)).reflections_skipped).toBe(1);
+    expect(headFiles(dir)).toContain(rel);
+    expect(readFileSync(join(dir, rel))).toEqual(valid);
+  });
+
   test("a reflection copy that differs from its source is copied again", () => {
     const a = machine("laptop");
     use(a);
@@ -827,6 +850,31 @@ describe("pushIfDue and fetchData", () => {
     expect(git.git(origin, ["branch", "--list", "sil-data"])).toBe("");
   });
 
+  test("a vanished branch is not recreated when only a merged side ancestor remembers a peer", () => {
+    appendFileSync(process.env["GIT_CONFIG_GLOBAL"]!, "[log]\n\tdiffMerges = off\n[core]\n\tquotePath = true\n");
+    const a = machine("laptop");
+    use(a);
+    const dir = ensureDataTree(world(a));
+    // The peer dir comes and goes on a side branch, so the merge and its first parent never show it.
+    git.git(dir, ["checkout", "-q", "-b", "side"]);
+    commitRaw(dir, { "machines/desktop/MACHINE.json": "{}\n" }, "peer on the side");
+    commitRaw(dir, { "machines/desktop/MACHINE.json": null }, "peer gone");
+    git.git(dir, ["checkout", "-q", "sil-data"]);
+    git.git(dir, ["merge", "-q", "--no-ff", "--no-edit", "side"]);
+    expect(headFiles(dir)).toEqual(["machines/laptop/MACHINE.json"]);
+    expect(readSyncState(W).remote_seen).toBeNull();
+    expect(git.refExists(a.target, "refs/remotes/origin/sil-data")).toBe(false);
+
+    const fetchErr = thrown(() => fetchData(world(a)));
+    expect(fetchErr).toBeInstanceOf(SyncError);
+    expect(fetchErr?.message).toContain("vanished");
+    expect(readSyncState(W).errors.fetch).toContain("machines/desktop");
+    const pushErr = thrown(() => pushIfDue(world(a), new Date(), true));
+    expect(pushErr).toBeInstanceOf(SyncError);
+    expect(readSyncState(W).errors.push).toContain("vanished");
+    expect(git.git(origin, ["branch", "--list", "sil-data"])).toBe("");
+  });
+
   test("the head ls-remote showed stays recorded when the fetch fails", () => {
     const a = machine("laptop");
     use(a);
@@ -907,6 +955,65 @@ describe("pushIfDue and fetchData", () => {
     expect(err?.message).toContain("does not contain");
     expect(readSyncState(W).errors.push).toContain("does not contain");
     expect(git.git(origin, ["rev-parse", "sil-data"])).toBe(advanced);
+  });
+
+  test("the operator's merge strategy cannot make a push drop a peer's files", () => {
+    appendFileSync(process.env["GIT_CONFIG_GLOBAL"]!, "[pull]\n\ttwohead = ours\n");
+    const a = machine("laptop");
+    use(a);
+    exportNew(world(a));
+    pushIfDue(world(a), new Date(), true);
+    const advanced = peer()({ "machines/zz/note.json": "{}\n" });
+    appendRecord("usage_events", usage("s-1"));
+    exportNew(world(a));
+
+    expect(pushIfDue(world(a), new Date(), true)).toBe("pushed");
+    expect(git.isAncestor(origin, advanced, "sil-data")).toBe(true);
+    expect(git.git(origin, ["rev-parse", "sil-data:machines/zz"])).toBe(git.git(origin, ["rev-parse", `${advanced}:machines/zz`]));
+    expect(originFiles()).toContain("machines/laptop/events/usage_events/00000001.jsonl");
+  });
+
+  test("a HEAD that changes a peer's dir is never pushed", () => {
+    const a = machine("laptop");
+    use(a);
+    exportNew(world(a));
+    pushIfDue(world(a), new Date(), true);
+    const advanced = peer()({ "machines/zz/note.json": "{}\n" });
+    appendRecord("usage_events", usage("s-1"));
+    exportNew(world(a));
+    const dir = paths.syncDir(W);
+
+    // Contains the remote head, with a peer's file rewritten on top.
+    const err = thrown(() =>
+      pushIfDue(world(a), new Date(), true, { beforePush: () => commitRaw(dir, { "machines/zz/note.json": "changed\n" }, "touch a peer") }),
+    );
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("machines/zz");
+    expect(readSyncState(W).errors.push).toContain("machines/zz");
+    expect(git.git(origin, ["rev-parse", "sil-data"])).toBe(advanced);
+  });
+
+  test("the push sends the commit that was checked, not a later HEAD", () => {
+    const a = machine("laptop");
+    use(a);
+    exportNew(world(a));
+    pushIfDue(world(a), new Date(), true);
+    appendRecord("usage_events", usage("s-1"));
+    exportNew(world(a));
+    const dir = paths.syncDir(W);
+    const checked = git.git(dir, ["rev-parse", "HEAD"]);
+    let moved = false;
+
+    const out = pushIfDue(world(a), new Date(), true, {
+      afterCheck: () => {
+        commitRaw(dir, { "machines/zz/late.json": "{}\n" }, "after the check");
+        moved = true;
+      },
+    });
+    expect(out).toBe("pushed");
+    expect(moved).toBe(true);
+    expect(git.git(origin, ["rev-parse", "sil-data"])).toBe(checked);
+    expect(readSyncState(W).remote_seen).toBe(checked);
   });
 
   test("fetchData: a branch origin never had is fine, one that vanished is an error", () => {

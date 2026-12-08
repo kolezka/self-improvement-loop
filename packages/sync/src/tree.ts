@@ -43,11 +43,12 @@ function fetchBranch(repo: string): string {
   return g(repo, ["rev-parse", REMOTE_REF]);
 }
 
-/** Push HEAD of the data tree to origin's sil-data, leased on `expected`:
- * origin must still be at that sha, or have no branch when it is "" (the
- * creating push only). A rejection is a non-zero code. */
-function pushBranch(dir: string, expected: string): RunResult {
-  return run(dir, ["push", "-q", `--force-with-lease=refs/heads/${BRANCH}:${expected}`, "origin", `HEAD:refs/heads/${BRANCH}`], { network: true });
+/** Push the commit `sha` to origin's sil-data, leased on `expected`: origin
+ * must still be at that sha, or have no branch when it is "" (the creating
+ * push only). The commit by id, never HEAD, so what was checked is what goes.
+ * A rejection is a non-zero code. */
+function pushBranch(dir: string, sha: string, expected: string): RunResult {
+  return run(dir, ["push", "-q", `--force-with-lease=refs/heads/${BRANCH}:${expected}`, "origin", `${sha}:refs/heads/${BRANCH}`], { network: true });
 }
 
 /** The proposal branches of the world in its target, sorted. */
@@ -285,13 +286,13 @@ function integrate(world: World, dir: string, remote: string): void {
   if (isAncestor(dir, remote, "HEAD")) return;
   const base = run(dir, ["merge-base", "HEAD", remote]);
   if (base.code === 0) {
-    // The operator's merge options for the branch (--no-commit, --squash) would leave HEAD without the remote.
-    const res = run(dir, ["-c", `branch.${BRANCH}.mergeOptions=`, "merge", "-q", "--no-edit", "--commit", "--ff", remote]);
+    // The operator's merge options (--no-commit, --squash) or strategy (pull.twohead=ours) would drop the remote's side.
+    const res = run(dir, ["-c", `branch.${BRANCH}.mergeOptions=`, "merge", "-q", "-s", "ort", "--no-edit", "--commit", "--ff", remote]);
     if (res.code !== 0) {
       run(dir, ["merge", "--abort"]);
       throw new SyncError(`merging origin/${BRANCH} failed: ${(res.stderr || res.stdout.toString()).trim()}`);
     }
-    requireContains(dir, remote);
+    requireKeeps(world, dir, remote, "HEAD");
     return;
   }
   if (base.code !== 1) throw new SyncError(`git merge-base HEAD ${remote}: ${(base.stderr || base.stdout.toString()).trim()}`);
@@ -308,14 +309,34 @@ function integrate(world: World, dir: string, remote: string): void {
     run(dir, ["rebase", "--abort"]);
     throw new SyncError(`rebasing onto origin/${BRANCH} failed: ${(res.stderr || res.stdout.toString()).trim()}`);
   }
-  requireContains(dir, remote);
+  requireKeeps(world, dir, remote, "HEAD");
 }
 
-/** Throw unless HEAD of the data tree has `remote` in its history. A leased
- * push of any other HEAD would replace the peers' commits on origin. */
-function requireContains(dir: string, remote: string): void {
-  if (isAncestor(dir, remote, "HEAD")) return;
-  throw new SyncError(`the local ${BRANCH} head does not contain origin/${BRANCH} at ${remote}; not pushing over it`);
+/** The entries directly under `machines/` of a commit: name to "mode type id". */
+function machineEntries(dir: string, commit: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const entry of g(dir, ["ls-tree", "-z", commit, "--", "machines/"]).split("\0").filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    out.set(entry.slice(tab + 1), entry.slice(0, tab));
+  }
+  return out;
+}
+
+/** Throw unless `commit` has `remote` in its history and holds every entry of
+ * `machines/` that `remote` has, other than this machine's own dir, with the
+ * same tree. A leased push of anything else would replace the peers' commits
+ * or files on origin. */
+function requireKeeps(world: World, dir: string, remote: string, commit: string): void {
+  if (!isAncestor(dir, remote, commit)) {
+    throw new SyncError(`the local ${BRANCH} head does not contain origin/${BRANCH} at ${remote}; not pushing over it`);
+  }
+  const own = `machines/${selfId(world)}`;
+  const mine = machineEntries(dir, commit);
+  for (const [name, entry] of machineEntries(dir, remote)) {
+    if (name !== own && mine.get(name) !== entry) {
+      throw new SyncError(`the local ${BRANCH} head changes ${name}, which origin/${BRANCH} has at ${remote}; not pushing over it`);
+    }
+  }
 }
 
 /** Record that origin had sil-data at `sha`. Kept in the sync state, not in a
@@ -351,11 +372,14 @@ function seenEvidence(world: World, dir: string): string | null {
   const seen = readSyncState(world.name).remote_seen;
   if (seen !== null) return `it was seen at ${seen}`;
   if (refExists(dir, REMOTE_REF)) return `${REMOTE_REF} exists`;
-  // Every commit, not only HEAD: a peer dir removed since still proves the branch was shared.
-  const own = `machines/${selfId(world)}/`;
-  const touched = g(dir, ["-c", "core.quotePath=false", "log", "--root", "-m", "--no-renames", "--format=", "--name-only", "HEAD", "--", "machines/"]).split("\n");
-  const peer = touched.find((p) => p.startsWith("machines/") && !p.startsWith(own));
-  if (peer !== undefined) return `the local history has ${peer.split("/").slice(0, 2).join("/")}`;
+  // Every commit's tree, not only HEAD's: a peer dir removed since still proves
+  // the branch was shared. Trees, not diffs, so no log or quoting config applies.
+  const own = `machines/${selfId(world)}`;
+  for (const commit of g(dir, ["rev-list", "HEAD"]).split("\n").filter(Boolean)) {
+    for (const name of machineEntries(dir, commit).keys()) {
+      if (name !== own) return `the local history has ${name}`;
+    }
+  }
   return null;
 }
 
@@ -377,6 +401,8 @@ export function fetchData(world: World, opts: FetchOptions = {}): void {
 export interface PushOptions {
   /** Runs before each push attempt (1, then 2 after a rejection). Tests use it to move origin. */
   beforePush?: (attempt: number) => void;
+  /** Runs after the outgoing commit passed its checks, before it is pushed. Tests use it to move HEAD. */
+  afterCheck?: (attempt: number) => void;
 }
 
 /** Fetch, integrate and push when `push_interval_minutes` has passed since the
@@ -395,15 +421,18 @@ export function pushIfDue(world: World, now: Date, force = false, opts: PushOpti
       writeSyncState(world.name, { ...s, last_fetch: stamp, errors: { ...s.errors, push: null } });
       return "nothing";
     }
-    opts.beforePush?.(1);
+    // The commit that passed the checks against `expected`, pushed by id.
     // Only the push that creates the branch, with nothing ever seen, expects it absent.
-    if (remote !== null) requireContains(dir, remote);
-    let res = pushBranch(dir, remote ?? "");
+    const attempt = (n: number, expected: string | null): { sha: string; res: RunResult } => {
+      opts.beforePush?.(n);
+      const sha = g(dir, ["rev-parse", "HEAD"]);
+      if (expected !== null) requireKeeps(world, dir, expected, sha);
+      opts.afterCheck?.(n);
+      return { sha, res: pushBranch(dir, sha, expected ?? "") };
+    };
+    let { sha, res } = attempt(1, remote);
     if (res.code !== 0) {
-      const again = fetchAndIntegrate(world, dir);
-      opts.beforePush?.(2);
-      if (again !== null) requireContains(dir, again);
-      res = pushBranch(dir, again ?? "");
+      ({ sha, res } = attempt(2, fetchAndIntegrate(world, dir)));
       if (res.code !== 0) throw new SyncError(`git push origin HEAD:refs/heads/${BRANCH}: ${(res.stderr || res.stdout.toString()).trim() || `exited ${res.code}`}`);
     }
     const s = readSyncState(world.name);
@@ -411,7 +440,7 @@ export function pushIfDue(world: World, now: Date, force = false, opts: PushOpti
       ...s,
       last_push: stamp,
       last_fetch: stamp,
-      remote_seen: g(dir, ["rev-parse", "HEAD"]),
+      remote_seen: sha,
       errors: { ...s.errors, push: null },
     });
     return "pushed";

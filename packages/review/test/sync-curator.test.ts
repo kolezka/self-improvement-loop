@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths, ReviewError, type World } from "@sil/core";
 import { branchName, git, run, type RunOptions } from "@sil/curriculum";
+import { parseLedger } from "@sil/store";
 import * as review from "../src/index.ts";
 import { executeOperatorRequest } from "../src/requests.ts";
 import {
@@ -53,7 +54,7 @@ function claim(world: World, machine: string, body: Record<string, unknown> | st
 }
 
 const machineJson = (id: string, curator: boolean, updated: string) =>
-  ({ id, hostname: `${id}.local`, created: "2026-12-01T00:00:00Z", curator, pending_proposals: [], updated });
+  ({ id, hostname: `${id}.local`, created: "2026-12-01T00:00:00.000Z", curator, pending_proposals: [], updated });
 
 interface Fixture {
   world: World;
@@ -103,8 +104,8 @@ describe("the curator gate", () => {
     const { world, repo } = curatorFixture();
     await stage(world);
     const follower = synced(false, "laptop");
-    claim(follower, "desk", machineJson("desk", true, "2026-12-08T10:00:00Z"));
-    claim(follower, "laptop", machineJson("laptop", false, "2026-12-08T11:00:00Z"));
+    claim(follower, "desk", machineJson("desk", true, "2026-12-08T10:00:00.000Z"));
+    claim(follower, "laptop", machineJson("laptop", false, "2026-12-08T11:00:00.000Z"));
     const head = git.head(repo);
     const staged = g(repo, ["rev-parse", branchRef()]);
     const reviewed = review.detail(world, cfg(), P).reviewed_state;
@@ -127,9 +128,9 @@ describe("the curator gate", () => {
     const follower = synced(false, "laptop");
     expect(() => review.requireCurator(follower, "accept")).toThrow("accept runs on the sync curator unknown; this machine is laptop");
 
-    claim(follower, "old", machineJson("old", true, "2026-12-01T00:00:00Z"));
-    claim(follower, "new", machineJson("new", true, "2026-12-07T00:00:00Z"));
-    claim(follower, "laptop", machineJson("laptop", false, "2026-12-08T00:00:00Z"));
+    claim(follower, "old", machineJson("old", true, "2026-12-01T00:00:00.000Z"));
+    claim(follower, "new", machineJson("new", true, "2026-12-07T00:00:00.000Z"));
+    claim(follower, "laptop", machineJson("laptop", false, "2026-12-08T00:00:00.000Z"));
     expect(() => review.requireCurator(follower, "accept")).toThrow("accept runs on the sync curator new; this machine is laptop");
 
     claim(follower, "broken", "{not json");
@@ -140,7 +141,7 @@ describe("the curator gate", () => {
 
   test("a claim without a curator field is an error, not a non-curator", () => {
     const follower = synced(false, "laptop");
-    claim(follower, "desk", { id: "desk", updated: "2026-12-08T00:00:00Z" });
+    claim(follower, "desk", { id: "desk", updated: "2026-12-08T00:00:00.000Z" });
     expect(() => review.requireCurator(follower, "reject")).toThrow("machines/desk/MACHINE.json has no boolean curator");
   });
 
@@ -292,7 +293,7 @@ describe("fast-forwards ignore the operator's merge options", () => {
 describe("every other staging and decision path is gated", () => {
   const follower = () => {
     const w = synced(false, "laptop");
-    claim(w, "desk", machineJson("desk", true, "2026-12-08T10:00:00Z"));
+    claim(w, "desk", machineJson("desk", true, "2026-12-08T10:00:00.000Z"));
     return w;
   };
   const msg = (action: string) => `${action} runs on the sync curator desk; this machine is laptop`;
@@ -421,6 +422,9 @@ describe("a failed reject publish is reported, not hidden", () => {
     expect(out.pushed).toBeUndefined();
     expect(out.remote_error).toContain("network down");
     expect(g(repo, ["log", "-1", "--format=%s"])).toBe(`chore(curriculum): reject ${P}`);
+    const row = parseLedger(git.show(repo, "HEAD", "promotions.json").text).entries[P]!;
+    expect(row.rejected_at_count).toBe(3);
+    expect(out.rejected_at_count).toBe(3);
     expect(originMain(origin)).toBe(before);
 
     review.setRemoteOps(null);
@@ -467,10 +471,10 @@ describe("curator claims are read like peer evidence", () => {
   test("a symlinked machine dir, a symlinked MACHINE.json and a non-ISO updated are ignored and reported", () => {
     const follower = synced(false, "laptop");
     const machines = join(paths.syncDir(follower.name), "machines");
-    claim(follower, "desk", machineJson("desk", true, "2026-12-01T00:00:00Z"));
+    claim(follower, "desk", machineJson("desk", true, "2026-12-01T00:00:00.000Z"));
     const elsewhere = join(env.tmp, "elsewhere");
     mkdirSync(join(elsewhere, "linked"), { recursive: true });
-    writeFileSync(join(elsewhere, "linked", "MACHINE.json"), JSON.stringify(machineJson("linked", true, "2026-12-09T00:00:00Z")));
+    writeFileSync(join(elsewhere, "linked", "MACHINE.json"), JSON.stringify(machineJson("linked", true, "2026-12-09T00:00:00.000Z")));
     symlinkSync(join(elsewhere, "linked"), join(machines, "linked"));
     mkdirSync(join(machines, "filelink"), { recursive: true });
     symlinkSync(join(elsewhere, "linked", "MACHINE.json"), join(machines, "filelink", "MACHINE.json"));
@@ -486,7 +490,7 @@ describe("curator claims are read like peer evidence", () => {
     const follower = synced(false, "laptop");
     const real = join(env.tmp, "real-sync");
     mkdirSync(join(real, "machines", "desk"), { recursive: true });
-    writeFileSync(join(real, "machines", "desk", "MACHINE.json"), JSON.stringify(machineJson("desk", true, "2026-12-01T00:00:00Z")));
+    writeFileSync(join(real, "machines", "desk", "MACHINE.json"), JSON.stringify(machineJson("desk", true, "2026-12-01T00:00:00.000Z")));
     const sync = paths.syncDir(follower.name);
     if (which === "sync") {
       mkdirSync(join(sync, ".."), { recursive: true });
@@ -498,5 +502,68 @@ describe("curator claims are read like peer evidence", () => {
     expect(() => review.requireCurator(follower, "accept")).toThrow(
       `accept runs on the sync curator, which cannot be told from the sync tree (the sync ${which === "sync" ? "dir" : "machines dir"} is a symlink); this machine is laptop`,
     );
+  });
+});
+
+describe("claim timestamps round-trip", () => {
+  test("an impossible calendar date does not normalize into the newest claim", () => {
+    const follower = synced(false, "laptop");
+    claim(follower, "desk", machineJson("desk", true, "2026-01-01T00:00:00.000Z"));
+    claim(follower, "ghost", machineJson("ghost", true, "2026-02-30T00:00:00.000Z"));
+    expect(() => review.requireCurator(follower, "accept")).toThrow(
+      "accept runs on the sync curator desk; this machine is laptop (ignored: machines/ghost/MACHINE.json has no ISO updated time)",
+    );
+    // Only the exporter's own form is accepted, so a second-precision time is skipped too.
+    claim(follower, "short", machineJson("short", true, "2026-12-01T00:00:00Z"));
+    expect(() => review.requireCurator(follower, "accept")).toThrow(
+      "accept runs on the sync curator desk; this machine is laptop " +
+        "(ignored: machines/ghost/MACHINE.json has no ISO updated time; machines/short/MACHINE.json has no ISO updated time)",
+    );
+  });
+});
+
+describe("origin renames its default branch", () => {
+  const readyRef = (repo: string) => g(repo, ["symbolic-ref", "-q", "refs/sil/origin-head"]);
+
+  test("pull refuses and keeps the ready branch, the operator checks out the new one, the next pull switches it and re-review works", async () => {
+    const { world, repo, origin } = curatorFixture();
+    await stage(world);
+    g(repo, ["push", "-q", "origin", "main:trunk"]);
+    g(origin, ["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    const stale = review.detail(world, cfg(), P).reviewed_state;
+
+    const refused = review.pullDefault(world, cfg());
+    expect(refused.pulled).toBe(false);
+    expect(refused.reason).toBe(`origin's default branch changed from main to trunk; check out trunk in ${repo}`);
+    expect(readyRef(repo)).toBe("refs/heads/main");
+    expect(g(repo, ["symbolic-ref", "-q", "refs/sil/origin-head-pending"])).toBe("refs/heads/trunk");
+    expect(() => review.accept(world, cfg(), P, stale)).toThrow(`origin's default branch changed from main to trunk; check out trunk in ${repo}`);
+    // Reads keep the ready branch.
+    expect(review.detail(world, cfg(), P).reviewed_state).toBe(stale);
+
+    g(repo, ["checkout", "-q", "-b", "trunk"]);
+    const switched = review.pullDefault(world, cfg());
+    expect(switched.reason).toBeNull();
+    expect(readyRef(repo)).toBe("refs/heads/trunk");
+    expect(git.git(repo, ["symbolic-ref", "-q", "refs/sil/origin-head-pending"], { check: false })).toBe("");
+
+    const out = review.accept(world, cfg(), P, review.detail(world, cfg(), P).reviewed_state);
+    expect(out.merged).toBe(true);
+    expect(out.remote_error).toBeUndefined();
+    expect(g(origin, ["rev-parse", "refs/heads/trunk"])).toBe(git.head(repo));
+  });
+
+  test("a first pull that cannot reach the branch records nothing", () => {
+    const world = synced(true, "desk");
+    const origin = join(env.tmp, "origin.git");
+    mkdirSync(origin, { recursive: true });
+    g(origin, ["init", "-q", "--bare", "-b", "main"]);
+    const repo = initTarget(world);
+    g(repo, ["remote", "add", "origin", origin]);
+    g(repo, ["push", "-q", "origin", "main"]);
+    g(repo, ["checkout", "-q", "-b", "side"]);
+
+    expect(review.pullDefault(world, cfg()).pulled).toBe(false);
+    expect(git.git(repo, ["symbolic-ref", "-q", "refs/sil/origin-head"], { check: false })).toBe("");
   });
 });

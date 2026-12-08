@@ -132,27 +132,41 @@ export function defaultBranch(repo: string): string {
   return currentBranch(repo) || "main";
 }
 
-/** Where a pull of a synced world records the branch origin's HEAD names. */
+/** The branch origin's HEAD names, recorded only once a pull has reached it
+ * (fetched and fast-forwarded or already level, with it checked out). */
 export const ORIGIN_HEAD_REF = "refs/sil/origin-head";
+/** A different branch origin's HEAD started naming, not yet reached. */
+export const ORIGIN_HEAD_PENDING_REF = "refs/sil/origin-head-pending";
 
+/** The branch `ref` (a sil symref) names, or null when it is not there. */
+export function readOriginHead(repo: string, ref: string = ORIGIN_HEAD_REF): string | null {
+  const res = gitRaw(repo, ["symbolic-ref", "-q", ref]);
+  const target = res.stdout.trim();
+  if (res.code === 1) return null;
+  if (res.code === 0 && target.startsWith("refs/heads/") && target.length > "refs/heads/".length) return target.slice("refs/heads/".length);
+  throw new GitError(`cannot read ${ref}: ${(res.stderr || target).trim() || `exited ${res.code}`}`, res.stderr);
+}
+
+/** Mark `branch` ready, dropping any pending one. */
 export function recordOriginHead(repo: string, branch: string): void {
   git(repo, ["symbolic-ref", ORIGIN_HEAD_REF, `refs/heads/${branch}`]);
+  if (readOriginHead(repo, ORIGIN_HEAD_PENDING_REF) !== null) git(repo, ["symbolic-ref", "--delete", ORIGIN_HEAD_PENDING_REF]);
+}
+
+export function recordPendingOriginHead(repo: string, branch: string): void {
+  git(repo, ["symbolic-ref", ORIGIN_HEAD_PENDING_REF, `refs/heads/${branch}`]);
 }
 
 /** The branch a world stages on, previews, decides and publishes against.
  *
- * Sync-off: `defaultBranch`. Synced: the branch origin's HEAD names, as the
- * last pull recorded it, so every step of one decision agrees with the pull and
- * no read reaches the network. Not yet recorded is a refusal, not a guess. */
+ * Sync-off: `defaultBranch`. Synced: the ready branch a pull recorded, so every
+ * step of one decision agrees with the pull and no read reaches the network.
+ * Not yet recorded is a refusal, not a guess. */
 export function worldDefaultBranch(world: World, repo: string): string {
   if (!syncOn(world)) return defaultBranch(repo);
-  const res = gitRaw(repo, ["symbolic-ref", "-q", ORIGIN_HEAD_REF]);
-  const ref = res.stdout.trim();
-  if (res.code === 0 && ref.startsWith("refs/heads/") && ref.length > "refs/heads/".length) return ref.slice("refs/heads/".length);
-  if (res.code === 1) {
-    throw new GitError(`origin's default branch is not recorded for world ${JSON.stringify(world.name)} yet; a pull of the default branch records it`);
-  }
-  throw new GitError(`cannot read ${ORIGIN_HEAD_REF}: ${(res.stderr || ref).trim() || `exited ${res.code}`}`, res.stderr);
+  const ready = readOriginHead(repo);
+  if (ready !== null) return ready;
+  throw new GitError(`origin's default branch is not recorded for world ${JSON.stringify(world.name)} yet; a pull of the default branch records it`);
 }
 
 const LOOP_EMAIL = "loop@self-improvement-loop.local";

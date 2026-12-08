@@ -91,9 +91,13 @@ export function cmdReviewReject(pattern: string, opts: ReviewRejectOptions, deps
   const cfg = loadConfig();
   const world = worldNamed(cfg, opts.world);
   const out = deps.review.reject(world, cfg, pattern, { reviewedState: opts.reviewedState });
+  // Exit 0 either way, as accept does: the rejection stands locally. Only
+  // origin lacks it, and that is the line the human must read.
+  if (out.remote_error) {
+    process.stderr.write(`rejected ${pattern} locally in world ${world.name}; publish failed: ${out.remote_error}\n`);
+    return 0;
+  }
   console.log(`rejected ${pattern} in world ${world.name}`);
-  // The rejection stands locally; the remote half did not, and the human must see why.
-  if (out.remote_error) process.stderr.write(`warning: ${out.remote_error}\n`);
   return 0;
 }
 

@@ -17,7 +17,14 @@ interface CuratorClaim {
   at: number;
 }
 
-const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+/** Epoch ms of `updated` when it is exactly what the exporter writes,
+ * `Date.prototype.toISOString()` (YYYY-MM-DDTHH:mm:ss.sssZ), else NaN. The
+ * round trip refuses a date that only parses by normalizing, like Feb 30. */
+function exportedTime(updated: unknown): number {
+  if (typeof updated !== "string") return NaN;
+  const at = Date.parse(updated);
+  return !Number.isNaN(at) && new Date(at).toISOString() === updated ? at : NaN;
+}
 
 /** Whether `path` is a symlink; null when it is not there. */
 function isLink(path: string, label: string): boolean | null {
@@ -58,8 +65,7 @@ function readClaim(dir: string, machine: string, problems: string[]): CuratorCla
   if (typeof c["curator"] !== "boolean") throw new StateReadError(`${label} has no boolean curator`);
   if (!c["curator"]) return null;
   if (typeof c["id"] !== "string" || !c["id"]) throw new StateReadError(`${label} claims the curator role without an id`);
-  const updated = c["updated"];
-  const at = typeof updated === "string" && ISO_RE.test(updated) ? Date.parse(updated) : NaN;
+  const at = exportedTime(c["updated"]);
   if (Number.isNaN(at)) {
     problems.push(`${label} has no ISO updated time`);
     return null;

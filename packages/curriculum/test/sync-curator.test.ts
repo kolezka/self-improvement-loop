@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths, ReviewError, type World } from "@sil/core";
-import { branchName, git, run, type RunOptions } from "@sil/curriculum";
+import { branchName, git, plan, run, type RunOptions } from "@sil/curriculum";
 import { parseLedger } from "@sil/store";
 import {
   addReflections,
@@ -46,7 +46,7 @@ describe("curriculum apply on a synced world", () => {
     const repo = syncedTarget(world);
     const dir = join(paths.syncDir(world.name), "machines", "desk");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "MACHINE.json"), JSON.stringify({ id: "desk", curator: true, updated: "2026-12-08T00:00:00Z" }));
+    writeFileSync(join(dir, "MACHINE.json"), JSON.stringify({ id: "desk", curator: true, updated: "2026-12-08T00:00:00.000Z" }));
     const head = git.head(repo);
 
     await expect(run(world, makeCfg(), opts(true))).rejects.toThrow(
@@ -85,5 +85,15 @@ describe("curriculum apply on a synced world", () => {
     expect(report.merged).toEqual([P]);
     expect(git.head(repo)).toBe(git.git(repo, ["rev-parse", `refs/heads/${branchName(world.name, P)}`]));
     expect(git.git(repo, ["status", "--porcelain"])).toBe("");
+  });
+});
+
+describe("the planner on a synced world", () => {
+  test("a branch listing that fails is an error, not an empty listing", () => {
+    const world = synced(true, "desk");
+    addReflections(world, P, 3);
+    const repo = syncedTarget(world);
+    git.recordOriginHead(repo, "ghost");
+    expect(() => plan(world, makeCfg())).toThrow(/ghost/);
   });
 });

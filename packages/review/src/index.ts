@@ -1777,10 +1777,15 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   const url = pullGitOk(repo, ["remote", "get-url", "origin"]);
   const branch = remoteDefault(repo, url);
   if (branch === null) return still("origin reports no HEAD branch; not guessing the default branch");
-  // What every later step of this world's decisions reads as the default branch.
-  git.recordOriginHead(repo, branch);
   const want = `refs/heads/${branch}`;
   const symref = symbolicHead(repo);
+  // Reads keep the ready branch until a pull reaches the new one; recording it
+  // here would point every read at a branch this checkout may not have.
+  const ready = git.readOriginHead(repo);
+  if (ready !== null && ready !== branch && symref !== want) {
+    git.recordPendingOriginHead(repo, branch);
+    return still(`origin's default branch changed from ${ready} to ${branch}; check out ${branch} in ${repo}`);
+  }
   if (symref !== want) {
     const what = symref === null ? "a detached HEAD is checked out" : `branch ${symref.replace(/^refs\/heads\//, "")} is checked out`;
     return still(`${what}, not the default branch ${branch}`);
@@ -1794,7 +1799,10 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   pullRemoteOk(repo, url, ["fetch", "--refmap=", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", url, `+${want}:${pullRef}`]);
   const to = pullGitOk(repo, ["rev-parse", "--verify", `${pullRef}^{commit}`]);
   pullProbe?.(repo, "fetched");
-  if (to === from) return still(null);
+  if (to === from) {
+    git.recordOriginHead(repo, branch);
+    return still(null);
+  }
   if (!pullIsAncestor(repo, from, to)) {
     const ahead = pullIsAncestor(repo, to, from);
     return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
@@ -1819,6 +1827,7 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   if (merge.code !== 0) return still(`fast-forward refused: ${(merge.stderr || merge.stdout).trim() || `exited ${merge.code}`}`, to);
   const now = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
   if (now !== to) throw new GitError(`after merge --ff-only ${to}, HEAD is ${now}`);
+  git.recordOriginHead(repo, branch);
 
   const root = targetRoot(world);
   const reaped: { pattern: string; link: string }[] = [];

@@ -122,9 +122,20 @@ describe("sil review reject", () => {
       },
     } as unknown as Deps;
     const digest = "c".repeat(64);
-    const { code, stderr } = await captureStderr(async () => cmdReviewReject("some-pattern", { world: "default", reviewedState: digest }, deps));
-    expect(code).toBe(0);
+    const out: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => out.push(args.map(String).join(" "));
+    let r: { code: number; stderr: string };
+    try {
+      r = await captureStderr(async () => cmdReviewReject("some-pattern", { world: "default", reviewedState: digest }, deps));
+    } finally {
+      console.log = origLog;
+    }
+    // Same convention as accept: the local decision stands, so exit 0, and the
+    // publish failure is the one line the operator reads.
+    expect(r.code).toBe(0);
     expect(seen).toEqual([digest]);
-    expect(stderr).toContain("warning: merged locally, not pushed: network down");
+    expect(r.stderr).toBe("rejected some-pattern locally in world default; publish failed: merged locally, not pushed: network down\n");
+    expect(out).toEqual([]);
   });
 });

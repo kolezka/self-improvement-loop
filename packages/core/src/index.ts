@@ -7,4 +7,5 @@ export * as fsx from "./fsx.ts";
 export * as samples from "./samples.ts";
 export * from "./config.ts";
 export * from "./sync-config.ts";
+export * from "./sync-curator.ts";
 export * from "./aliases-rule.ts";

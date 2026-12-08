@@ -175,6 +175,18 @@ export function ensureRepo(path: string): string {
   return path;
 }
 
+/** Fast-forward the checked-out `branch` to `to` and nothing else. A global
+ * `branch.<b>.mergeOptions=--squash` otherwise stages the change without moving
+ * HEAD, and autostash or a hook would touch the operator's tree. */
+export function fastForward(repo: string, branch: string, to: string): void {
+  git(repo, [
+    "-c", "core.hooksPath=/dev/null",
+    "-c", `branch.${branch}.mergeOptions=`,
+    "-c", "merge.autoStash=false",
+    "merge", "-q", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", to,
+  ]);
+}
+
 /** `git -c` args pointing core.hooksPath at an empty directory.
  *
  * A post-checkout hook fires in every linked worktree, and a throwaway tree is

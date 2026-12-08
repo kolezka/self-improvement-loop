@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LlmConfig, loadLlm, paths, QueueEntry, saveLlm, type World } from "@sil/core";
+import { Config, LlmConfig, loadLlm, paths, QueueEntry, saveConfig, saveLlm, type World } from "@sil/core";
 import { setQueueCleared, writeEntry, type Bucket } from "@sil/store";
 import { deps, invoke, setDeps, type Deps } from "../src/index.ts";
 
@@ -104,6 +104,20 @@ describe("curriculum.run", () => {
       expect(result.log).toBe(paths.logFile("curriculum"));
       const call = captured[0]!;
       expect(call.args).toEqual(["run", join(paths.pluginRoot(), "apps", "cli", "src", "main.ts"), "curriculum", "run", "--apply", "--world", "default"]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("a sync non-curator is refused before anything is spawned", async () => {
+    saveConfig(Config.parse({ worlds: [{ name: "default", remote: "push", sync: { enabled: true, machine_id: "laptop", curator: false } }] }));
+    const captured: { cmd: string; args: string[]; opts: unknown }[] = [];
+    const restore = setDeps({ spawn: fakeSpawn(captured) as unknown as Deps["spawn"] });
+    try {
+      await expect(invoke("curriculum.run", { world: "default" })).rejects.toThrow(
+        "curriculum apply runs on the sync curator unknown; this machine is laptop",
+      );
+      expect(captured).toEqual([]);
     } finally {
       restore();
     }

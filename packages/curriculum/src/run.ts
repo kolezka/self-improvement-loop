@@ -27,6 +27,8 @@ import {
   isSyncCurator,
   paths,
   type PlanAction,
+  requireCurator,
+  syncOn,
   type PromotionEntry,
   type Reflection,
   type RouteSignals,
@@ -213,6 +215,7 @@ function humanSetType(
  * A dry run mutates nothing at all: no repo is created, no provider is called,
  * no branch is written. It reports what a real run would attempt. */
 export async function run(world: World, cfg: Config, opts: RunOptions): Promise<RunReport> {
+  if (opts.apply) requireCurator(world, "curriculum apply");
   const report: RunReport = {
     world: world.name,
     dry_run: !opts.apply,
@@ -891,7 +894,9 @@ async function stageOne(
   // ledger row's own `status` (and the promoted_at/revised_at/revisions that
   // follow from it) consistent with "staged" instead of recording a merge
   // that never happened.
-  const autoMerge = cfg.promotion.auto_merge && world.llm !== "local" && rerouteFrom === null && !escalating;
+  // A synced curator stages for review only: its target is published to peers,
+  // and every change reaching them goes through accept.
+  const autoMerge = cfg.promotion.auto_merge && world.llm !== "local" && !syncOn(world) && rerouteFrom === null && !escalating;
   const now = fsx.nowIso();
   // Only an auto-merge promotes here: it lands directly on the default branch
   // with no separate accept, so it is the other single write point (besides
@@ -1108,7 +1113,7 @@ function autoMergeBranch(report: RunReport, target: string, defaultRef: string, 
     return;
   }
   try {
-    git.git(target, ["merge", "-q", "--ff-only", branch]);
+    git.fastForward(target, defaultRef, branch);
   } catch (e) {
     if (!(e instanceof GitError)) throw e;
     report.gated_out[pattern] = `staged on ${branch}; auto-merge failed: ${e.message}`;

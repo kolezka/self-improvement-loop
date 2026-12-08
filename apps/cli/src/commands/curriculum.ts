@@ -1,6 +1,6 @@
 // sil curriculum plan|run|repair-promoted-at.
 
-import { loadConfig } from "@sil/core";
+import { loadConfig, requireCurator } from "@sil/core";
 import { resolveWorld } from "../common.ts";
 import { defaultDeps, type Deps } from "../deps.ts";
 
@@ -51,6 +51,8 @@ export function cmdCurriculumPlan(opts: CurriculumPlanOptions, deps: Deps = defa
 export async function cmdCurriculumRun(opts: CurriculumRunOptions, deps: Deps = defaultDeps): Promise<number> {
   const cfg = loadConfig();
   const world = resolveWorld(cfg, opts.world);
+  // Before the lock, so a non-curator is told why rather than waiting on it.
+  if (opts.apply) requireCurator(world, "curriculum apply");
   const report = opts.apply
     ? await deps.worker.withLock(() => deps.curriculum.run(world, cfg, { apply: true }))
     : await deps.curriculum.run(world, cfg, { apply: false });

@@ -89,8 +89,10 @@ export interface ReviewRejectOptions {
 export function cmdReviewReject(pattern: string, opts: ReviewRejectOptions, deps: Deps = defaultDeps): number {
   const cfg = loadConfig();
   const world = worldNamed(cfg, opts.world);
-  deps.review.reject(world, cfg, pattern);
+  const out = deps.review.reject(world, cfg, pattern);
   console.log(`rejected ${pattern} in world ${world.name}`);
+  // The rejection stands locally; the remote half did not, and the human must see why.
+  if (out.remote_error) process.stderr.write(`warning: ${out.remote_error}\n`);
   return 0;
 }
 

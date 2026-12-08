@@ -24,6 +24,7 @@ import {
   type Ledger,
   LockHeld,
   type PromotionEntry,
+  requireCurator,
   type ReviewDetail,
   type ReviewDiff,
   type ReviewItem,
@@ -31,6 +32,7 @@ import {
   type RouterRow,
   ruleTag,
   StateReadError,
+  syncOn,
   targetRoot,
   type World,
   worldClaudeConfigDir,
@@ -41,7 +43,7 @@ import { artifacts, branchName, git, loadLedger, readLiveBody, reflectionHeads, 
 import { loadLedger as loadLedgerFile, parseLedger, recordProposalEvent, saveLedger } from "@sil/store";
 import * as feedback from "@sil/feedback";
 import { Lock } from "@sil/core/worker-lock";
-import { publish, type RemoteOps, setRemoteOps } from "./remote.ts";
+import { publish, type PublishResult, type RemoteOps, setRemoteOps } from "./remote.ts";
 import { readRecord, SKILL_PATCH, type SkillPatchView, validatePatch } from "./skill-patch.ts";
 import {
   artifactBody,
@@ -199,7 +201,7 @@ export interface ReviewOptions {
   extraDirs?: string[];
 }
 
-export type RejectResult = {
+export type RejectResult = PublishResult & {
   pattern: string;
   deleted: string;
   sha: string;
@@ -544,7 +546,28 @@ export function requireLiveReady(world: World, repo: string, defaultRef: string)
  * between the preview and the click is refused. Every guard runs before the
  * first write, so a refusal leaves nothing to unwind. */
 export function accept(world: World, cfg: Config, pattern: string, reviewedState: string): AcceptResult {
-  return withWorkerLock(() => acceptInner(world, cfg, pattern, reviewedState));
+  requireCurator(world, "accept");
+  return withWorkerLock(() => {
+    pullBeforeDeciding(world, cfg, "accept");
+    return acceptInner(world, cfg, pattern, reviewedState);
+  });
+}
+
+/** On a synced world, bring the default branch up to origin's before a decision
+ * is built on it. A base that cannot be brought up to date refuses: publishing
+ * onto a stale or diverged base is what the pull exists to prevent. A base that
+ * moved fails the digest check after this, and the operator reviews again. */
+function pullBeforeDeciding(world: World, cfg: Config, action: string): void {
+  if (!syncOn(world)) return;
+  let out: PullResult;
+  try {
+    out = pullDefault(world, cfg);
+  } catch (e) {
+    throw new ReviewError(`could not pull origin before ${action}: ${(e as Error).message}. Nothing was changed.`);
+  }
+  if (!out.pulled && out.reason !== null) {
+    throw new ReviewError(`${action} needs the default branch level with origin: ${out.reason}. Reconcile it and retry; nothing was changed.`);
+  }
 }
 
 function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: string): AcceptResult {
@@ -662,7 +685,7 @@ function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: 
   // second time and publish whatever it points at by then; `prepared` is the one
   // commit this function built out of the reviewed one.
   try {
-    git.git(repo, ["merge", "-q", "--ff-only", prepared]);
+    git.fastForward(repo, defaultRef, prepared);
   } catch (e) {
     throw new ReviewError(
       `${defaultRef} could not fast-forward to ${prepared.slice(0, 12)}: ${(e as Error).message}. ` +
@@ -829,7 +852,11 @@ function ledgerAt(world: World, repo: string, ref: string): Ledger {
  * before the pattern can be proposed again, never a permanent veto. A lesson can
  * genuinely improve on a second attempt. */
 export function reject(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): RejectResult {
-  return withWorkerLock(() => rejectInner(world, cfg, pattern, opts));
+  requireCurator(world, "reject");
+  return withWorkerLock(() => {
+    pullBeforeDeciding(world, cfg, "reject");
+    return rejectInner(world, cfg, pattern, opts);
+  });
 }
 
 function rejectInner(world: World, cfg: Config, pattern: string, opts: ReviewOptions): RejectResult {
@@ -884,6 +911,10 @@ function rejectInner(world: World, cfg: Config, pattern: string, opts: ReviewOpt
     return [rel];
   });
 
+  // Published before the branch goes: pr mode pushes the watermark commit
+  // under the branch's name. Unpublished, origin lacks it, and the next accept's
+  // publish refuses it as a commit outside the reviewed range.
+  const published = publish(world, snap, sha, "curriculum", false, true);
   git.git(repo, ["branch", "-q", "-D", snap.branch], { check: false });
   recordProposalEvent(world.name, pattern, "rejected");
   return {
@@ -892,6 +923,7 @@ function rejectInner(world: World, cfg: Config, pattern: string, opts: ReviewOpt
     sha: snap.branch_sha,
     rejected_at_count: recorded,
     commit: sha.slice(0, 12),
+    ...published,
   };
 }
 
@@ -920,7 +952,7 @@ export function commitOnDefault(
       git.git(tree, ["commit", "-q", "-m", message]);
       return git.git(tree, ["rev-parse", "HEAD"]);
     });
-    git.git(repo, ["merge", "-q", "--ff-only", scratch]);
+    git.fastForward(repo, defaultRef, scratch);
     return sha;
   } finally {
     git.git(repo, ["branch", "-q", "-D", scratch], { check: false });
@@ -980,6 +1012,7 @@ export function rehome(
   artifactType: ArtifactType,
   opts: ReviewOptions = {},
 ): RehomeResult {
+  requireCurator(world, "rehome");
   return withWorkerLock(() => {
     // Re-homing to "none" says nothing should serve this pattern any more,
     // which is a retirement with another name. Run as one: "none" writes no
@@ -1046,6 +1079,7 @@ function rehomeInner(world: World, _cfg: Config, pattern: string, artifactType: 
  * still appears in the available-skills list and still costs attention on every
  * session, which is the entire cost being removed. Git is the trail. */
 export function retire(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): RetireResult {
+  requireCurator(world, "retire");
   return withWorkerLock(() => retireInner(world, cfg, pattern, opts));
 }
 
@@ -1098,6 +1132,7 @@ export function retireInner(world: World, _cfg: Config, pattern: string, opts: R
  * human reviews. An inline file outside the repo is left in place; a human
  * wrote it and nothing else holds a copy. */
 export function remove(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): RemoveResult {
+  requireCurator(world, "remove");
   return withWorkerLock(() => removeInner(world, cfg, pattern, opts));
 }
 
@@ -1789,4 +1824,5 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   return { pulled: true, from, to, reason: null, links, removed: gone, kept };
 }
 
+export { requireCurator } from "@sil/core";
 export { INLINE_TYPES, type InlineType, register, type RegisterOptions, type RegisterResult } from "./register.ts";

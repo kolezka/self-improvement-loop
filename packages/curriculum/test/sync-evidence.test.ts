@@ -85,17 +85,24 @@ describe("evidence on the sync curator", () => {
     splitEvidence(world);
     const repo = initTarget(world);
 
-    const report = await run(world, makeCfg({ threshold: 3 }), opts({ apply: true, chat: new FakeChat({ draft: skillDraft(PATTERN, QUOTE) }).fn }));
+    await expect(run(world, makeCfg({ threshold: 3 }), opts({ apply: true, chat: new FakeChat({ draft: skillDraft(PATTERN, QUOTE) }).fn }))).rejects.toThrow(
+      "curriculum apply runs on the sync curator unknown; this machine is desktop",
+    );
 
-    expect(report.staged).toEqual([]);
     expect(git.refExists(repo, `refs/heads/${branchName(world.name, PATTERN)}`)).toBe(false);
     expect(plan(world, makeCfg({ threshold: 3 })).actions.find((a) => a.pattern === PATTERN)!.count).toBe(1);
   });
 
   test("the reject watermark counts peer reflections, so one new peer reflection does not clear it", async () => {
-    const world = syncWorld(true);
+    // A curator publishes, and reject pulls origin first.
+    const world = { ...syncWorld(true), remote: "push" as const };
     splitEvidence(world);
-    initTarget(world);
+    const repo = initTarget(world);
+    const origin = join(env.tmp, "origin.git");
+    mkdirSync(origin, { recursive: true });
+    git.git(origin, ["init", "-q", "--bare", "-b", "main"]);
+    git.git(repo, ["remote", "add", "origin", origin]);
+    git.git(repo, ["push", "-q", "origin", "main"]);
     const cfg = makeCfg({ threshold: 3 });
     await run(world, cfg, opts({ apply: true, chat: new FakeChat({ draft: skillDraft(PATTERN, QUOTE) }).fn }));
 

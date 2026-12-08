@@ -1,4 +1,4 @@
-import { ReviewError, targetRoot, type Config, type World } from "@sil/core";
+import { requireCurator, ReviewError, targetRoot, type Config, type World } from "@sil/core";
 import { branchName, git } from "@sil/curriculum";
 type OperatorRequest = { id: string; world: string; kind: "retire" | "refine"; pattern: string; live_state: string; attempts: number; instruction?: string; reason?: string };
 import { liveArtifactState, requireLiveReady, retireInner } from "./index.ts";
@@ -10,6 +10,7 @@ export class StaleOperatorRequest extends ReviewError {}
 export async function executeOperatorRequest(world: World, cfg: Config, request: OperatorRequest, opts: RefineOptions = {}) {
   const { id, kind, pattern } = request;
   if (request.world !== world.name) throw new StaleOperatorRequest("request belongs to a different world");
+  requireCurator(world, `${kind} request`);
   const repo = targetRoot(world);
   const branch = branchName(world.name, pattern);
   const base = git.defaultBranch(repo);

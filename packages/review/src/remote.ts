@@ -70,13 +70,15 @@ export interface PublishResult {
   remote_error?: string;
 }
 
-/** Push or open a pull request, per the world's `remote` setting. */
+/** Push or open a pull request, per the world's `remote` setting. `prepared`
+ * is an accept's merge commit, or with `rejecting` a reject's watermark commit. */
 export function publish(
   world: World,
   snap: Snapshot,
   prepared: string,
   artifactType: string,
   retiring = false,
+  rejecting = false,
 ): PublishResult {
   const out: PublishResult = {};
   if (world.remote === "none") return out;
@@ -111,8 +113,13 @@ export function publish(
     io.push(repo, ["-q", "origin", `${prepared}:refs/heads/${branch}`]);
     // A retirement deletes the artifact. Read by a team, a pull request that
     // announces a promotion for it is the same wrong record the ledger kept.
-    const title = retiring ? `feat(${artifactType}): retire ${pattern} (reviewed)` : `feat(${artifactType}): ${pattern} (reviewed)`;
-    const body = retiring
+    const title = rejecting
+      ? `chore(curriculum): reject ${pattern}`
+      : retiring ? `feat(${artifactType}): retire ${pattern} (reviewed)` : `feat(${artifactType}): ${pattern} (reviewed)`;
+    const body = rejecting
+      ? `Records the rejection of \`${pattern}\` in world \`${world.name}\`: the proposal is discarded and the ledger ` +
+        "watermark moves, so the pattern needs new evidence before it is proposed again."
+      : retiring
       ? `Retires \`${pattern}\` in world \`${world.name}\`: the artifact is deleted and nothing serves the pattern. ` +
         "Reviewed in the loop UI: the artifact being removed, its source reflections and the full diff."
       : `Promotes \`${pattern}\` from the curriculum loop in world \`${world.name}\`. ` +

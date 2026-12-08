@@ -395,13 +395,23 @@ function evidenceRecords(world: World, stream: Stream, mode: "strict" | "toleran
 function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, now: Date, peerProblems: string[]): Map<string, { sessions: number }> {
   const none = new Map<string, { sessions: number }>();
   if (!world.rules_inject || !Object.values(ledger.entries).some((entry) => entry.status === "promoted" && servedType(entry) === "rule")) return none;
-  // Outside the catch below: a peer batch that cannot be read fails the build
-  // like every other peer stream, rather than reading as no deliveries.
+  const unreadable = (error: unknown): Map<string, { sessions: number }> => {
+    if (strict) throw new StateReadError(`the OpenClaw rule delivery evidence cannot be read (${reasonOf(error)})`);
+    return none;
+  };
+  let live: ReturnType<typeof managedRuleRevisions>;
+  try {
+    live = managedRuleRevisions(managedRuleText(world), ledger.entries);
+  } catch (error) {
+    return unreadable(error);
+  }
+  if (live.size === 0) return none;
+  // Only now that a live revision needs receipts, and outside the catch below:
+  // a peer batch that cannot be read fails the build like every other peer
+  // stream, rather than reading as no deliveries.
   const self = curatorSelf(world);
   const peerReceipts = self === null ? null : readPeerEvents(world.name, "openclaw_rule_deliveries", self, strict ? "strict" : "tolerant");
   try {
-    const live = managedRuleRevisions(managedRuleText(world), ledger.entries);
-    if (live.size === 0) return none;
     const sessionsByPattern = new Map<string, Set<string>>();
     // `written` is the receipt as its machine wrote it; `sid` the session key,
     // qualified for a peer's so it stays apart from a local session of that name.
@@ -423,8 +433,8 @@ function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, no
       const deliveredAt = event.success ? parseTs(event.data.ts) : null;
       if (!event.success || deliveredAt === null) {
         if (peer !== null && !strict) {
-          // A string, or a value parsed from JSON, so JSON.stringify cannot throw where String() could.
-          peerProblems.push(`${peer} openclaw_rule_deliveries receipt ${typeof sid === "string" ? sid : JSON.stringify(sid)} is not a valid receipt`);
+          // Never serialize a non-string id: String() and JSON.stringify both throw on some parsed values.
+          peerProblems.push(`${peer} openclaw_rule_deliveries receipt ${typeof sid === "string" ? sid : `<non-string session_id: ${typeof sid}>`} is not a valid receipt`);
           continue;
         }
         throw new StateReadError("invalid OpenClaw rule delivery receipt");
@@ -442,8 +452,7 @@ function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, no
     }
     return new Map([...sessionsByPattern].map(([pattern, sessions]) => [pattern, { sessions: sessions.size }]));
   } catch (error) {
-    if (strict) throw new StateReadError(`the OpenClaw rule delivery evidence cannot be read (${reasonOf(error)})`);
-    return none;
+    return unreadable(error);
   }
 }
 

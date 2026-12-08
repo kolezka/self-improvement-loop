@@ -4,9 +4,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ledgerPath, paths, RULE_END, RULE_START, ruleTag, Scorecard, type World } from "@sil/core";
+import { ledgerPath, paths, type PromotionEntry, RULE_END, RULE_START, ruleTag, Scorecard, type World } from "@sil/core";
 import { branchName, evidenceDirs, git, plan, reflectionHeads, reflections, run, type RunOptions } from "@sil/curriculum";
-import { saveLedger, writeReflection } from "@sil/store";
+import { managedRuleRevisions, managedRuleText, saveLedger, writeReflection } from "@sil/store";
 import { reject } from "../../review/src/index.ts";
 import {
   cleanupEnv,
@@ -138,13 +138,15 @@ describe("a scorecard refine on the sync curator", () => {
   const REF = `rule:${PATTERN}`;
   const card = () => Scorecard.parse({ ref: REF, type: "rule", name: PATTERN, misfired: 1, human_bad: 1, helpful: 0, proposal: "refine", reason: "misfires" });
 
-  function seedLive(world: World): string {
+  /** A live managed rule. With `promotedAt` it has a dated revision, so the
+   * scorecard needs delivery receipts; without one it has none to confirm. */
+  function seedLive(world: World, promotedAt: string | null = null): string {
     const repo = initTarget(world);
     commitFile(repo, "RULES.md", `# Rules\n\n${RULE_START}\n- Run \`rg\` over the changed symbol before calling the change safe. ${ruleTag(PATTERN)}\n${RULE_END}\n`, "chore: rules");
     saveLedger(ledgerPath(world), {
       version: 1,
       entries: {
-        [PATTERN]: { pattern: PATTERN, promoted_at_count: 17, rejected_at_count: 20, status: "promoted", artifact_type: "rule", served_by: { type: "rule", path: "RULES.md" }, last_updated: "2026-09-01T00:00:00Z", promoted_at: null, revised_at: null, revisions: 0, commit: null, feedback: null },
+        [PATTERN]: { pattern: PATTERN, promoted_at_count: 17, rejected_at_count: 20, status: "promoted", artifact_type: "rule", served_by: { type: "rule", path: "RULES.md" }, last_updated: "2026-09-01T00:00:00Z", promoted_at: promotedAt, revised_at: null, revisions: 0, commit: null, feedback: null },
       },
     });
     commitFile(repo, "promotions.json", readFileSync(ledgerPath(world), "utf8"), "chore: ledger");
@@ -186,17 +188,38 @@ describe("a scorecard refine on the sync curator", () => {
     }
   });
 
-  test.skipIf(process.getuid?.() === 0)("an unreadable peer delivery receipt batch reaches the run report", async () => {
-    const world = syncWorld(true);
-    seedLive(world);
-    const batch = peerBatch(world, "laptop", "openclaw_rule_deliveries", [syncLine("laptop", 1, { ts: "2026-09-21T00:00:00Z", world: world.name, session_id: "s1", revisions: [] })]);
+  /** A peer receipt batch holding one schema-valid receipt, made unreadable. */
+  function unreadableReceipts(world: World): string {
+    const ledger = JSON.parse(readFileSync(ledgerPath(world), "utf8")) as { entries: Record<string, PromotionEntry> };
+    const token = managedRuleRevisions(managedRuleText(world), ledger.entries).get(PATTERN)?.token ?? `${PATTERN}:${"0".repeat(64)}`;
+    const batch = peerBatch(world, "laptop", "openclaw_rule_deliveries", [syncLine("laptop", 1, { ts: "2026-09-21T00:00:00Z", world: world.name, session_id: "s1", revisions: [token] })]);
     chmodSync(batch, 0o000);
+    return batch;
+  }
+
+  test.skipIf(process.getuid?.() === 0)("an unreadable peer receipt batch reaches the run report when a live revision needs receipts", async () => {
+    const world = syncWorld(true);
+    seedLive(world, "2026-09-01T00:00:00Z");
+    expect(managedRuleRevisions(managedRuleText(world), (JSON.parse(readFileSync(ledgerPath(world), "utf8")) as { entries: Record<string, PromotionEntry> }).entries).size).toBe(1);
+    const batch = unreadableReceipts(world);
     try {
       const report = await run(world, makeCfg(), opts({ apply: false }));
       expect(report.scorecard_error).toMatch(/peer batch events\/openclaw_rule_deliveries\/00000001\.jsonl of machine "laptop" in world "default" cannot be read/);
 
       const local = await run(syncWorld(false), makeCfg(), opts({ apply: false }));
       expect(local.scorecard_error).toBeNull();
+    } finally {
+      chmodSync(batch, 0o644);
+    }
+  });
+
+  test.skipIf(process.getuid?.() === 0)("with no live revision the same unreadable receipt batch is never read", async () => {
+    const world = syncWorld(true);
+    seedLive(world);
+    const batch = unreadableReceipts(world);
+    try {
+      const report = await run(world, makeCfg(), opts({ apply: false }));
+      expect(report.scorecard_error).toBeNull();
     } finally {
       chmodSync(batch, 0o644);
     }

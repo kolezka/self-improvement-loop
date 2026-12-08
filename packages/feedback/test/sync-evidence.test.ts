@@ -191,6 +191,24 @@ describe("scorecards on the sync curator", () => {
     peerBatch(w.name, "laptop", "openclaw_rule_deliveries", [peerLine("laptop", 1, receipt), peerLine("laptop", 2, { ...receipt, session_id: hostile })]);
 
     expect(cardOf(w).confirmed_delivery_since_revision).toEqual({ sessions: 2 });
-    expect(scorecardDiagnostics(w, cfg([w]), { now: NOW }).peer_problems).toEqual([`a peer openclaw_rule_deliveries receipt ${JSON.stringify(hostile)} is not a valid receipt`]);
+    expect(scorecardDiagnostics(w, cfg([w]), { now: NOW }).peer_problems).toEqual(["a peer openclaw_rule_deliveries receipt <non-string session_id: object> is not a valid receipt"]);
+  });
+
+  test("a peer receipt whose session id is too deep to serialize is named without voiding the valid receipts", () => {
+    const w = world();
+    promotedRule(w);
+    mkdirSync(targetRoot(w), { recursive: true });
+    writeFileSync(join(targetRoot(w), "RULES.md"), `${RULE_START}\n- Read every caller. <!--rule:${PATTERN}-->\n${RULE_END}\n`);
+    const ledger = JSON.parse(readFileSync(ledgerPath(w), "utf8")) as Ledger;
+    const token = managedRuleRevisions(managedRuleText(w), ledger.entries).get(PATTERN)!.token;
+    const receipt = { world: w.name, session_id: "s-0", ts: daysAgo(1), revisions: [token] };
+    appendRecord("openclaw_rule_deliveries", receipt);
+    // Parses, but JSON.stringify of it overflows the stack.
+    const depth = 100_000;
+    const deep = `{"world":"${w.name}","session_id":${"[".repeat(depth)}${"]".repeat(depth)},"ts":"${receipt.ts}","revisions":["${token}"],"_src":{"machine":"laptop","row":2}}`;
+    peerBatch(w.name, "laptop", "openclaw_rule_deliveries", [peerLine("laptop", 1, { ...receipt, session_id: "s-1" }), deep]);
+
+    expect(cardOf(w).confirmed_delivery_since_revision).toEqual({ sessions: 2 });
+    expect(scorecardDiagnostics(w, cfg([w]), { now: NOW }).peer_problems).toEqual(["a peer openclaw_rule_deliveries receipt <non-string session_id: object> is not a valid receipt"]);
   });
 });

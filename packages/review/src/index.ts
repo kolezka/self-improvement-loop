@@ -185,6 +185,8 @@ export type AcceptResult = {
   commit: string | null;
   link: string | null;
   link_error?: string;
+  /** Why the reconciled-tip ref could not follow this commit. The next pull reconciles from the older tip. */
+  ready_tip_error?: string;
   branch_deleted: boolean;
   branch_error?: string;
   pushed?: boolean;
@@ -203,6 +205,8 @@ export interface ReviewOptions {
 }
 
 export type RejectResult = PublishResult & {
+  /** Why the reconciled-tip ref could not follow this commit. The next pull reconciles from the older tip. */
+  ready_tip_error?: string;
   pattern: string;
   deleted: string;
   sha: string;
@@ -739,8 +743,13 @@ function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: 
         out.link_error = (e as Error).message;
       }
     }
-    Object.assign(out, publish(world, snap, prepared, atype, retiring));
   }
+  // With a link problem the tip stays, so the next pull reconciles this commit.
+  if (!out.link_error) {
+    const tipError = advanceReadyTip(world, repo, snap.base_sha, prepared);
+    if (tipError) out.ready_tip_error = tipError;
+  }
+  if (!isPatch) Object.assign(out, publish(world, snap, prepared, atype, retiring));
 
   git.git(repo, ["branch", "-q", "-D", snap.branch], { check: false });
   out.branch_deleted = !git.refExists(repo, `refs/heads/${snap.branch}`);
@@ -939,6 +948,8 @@ function rejectInner(world: World, cfg: Config, pattern: string, opts: RejectOpt
   // Synced worlds only, before the branch goes: pr mode pushes the watermark
   // commit under the branch's name. Unpublished, origin lacks it, and the next
   // accept's publish refuses it as a commit outside the reviewed range.
+  // A refusal changes no link, so its commit is as reconciled as the one before it.
+  const tipError = snap.base_sha ? advanceReadyTip(world, repo, snap.base_sha, sha) : null;
   const published = syncOn(world) ? publish(world, snap, sha, "curriculum", false, true) : {};
   git.git(repo, ["branch", "-q", "-D", snap.branch], { check: false });
   recordProposalEvent(world.name, pattern, "rejected");
@@ -948,6 +959,7 @@ function rejectInner(world: World, cfg: Config, pattern: string, opts: RejectOpt
     sha: snap.branch_sha,
     rejected_at_count: recorded,
     commit: sha.slice(0, 12),
+    ...(tipError ? { ready_tip_error: tipError } : {}),
     ...published,
   };
 }
@@ -1702,6 +1714,26 @@ function pullInTree(repo: string, sha: string, rel: string): boolean {
   return pullGitOk(repo, ["--literal-pathspecs", "ls-tree", "-z", "--name-only", sha, "--", path]).split("\0").includes(path);
 }
 
+/** Move the reconciled tip from `from` to `to` after this machine's own commit
+ * on a synced world, once the caller has placed that commit's links. A tip that
+ * is not at `from` stays: links there are not known reconciled, and the next
+ * pull works from it. Returns why the ref could not be written, or null. */
+function advanceReadyTip(world: World, repo: string, from: string, to: string): string | null {
+  if (!syncOn(world)) return null;
+  try {
+    if (git.readReadyTip(repo) === from) git.recordReadyTip(repo, to);
+    return null;
+  } catch (e) {
+    return `${git.READY_TIP_REF} could not be moved to ${to.slice(0, 12)}: ${(e as Error).message}`;
+  }
+}
+
+class LedgerUnreadable extends ReviewError {
+  constructor(readonly what: string, consequence: string, readonly cause_text: string) {
+    super(`${what}; ${consequence}: ${cause_text}`);
+  }
+}
+
 /** The ledger at a commit. Absent is an empty ledger; unreadable throws, so a
  * parse failure never reads as "every row is gone" and reaps every link. */
 function pullLedgerAt(world: World, repo: string, sha: string): Ledger {
@@ -1712,7 +1744,7 @@ function pullLedgerAt(world: World, repo: string, sha: string): Ledger {
   try {
     return parseLedger(text, `${sha}:${path}`);
   } catch (e) {
-    throw new ReviewError(`the ledger at ${sha.slice(0, 12)}:${path} is unreadable; not reconciling links: ${(e as Error).message}`);
+    throw new LedgerUnreadable(`the ledger at ${sha.slice(0, 12)}:${path} is unreadable`, "not reconciling links", (e as Error).message);
   }
 }
 
@@ -1781,9 +1813,11 @@ interface LinkCandidate {
 
 /** Every entry in this world's link dirs that commit `to` does not serve, for
  * a pull with no earlier ledger to diff against. `reapLink` still decides
- * ownership, so an entry that is not ours stays. */
-function unservedLinks(world: World, repo: string, to: string, after: Ledger): LinkCandidate[] {
+ * ownership, so an entry that is not ours stays. Never throws: a dir or an
+ * entry that cannot be checked is a problem line and the rest still runs. */
+function unservedLinks(world: World, repo: string, to: string, after: Ledger): { candidates: LinkCandidate[]; problems: string[] } {
   const out: LinkCandidate[] = [];
+  const problems: string[] = [];
   const dirs: { atype: "skill" | "agent"; dir: string; suffix: string }[] = [
     { atype: "skill", dir: worldSkillsLinkDir(world), suffix: "" },
     { atype: "agent", dir: join(worldClaudeConfigDir(world), "agents"), suffix: ".md" },
@@ -1794,7 +1828,8 @@ function unservedLinks(world: World, repo: string, to: string, after: Ledger): L
       names = readdirSync(dir).sort();
     } catch (err) {
       if (fsx.errnoCode(err) === "ENOENT") continue;
-      throw err;
+      problems.push(`cannot list ${dir}: ${fsx.errnoCode(err) ?? (err as Error).message}`);
+      continue;
     }
     for (const name of names) {
       if (!name.endsWith(suffix)) continue;
@@ -1802,10 +1837,14 @@ function unservedLinks(world: World, repo: string, to: string, after: Ledger): L
       // Not a slug: nothing the loop could have linked.
       if (!isSlug(pattern)) continue;
       const row = Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined;
-      if (!servedAt(world, repo, to, atype, pattern, row)) out.push({ pattern, link: join(dir, name), scanned: true });
+      try {
+        if (!servedAt(world, repo, to, atype, pattern, row)) out.push({ pattern, link: join(dir, name), scanned: true });
+      } catch (err) {
+        problems.push(`cannot check ${join(dir, name)}: ${(err as Error).message}`);
+      }
     }
   }
-  return out;
+  return { candidates: out, problems };
 }
 
 /** Fast-forward the target's default branch to the remote's and reconcile links.
@@ -1843,15 +1882,16 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   if (dirty.length > 0) return still(dirtyReason(dirty));
 
   /** Mark `branch` ready only if it is still what is checked out, at `tip`.
-   * Returns why not, or null once recorded. */
-  const markReady = (tip: string): string | null => {
+   * `reconciled` also records `tip` as the commit links match. Returns why
+   * not, or null once recorded. */
+  const markReady = (tip: string, reconciled: boolean): string | null => {
     const symrefNow = symbolicHead(repo);
     if (symrefNow !== want) return `checkout changed while pulling: branch is now ${symrefNow ?? "a detached HEAD"}, not ${branch}`;
     const headNow = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
     if (headNow !== tip) return `checkout changed while pulling: HEAD moved from ${tip} to ${headNow}`;
     try {
       // Tip first: if the branch record then fails, the retry diffs from here.
-      git.recordReadyTip(repo, tip);
+      if (reconciled) git.recordReadyTip(repo, tip);
       git.recordOriginHead(repo, branch);
     } catch (e) {
       return `could not record ${branch} as origin's default branch: ${(e as Error).message}`;
@@ -1868,43 +1908,43 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   // Links follow the ready branch, and a checkout alone moves none of them.
   const switching = ready !== null && ready !== branch;
   const level = to === from;
-  if (level && !switching) return still(markReady(to));
+  // Where links were last reconciled. Not HEAD after the operator's own
+  // fast-forward, or after an accept whose link step failed.
+  const tip = git.readReadyTip(repo);
+  if (level && !switching && (tip === null || tip === to)) return still(markReady(to, true));
   if (!level && !pullIsAncestor(repo, from, to)) {
     const ahead = pullIsAncestor(repo, to, from);
     return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
   }
   const after = pullLedgerAt(world, repo, to);
-  let before: Ledger | null;
-  let note: string | null = null;
-  if (switching) {
-    // The links on disk were last reconciled at the recorded tip. The new
-    // branch's own history may never have served what they point at. The old
-    // branch tip stands in only for a checkout from before the tip was recorded.
-    let base = git.readReadyTip(repo);
-    if (base === null) {
-      const old = pullGit(repo, ["rev-parse", "--verify", "-q", `refs/heads/${ready}^{commit}`]);
-      if (old.code === 0) base = old.stdout.trim();
-    }
-    if (base === null) {
-      before = null;
-      note = `no record of where links were last reconciled (no ${git.READY_TIP_REF}, and branch ${ready} is gone); removed every link into ${repo} that ${branch} does not serve`;
-    } else {
-      try {
-        before = pullLedgerAt(world, repo, base);
-      } catch (e) {
-        if (!(e instanceof ReviewError)) throw e;
-        // No rows to diff is not "every row is gone": the pass below asks only what the new HEAD serves.
-        before = null;
-        note = `could not diff ledgers for the switch from ${ready} to ${branch} (${e.message}); instead removed every link into ${repo} that ${branch} does not serve`;
-      }
-    }
-  } else {
-    before = pullLedgerAt(world, repo, from);
+  // The new branch's own history may never have served what the links point
+  // at, so a switch diffs from the recorded tip too. The old branch tip stands
+  // in only for a checkout from before the tip was recorded.
+  let base = tip;
+  /** Why there is no ledger to diff from, when there is none. */
+  let fallback: string | null = null;
+  if (base === null && !switching) base = from;
+  if (base === null) {
+    const old = pullGit(repo, ["rev-parse", "--verify", "-q", `refs/heads/${ready}^{commit}`]);
+    if (old.code === 0) base = old.stdout.trim();
+    else fallback = `no record of where links were last reconciled: no ${git.READY_TIP_REF}, and branch ${ready} is gone`;
   }
-  // Listed before anything moves: a link dir that cannot be read stops the pull here.
+  let before: Ledger | null = null;
+  if (base !== null) {
+    try {
+      before = pullLedgerAt(world, repo, base);
+    } catch (e) {
+      if (!(e instanceof LedgerUnreadable)) throw e;
+      // No rows to diff is not "every row is gone": the pass below asks only what the new HEAD serves.
+      fallback = `${e.what}: ${e.cause_text}`;
+    }
+  }
   const candidates: LinkCandidate[] = [];
+  const problems: string[] = [];
   if (before === null) {
-    candidates.push(...unservedLinks(world, repo, to, after));
+    const scan = unservedLinks(world, repo, to, after);
+    candidates.push(...scan.candidates);
+    problems.push(...scan.problems);
   } else {
     for (const pattern of Object.keys(before.entries).sort()) {
       const atype = droppedLinkType(world, repo, to, before.entries[pattern]!, Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined);
@@ -1942,6 +1982,7 @@ export function pullDefault(world: World, cfg: Config): PullResult {
     if (out.kind === "removed") reaped.push({ pattern, link });
     // A scanned entry that is not ours was never a candidate: not worth a line.
     else if (out.kind === "kept" && (out.owned || !scanned)) kept.push({ pattern, link, reason: out.reason });
+    if (out.kind === "kept" && out.owned) problems.push(`${link}: ${out.reason}`);
   }
   pullProbe?.(repo, "reaped");
   const links = relinkWorld(world, cfg, { liveness: "head" });
@@ -1955,9 +1996,15 @@ export function pullDefault(world: World, cfg: Config): PullResult {
       gone.push(link);
     }
   }
-  // After reconciliation: a bookkeeping failure must not skip it, and the next
-  // pull at equal tips would not run it again.
-  return { pulled: !level, from, to, reason: null, links, removed: gone, kept, ready_error: markReady(to), note };
+  for (const item of links.items) {
+    if (item.action === "refused") problems.push(`${item.link}: ${item.detail ?? "not linked"}`);
+  }
+  const notes: string[] = [];
+  if (fallback !== null) notes.push(`fallback reconciliation (${fallback}): removed ${gone.length}, kept ${kept.length}`);
+  // The tip stays behind an incomplete pass, so the next pull, level or not, runs it again.
+  if (problems.length > 0) notes.push(`links not fully reconciled (${problems.join("; ")}); ${git.READY_TIP_REF} not advanced, the next pull retries`);
+  // After reconciliation: a bookkeeping failure must not skip it.
+  return { pulled: !level, from, to, reason: null, links, removed: gone, kept, ready_error: markReady(to, problems.length === 0), note: notes.length > 0 ? notes.join(". ") : null };
 }
 
 export { requireCurator } from "@sil/core";

@@ -2,10 +2,10 @@
 // origin first, and reject publishes its watermark commit like accept.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths, ReviewError, type World } from "@sil/core";
-import { branchName, git, run, type RunOptions } from "@sil/curriculum";
+import { artifacts, branchName, git, run, type RunOptions } from "@sil/curriculum";
 import { parseLedger } from "@sil/store";
 import * as review from "../src/index.ts";
 import { executeOperatorRequest } from "../src/requests.ts";
@@ -600,5 +600,84 @@ describe("origin renames its default branch", () => {
 
     expect(review.pullDefault(world, cfg()).pulled).toBe(false);
     expect(git.git(repo, ["symbolic-ref", "-q", "refs/sil/origin-head"], { check: false })).toBe("");
+  });
+});
+
+describe("the curator's own decisions move the ready tip only with their links", () => {
+  const accepted = async (fx: Fixture): Promise<review.AcceptResult> => {
+    await stage(fx.world);
+    return review.accept(fx.world, cfg(), P, review.detail(fx.world, cfg(), P).reviewed_state);
+  };
+
+  test("accept then an immediate rename keeps the newly accepted skill linked", async () => {
+    const fx = curatorFixture();
+    const out = await accepted(fx);
+    expect(out.link_error).toBeUndefined();
+    expect(git.readReadyTip(fx.repo)).toBe(git.head(fx.repo));
+
+    g(fx.repo, ["push", "-q", "origin", "main:trunk"]);
+    g(fx.origin, ["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    expect(review.pullDefault(fx.world, cfg()).pulled).toBe(false);
+    g(fx.repo, ["checkout", "-q", "-b", "trunk"]);
+    const switched = review.pullDefault(fx.world, cfg());
+
+    expect(switched.reason).toBeNull();
+    expect(switched.removed).toEqual([]);
+    expect(lstatSync(out.link!).isSymbolicLink()).toBe(true);
+    expect(git.readOriginHead(fx.repo)).toBe("trunk");
+  });
+
+  test("accept then a rename to a branch that retires the skill removes its link", async () => {
+    const fx = curatorFixture();
+    const out = await accepted(fx);
+    const link = out.link!;
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+
+    const peer = join(env.tmp, "peer-trunk");
+    g(env.tmp, ["clone", "-q", fx.origin, peer]);
+    g(peer, ["config", "user.email", "peer@example.invalid"]);
+    g(peer, ["config", "user.name", "peer"]);
+    g(peer, ["checkout", "-q", "-b", "trunk"]);
+    const skillRel = artifacts.artifactRel(fx.world, "skill", P);
+    const ledgerRel = fx.world.layout.ledger.replace(/^\/+|\/+$/g, "");
+    g(peer, ["rm", "-q", "--", skillRel]);
+    const ledger = JSON.parse(readFileSync(join(peer, ledgerRel), "utf8"));
+    ledger.entries[P] = { ...ledger.entries[P], status: "retired", served_by: null };
+    writeFileSync(join(peer, ledgerRel), JSON.stringify(ledger, null, 2) + "\n", "utf8");
+    g(peer, ["add", "--", ledgerRel]);
+    g(peer, ["commit", "-q", "-m", `feat(skill): retire ${P}`]);
+    g(peer, ["push", "-q", "origin", "trunk"]);
+    g(fx.origin, ["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+
+    expect(review.pullDefault(fx.world, cfg()).pulled).toBe(false);
+    g(fx.repo, ["fetch", "-q", "origin"]);
+    g(fx.repo, ["checkout", "-q", "-b", "trunk", "origin/trunk"]);
+    const switched = review.pullDefault(fx.world, cfg());
+
+    expect(switched.reason).toBeNull();
+    expect(switched.removed).toEqual([link]);
+    expect(() => lstatSync(link)).toThrow();
+    expect(git.readOriginHead(fx.repo)).toBe("trunk");
+  });
+
+  test("an accept whose link step failed leaves the ready tip at the last reconciled commit", async () => {
+    const fx = curatorFixture();
+    const before = git.head(fx.repo);
+    // Something that is not a link already sits where the skill would link.
+    mkdirSync(artifacts.linkInfo(fx.world, "skill", P)!.link, { recursive: true });
+
+    const out = await accepted(fx);
+
+    expect(out.merged).toBe(true);
+    expect(out.link_error).toBeDefined();
+    expect(git.head(fx.repo)).not.toBe(before);
+    expect(git.readReadyTip(fx.repo)).toBe(before);
+  });
+
+  test("reject moves the ready tip to its watermark commit", async () => {
+    const fx = curatorFixture();
+    await stage(fx.world);
+    review.reject(fx.world, cfg(), P, seen(fx.world, P));
+    expect(git.readReadyTip(fx.repo)).toBe(git.head(fx.repo));
   });
 });

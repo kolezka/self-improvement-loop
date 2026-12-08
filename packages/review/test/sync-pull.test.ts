@@ -1094,6 +1094,8 @@ describe("a ready-branch switch reconciles links", () => {
     expect(out.reason).toBeNull();
     expect(out.ready_error).toBeNull();
     expect(out.note).toContain("no record of where links were last reconciled");
+    expect(out.note).toContain("fallback reconciliation");
+    expect(out.note).toContain("removed 1, kept 0");
     expect(out.removed).toEqual([skillLink()]);
     expect(out.kept).toEqual([]);
     expect(() => lstatSync(skillLink())).toThrow();
@@ -1117,11 +1119,98 @@ describe("a ready-branch switch reconciles links", () => {
     expect(out.reason).toBeNull();
     expect(out.ready_error).toBeNull();
     expect(out.note).toContain(`the ledger at ${broken.slice(0, 12)}:promotions.json is unreadable`);
+    expect(out.note).toContain("fallback reconciliation");
+    expect(out.note).toContain("removed 1, kept 0");
+    expect(out.note).not.toContain("not reconciling links");
     expect(out.removed).toEqual([skillLink()]);
     expect(() => lstatSync(skillLink())).toThrow();
     expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
     expect(git.readOriginHead(m.follower)).toBe("trunk");
     expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBeNull();
     expect(git.readReadyTip(m.follower)).toBe(tip);
+  });
+
+  test("an agents dir that cannot be listed does not block the fallback: the skills dir is processed and readiness recorded", () => {
+    const { m, config, tip } = renamedWithLedgerChange();
+    g(m.follower, ["update-ref", "-d", git.READY_TIP_REF]);
+    g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
+    g(m.follower, ["branch", "-q", "-D", "main"]);
+    const agents = join(env.root, "claude", "agents");
+    mkdirSync(agents, { recursive: true });
+    chmodSync(agents, 0o000);
+    let out: review.PullResult;
+    try {
+      out = review.pullDefault(m.world, config);
+    } finally {
+      chmodSync(agents, 0o755);
+    }
+
+    expect(out.reason).toBeNull();
+    expect(out.ready_error).toBeNull();
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
+    expect(git.readOriginHead(m.follower)).toBe("trunk");
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBeNull();
+    expect(out.note).toContain(agents);
+    expect(out.note).toContain("EACCES");
+    // Not every dir was checked, so this commit is not recorded as reconciled.
+    expect(git.readReadyTip(m.follower)).toBeNull();
+  });
+});
+
+describe("the ready tip names only a commit whose links were reconciled", () => {
+  /** The follower serves A at the remembered tip, then the operator
+   * fast-forwards by hand to the commit that retires it. */
+  function manualFastForward(): { m: Machines; config: ReturnType<typeof makeCfg>; served: string; retired: string } {
+    const m = machines();
+    const served = acceptSkill(m);
+    const config = makeCfg({ worlds: [m.world] });
+    expect(review.pullDefault(m.world, config).pulled).toBe(true);
+    expect(git.readReadyTip(m.follower)).toBe(served);
+    const retired = retireSkill(m);
+    g(m.follower, ["fetch", "-q", "origin"]);
+    g(m.follower, ["merge", "-q", "--ff-only", "origin/main"]);
+    expect(head(m.follower)).toBe(retired);
+    expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
+    return { m, config, served, retired };
+  }
+
+  test("after a manual fast-forward, a pull at equal tips reaps the retired link before moving the ready tip", () => {
+    const { m, config, retired } = manualFastForward();
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.pulled).toBe(false);
+    expect(out.reason).toBeNull();
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(git.readReadyTip(m.follower)).toBe(retired);
+    expect(out.note).toBeNull();
+  });
+
+  test("a link that could not be removed leaves the ready tip where it was, and the next pull retries", () => {
+    const { m, config, served, retired } = manualFastForward();
+    const dir = dirname(skillLink());
+    chmodSync(dir, 0o555);
+    let out: review.PullResult;
+    try {
+      out = review.pullDefault(m.world, config);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+
+    expect(out.reason).toBeNull();
+    expect(out.ready_error).toBeNull();
+    expect(out.kept.map((k) => k.link)).toEqual([skillLink()]);
+    expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
+    expect(git.readOriginHead(m.follower)).toBe("main");
+    expect(git.readReadyTip(m.follower)).toBe(served);
+    expect(out.note).toContain(`${git.READY_TIP_REF} not advanced`);
+
+    const retry = review.pullDefault(m.world, config);
+    expect(retry.removed).toEqual([skillLink()]);
+    expect(git.readReadyTip(m.follower)).toBe(retired);
+    expect(retry.note).toBeNull();
   });
 });

@@ -146,6 +146,7 @@ test("syncDir sits under the world's data dir", () => {
   - `ensureDataTree(world: World): string` returns `syncDir`. Creates the git worktree of the target on `sil-data`: tracks `origin/sil-data` if `git ls-remote` shows it, else creates an orphan branch. Writes and commits `MACHINE.json` on first use; throws `SyncError` if `MACHINE.json` exists with another hostname.
   - `exportNew(world: World): { reflections: number; rows: Record<string, number> }`: derives the floor per stream from the newest committed batch (`git ls-files` plus the last line's `_src.row`), writes one batch per stream with new rows of this world (rows without `world` counted in `worldless`, not exported), copies missing reflections, commits once. Re-running after a crash before commit overwrites the same `<seq>`.
   - `pushIfDue(world: World, now: Date, force?: boolean): "pushed" | "not-due" | "nothing"`: fetch, merge `origin/sil-data` (on unrelated histories from a lost creation race: rebase own commits onto the remote branch), push, one retry after refetch on rejection.
+  - `fetchData(world: World): void`: fetch and merge `origin/sil-data` into the data worktree without pushing; the curator calls it every pass so peer evidence is current.
   - `class SyncError extends Error`.
 
 - [ ] **Step 1: Write failing tests** against a bare `origin` with two simulated machines (two data dirs and two clones of the target in one tmp root):
@@ -221,7 +222,7 @@ test("syncDir sits under the world's data dir", () => {
 **Interfaces:**
 - Consumes: everything above.
 - Produces:
-  - Worker pass order per synced world, inside the existing lock: `exportNew`, `pushIfDue`, `pullDefault`, then reflection and curriculum as today (curriculum only when `isSyncCurator`). Each step's error goes into `SyncState.error` or `pull_error` and the run summary; later steps still run.
+  - Worker pass order per synced world, inside the existing lock: `exportNew`, `pushIfDue`, `fetchData` (curator only), `pullDefault`, then reflection and curriculum as today (curriculum only when `isSyncCurator`). Each step's error goes into `SyncState.error` or `pull_error` and the run summary; later steps still run.
   - CLI: `sil sync status [--world] [--json]`, `sil sync now [--world]` (takes the lock, `force` push), `sil sync enable --world <w> [--curator] [--machine-id <id>]`, `sil sync disable --world <w>`. `enable --curator` refuses when another machine's `MACHINE.json` says curator and that machine has pending proposal branches on origin.
   - `sil status` shows one sync line per synced world.
 

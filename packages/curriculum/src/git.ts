@@ -49,7 +49,8 @@ export function gitRaw(repo: string, args: string[], timeout = DEFAULT_TIMEOUT_M
   let proc;
   const started = Date.now();
   try {
-    proc = Bun.spawnSync(["git", ...args], { cwd: repo, stdout: "pipe", stderr: "pipe", timeout });
+    // Explicit env: Bun hands a child the environment of process start, not the current one.
+    proc = Bun.spawnSync(["git", ...args], { cwd: repo, env: { ...process.env }, stdout: "pipe", stderr: "pipe", timeout });
   } catch (e) {
     // A missing cwd or a missing git binary. Shaped like a failed run so every
     // caller keeps one error path.

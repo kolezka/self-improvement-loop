@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { paths, StateReadError, StateWriteError } from "@sil/core";
-import { appendRecord, closeState, exportJsonl, openState, readRecords, readRowsAfter, replaceStream } from "../src/index.ts";
+import { appendRecord, closeState, countQuarantined, exportJsonl, openState, readRecords, readRowsAfter, replaceStream } from "../src/index.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};
@@ -211,5 +211,20 @@ describe("readRowsAfter", () => {
 
   test("a per-world stream is refused", () => {
     expect(caught(() => readRowsAfter("payload_samples", 0, 10))).toBeInstanceOf(Error);
+  });
+});
+
+describe("countQuarantined", () => {
+  test("counts the quarantine rows of one global stream", () => {
+    expect(countQuarantined("usage_events")).toBe(0);
+    const insert = openState().query(
+      "INSERT INTO quarantine (store, world, source, import_id, line_no, reason, raw, quarantined_at) VALUES (?, NULL, 'legacy', NULL, 1, 'not JSON', '{', '2026-12-08T10:00:00.000Z')",
+    );
+    insert.run("usage_events");
+    insert.run("usage_events");
+    insert.run("critic");
+    expect(countQuarantined("usage_events")).toBe(2);
+    expect(countQuarantined("critic")).toBe(1);
+    expect(caught(() => countQuarantined("payload_samples"))).toBeInstanceOf(Error);
   });
 });

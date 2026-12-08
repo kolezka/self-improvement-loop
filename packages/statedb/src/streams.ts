@@ -179,6 +179,19 @@ export function readRowsAfter(stream: Stream, afterId: number, limit: number): {
   }
 }
 
+/** Quarantined lines of a global stream: lines that never became rows, so
+ * readRowsAfter cannot see them. Throws StateReadError. */
+export function countQuarantined(stream: Stream): number {
+  if (STREAMS[stream].perWorld) throw new Error(`countQuarantined counts global streams only, not ${stream}`);
+  const { ref, label } = readTarget(stream, undefined);
+  const at = quarantineWhere(ref);
+  try {
+    return (openState().query(`SELECT count(*) AS n FROM quarantine WHERE ${at.sql}`).get(...at.args) as { n: number }).n;
+  } catch (error) {
+    throw new StateReadError(`${label} cannot be read (${reasonOf(error)})`);
+  }
+}
+
 const plural = (n: number, word: string): string => `${n} ${n === 1 ? word : `${word}s`}`;
 
 /** A stream's bodies in id order (of one world for a per-world stream), read

@@ -15,12 +15,19 @@ export interface SyncState {
   worldless: Record<string, number>;
   /** Highest row id per stream already counted into `worldless`, so a rescan never counts twice. */
   worldless_scanned: Record<string, number>;
-  error: string | null;
+  /** Quarantined lines per stream at the last export: they never became rows, so they are not exported. */
+  quarantined: Record<string, number>;
+  /** The last failure of each step, cleared only by that step's own success. */
+  errors: SyncErrors;
   pull_error: string | null;
 }
 
-const TEXT_KEYS = ["last_export", "last_push", "last_fetch", "last_pull", "error", "pull_error"] as const;
-const COUNT_KEYS = ["exported", "worldless", "worldless_scanned"] as const;
+export type SyncStep = "tree" | "export" | "push" | "fetch";
+export type SyncErrors = Record<SyncStep, string | null>;
+
+const STEPS: readonly SyncStep[] = ["tree", "export", "push", "fetch"];
+const TEXT_KEYS = ["last_export", "last_push", "last_fetch", "last_pull", "pull_error"] as const;
+const COUNT_KEYS = ["exported", "worldless", "worldless_scanned", "quarantined"] as const;
 
 export function emptySyncState(): SyncState {
   return {
@@ -31,7 +38,8 @@ export function emptySyncState(): SyncState {
     exported: {},
     worldless: {},
     worldless_scanned: {},
-    error: null,
+    quarantined: {},
+    errors: { tree: null, export: null, push: null, fetch: null },
     pull_error: null,
   };
 }
@@ -63,9 +71,17 @@ export function readSyncState(world: string): SyncState {
     if (!Object.hasOwn(raw, key)) throw new StateReadError(`${label} has no ${key}`);
     state[key] = counts(raw[key], `${label}: ${key}`);
   }
+  const errors = raw["errors"];
+  if (errors === null || typeof errors !== "object" || Array.isArray(errors)) throw new StateReadError(`${label}: errors is not an object`);
+  for (const step of STEPS) {
+    if (!Object.hasOwn(errors, step)) throw new StateReadError(`${label}: errors has no ${step}`);
+    const v = (errors as Record<string, unknown>)[step];
+    if (v !== null && typeof v !== "string") throw new StateReadError(`${label}: errors.${step} is not a string or null`);
+    state.errors[step] = v;
+  }
   return state;
 }
 
 export function writeSyncState(world: string, s: SyncState): void {
-  saveDoc("sync_state", world, { ...s });
+  saveDoc("sync_state", world, { ...s, errors: { ...s.errors } });
 }

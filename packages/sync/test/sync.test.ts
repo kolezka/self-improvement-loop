@@ -2,7 +2,7 @@
 // origin and two simulated machines (each its own state dir, data dir and clone).
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { paths, StateReadError, World } from "@sil/core";
@@ -108,6 +108,30 @@ const usage = (session: string, extra: Record<string, unknown> = {}): Record<str
   ...extra,
 });
 
+/** Commit `files` (path -> content, null deletes) on the data tree, bypassing export. */
+function commitRaw(dir: string, files: Record<string, string | null>, message: string): void {
+  for (const [rel, text] of Object.entries(files)) {
+    if (text === null) git.git(dir, ["rm", "-q", "--", rel]);
+    else {
+      mkdirSync(join(dir, rel, ".."), { recursive: true });
+      writeFileSync(join(dir, rel), text);
+      git.git(dir, ["add", "--", rel]);
+    }
+  }
+  git.git(dir, ["commit", "-q", "-m", message]);
+}
+
+const interruptAt =
+  (point: string) =>
+  (at: string): void => {
+    if (at === point) throw new Error(`interrupted at ${point}`);
+  };
+
+test("a GIT_CONFIG_GLOBAL set after startup reaches git", () => {
+  writeFileSync(process.env["GIT_CONFIG_GLOBAL"]!, "[sil]\n\tprobe = late\n");
+  expect(git.git(tmp, ["config", "--global", "--get", "sil.probe"])).toBe("late");
+});
+
 describe("ensureDataTree", () => {
   test("first machine creates sil-data and MACHINE.json", () => {
     const a = machine("laptop");
@@ -145,6 +169,17 @@ describe("ensureDataTree", () => {
     expect(git.git(dir, ["rev-parse", "--abbrev-ref", "sil-data@{upstream}"])).toBe("origin/sil-data");
   });
 
+  test("a local sil-data branch that sync did not start is refused", () => {
+    const a = machine("laptop");
+    use(a);
+    git.git(a.target, ["branch", "sil-data", "main"]);
+    const err = thrown(() => ensureDataTree(world(a)));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("not started by sync on this machine");
+    expect(readSyncState(W).errors.tree).toContain("not started by sync on this machine");
+    expect(existsSync(paths.syncDir(W))).toBe(false);
+  });
+
   test("a claimed machine_id with another hostname throws SyncError", () => {
     const a = machine("laptop");
     use(a);
@@ -162,7 +197,8 @@ describe("ensureDataTree", () => {
     expect(err?.message).toContain("elsewhere.example");
     // Export refuses through the same check and records why.
     expect(thrown(() => exportNew(world(b, { machine_id: "laptop" })))).toBeInstanceOf(SyncError);
-    expect(readSyncState(W).error).toContain("elsewhere.example");
+    expect(readSyncState(W).errors.tree).toContain("elsewhere.example");
+    expect(readSyncState(W).errors.export).toContain("elsewhere.example");
   });
 });
 
@@ -238,13 +274,9 @@ describe("exportNew", () => {
     appendRecord("usage_events", usage("s-1"));
     appendRecord("usage_events", usage("s-2"));
     const crash = thrown(() =>
-      exportNew(world(a), {
-        afterWrite: () => {
-          throw new Error("simulated crash");
-        },
-      }),
+      exportNew(world(a), { interrupt: interruptAt("written") }),
     );
-    expect(crash?.message).toBe("simulated crash");
+    expect(crash?.message).toBe("interrupted at written");
     const dir = paths.syncDir(W);
     const rel = "machines/laptop/events/usage_events/00000001.jsonl";
     expect(existsSync(join(dir, rel))).toBe(true);
@@ -262,6 +294,127 @@ describe("exportNew", () => {
     expect(rows).toHaveLength(4);
     expect(new Set(rows).size).toBe(4);
     expect(git.git(dir, ["status", "--porcelain"])).toBe("");
+  });
+
+  test("interrupted after staging: the next claim commit leaves the batch out and re-export reuses the seq", () => {
+    const a = machine("laptop");
+    use(a);
+    appendRecord("usage_events", usage("s-1"));
+    expect(thrown(() => exportNew(world(a), { interrupt: interruptAt("staged") }))?.message).toBe("interrupted at staged");
+    const dir = paths.syncDir(W);
+    const rel = "machines/laptop/events/usage_events/00000001.jsonl";
+    expect(git.git(dir, ["diff", "--cached", "--name-only"])).toContain(rel);
+
+    // A bootstrap that rewrites the claim commits only the claim.
+    rmSync(join(dir, "machines/laptop/MACHINE.json"));
+    const commits = commitCount(dir);
+    ensureDataTree(world(a));
+    expect(commitCount(dir)).toBe(commits + 1);
+    expect(headFiles(dir)).not.toContain(rel);
+
+    appendRecord("usage_events", usage("s-2"));
+    expect(exportNew(world(a)).rows["usage_events"]).toBe(2);
+    expect(headFiles(dir).filter((f) => f.includes("/events/"))).toEqual([rel]);
+    expect(git.git(dir, ["status", "--porcelain"])).toBe("");
+  });
+
+  test("interrupted after commit, before the state write: worldless rows are counted once", () => {
+    const a = machine("laptop");
+    use(a);
+    appendRecord("usage_events", { ts: "2026-12-08T10:00:00.000Z", artifact: "skill:x" });
+    appendRecord("usage_events", usage("s-1"));
+    expect(thrown(() => exportNew(world(a), { interrupt: interruptAt("committed") }))?.message).toBe("interrupted at committed");
+    expect(headFiles(paths.syncDir(W))).toContain("machines/laptop/events/usage_events/00000001.jsonl");
+    expect(readSyncState(W).worldless["usage_events"]).toBeUndefined();
+
+    expect(exportNew(world(a)).rows["usage_events"]).toBe(0);
+    expect(readSyncState(W).worldless["usage_events"]).toBe(1);
+    exportNew(world(a));
+    expect(readSyncState(W).worldless["usage_events"]).toBe(1);
+  });
+
+  test("a reflection copy that differs from its source is copied again", () => {
+    const a = machine("laptop");
+    use(a);
+    const src = writeReflection(W, { session_id: "s-1" }, "Pattern: some-pattern\n\n## Reusable lesson\nlesson\n");
+    expect(thrown(() => exportNew(world(a), { interrupt: interruptAt("written") }))).toBeDefined();
+    const dir = paths.syncDir(W);
+    const rel = `machines/laptop/reflections/${src.split("/").pop()!}`;
+    truncateSync(join(dir, rel), 10);
+
+    expect(exportNew(world(a)).reflections).toBe(1);
+    expect(Buffer.from(git.git(dir, ["show", `HEAD:${rel}`]) + "\n")).toEqual(readFileSync(src));
+  });
+
+  test("reflections of another world, unparsable ones and a linked reflections dir are never copied", () => {
+    const a = machine("laptop");
+    use(a);
+    const own = writeReflection(W, { session_id: "s-1" }, "Pattern: some-pattern\n\n## Reusable lesson\nlesson\n");
+    const rdir = paths.reflectionsDir(W);
+    writeFileSync(join(rdir, "foreign.md"), "---\nid: foreign\nworld: other\ncreated: 2026-12-01\n---\nPattern: some-pattern\n");
+    writeFileSync(join(rdir, "broken.md"), "---\nid: broken\nworld: default\nPattern: some-pattern\n");
+    const out = exportNew(world(a));
+    expect(out.reflections).toBe(1);
+    expect(out.reflections_skipped).toBe(2);
+    const files = headFiles(paths.syncDir(W)).filter((f) => f.includes("/reflections/"));
+    expect(files).toEqual([`machines/laptop/reflections/${own.split("/").pop()!}`]);
+
+    const moved = join(tmp, "real-reflections");
+    renameSync(rdir, moved);
+    symlinkSync(moved, rdir);
+    const err = thrown(() => exportNew(world(a)));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("symlink");
+  });
+
+  test("an inconsistent batch history fails the export with SyncError", () => {
+    const a = machine("laptop");
+    use(a);
+    appendRecord("usage_events", usage("s-1"));
+    exportNew(world(a));
+    const dir = paths.syncDir(W);
+    const ev = "machines/laptop/events/usage_events";
+    const one = readFileSync(join(dir, ev, "00000001.jsonl"), "utf8");
+
+    // A gap: batches 1 and 3.
+    commitRaw(dir, { [`${ev}/00000003.jsonl`]: one.replace(/"row":(\d+)/, (_m, n) => `"row":${Number(n) + 5}`) }, "gap");
+    let err = thrown(() => exportNew(world(a)));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("00000003.jsonl");
+    // A push succeeding later does not clear the export failure.
+    expect(pushIfDue(world(a), new Date(), true)).toBe("pushed");
+    expect(readSyncState(W).errors.export).toContain("00000003.jsonl");
+    expect(readSyncState(W).errors.push).toBeNull();
+
+    // Row ids that do not increase across batches.
+    commitRaw(dir, { [`${ev}/00000003.jsonl`]: null, [`${ev}/00000002.jsonl`]: one }, "repeat");
+    err = thrown(() => exportNew(world(a)));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("00000002.jsonl");
+
+    // A seq that is not exactly eight digits.
+    // Rows valid and increasing, so only the name is wrong.
+    commitRaw(dir, { [`${ev}/00000002.jsonl`]: null, [`${ev}/000000002.jsonl`]: one.replace(/"row":(\d+)/, (_m, n) => `"row":${Number(n) + 5}`) }, "nine digits");
+    err = thrown(() => exportNew(world(a)));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("000000002.jsonl");
+
+    commitRaw(dir, { [`${ev}/000000002.jsonl`]: null }, "clean");
+    appendRecord("usage_events", usage("s-2"));
+    expect(exportNew(world(a)).rows["usage_events"]).toBe(1);
+    expect(readSyncState(W).errors.export).toBeNull();
+  });
+
+  test("quarantined rows of a synced stream are counted, not fatal", () => {
+    const a = machine("laptop");
+    use(a);
+    appendRecord("usage_events", usage("s-1"));
+    openState()
+      .query("INSERT INTO quarantine (store, world, source, import_id, line_no, reason, raw, quarantined_at) VALUES ('usage_events', NULL, 'legacy', NULL, 1, 'not JSON', '{', ?)")
+      .run(new Date().toISOString());
+    expect(exportNew(world(a)).rows["usage_events"]).toBe(1);
+    expect(readSyncState(W).quarantined["usage_events"]).toBe(1);
+    expect(readSyncState(W).quarantined["critic"]).toBe(0);
   });
 
   test("MACHINE.json carries the curator flag and pending proposal branches", () => {
@@ -314,8 +467,10 @@ describe("pushIfDue and fetchData", () => {
 
     use(a);
     expect(pushIfDue(world(a), new Date(), true)).toBe("pushed");
+    const winner = git.git(paths.syncDir(W), ["rev-parse", "HEAD"]);
     use(b);
     expect(pushIfDue(world(b), new Date(), true)).toBe("pushed");
+    expect(git.isAncestor(origin, winner, "sil-data")).toBe(true);
     expect(originFiles()).toEqual([
       "machines/desktop/MACHINE.json",
       "machines/desktop/events/usage_events/00000001.jsonl",
@@ -356,7 +511,102 @@ describe("pushIfDue and fetchData", () => {
     git.git(a.target, ["remote", "set-url", "origin", join(tmp, "gone.git")]);
     const err = thrown(() => pushIfDue(world(a), new Date(), true));
     expect(err).toBeInstanceOf(SyncError);
-    expect(readSyncState(W).error).toContain("gone.git");
+    expect(readSyncState(W).errors.push).toContain("gone.git");
+  });
+
+  test("the race loser refuses to replay commits outside its own machine dir", () => {
+    const a = machine("laptop");
+    const b = machine("desktop");
+    use(a);
+    const dirA = ensureDataTree(world(a));
+    commitRaw(dirA, { "machines/desktop/forged.json": "{}\n" }, "forge a peer file");
+    const before = git.git(dirA, ["rev-parse", "HEAD"]);
+    use(b);
+    exportNew(world(b));
+    expect(pushIfDue(world(b), new Date(), true)).toBe("pushed");
+    const remote = git.git(origin, ["rev-parse", "sil-data"]);
+
+    use(a);
+    const err = thrown(() => pushIfDue(world(a), new Date(), true));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("machines/desktop/forged.json");
+    expect(git.git(dirA, ["rev-parse", "HEAD"])).toBe(before);
+    expect(git.git(origin, ["rev-parse", "sil-data"])).toBe(remote);
+    expect(readSyncState(W).errors.push).toContain("forged.json");
+  });
+
+  test("the race loser refuses a replay without its own bootstrap record", () => {
+    const a = machine("laptop");
+    const b = machine("desktop");
+    use(a);
+    ensureDataTree(world(a));
+    git.git(a.target, ["config", "--unset", "sil.syncroot"]);
+    use(b);
+    exportNew(world(b));
+    pushIfDue(world(b), new Date(), true);
+    use(a);
+    const err = thrown(() => pushIfDue(world(a), new Date(), true));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("not started by sync on this machine");
+  });
+
+  test("a push rejected once is retried after a refetch; twice is recorded", () => {
+    const a = machine("laptop");
+    use(a);
+    exportNew(world(a));
+    pushIfDue(world(a), new Date(), true);
+    const other = join(tmp, "other");
+    git.git(tmp, ["clone", "-q", "-b", "sil-data", origin, other]);
+    let n = 0;
+    const advance = (): void => {
+      n += 1;
+      git.git(other, ["pull", "-q", "--no-rebase", "--no-edit", "origin", "sil-data"]);
+      commitRaw(other, { [`machines/zz/note-${n}.json`]: "{}\n" }, `advance ${n}`);
+      git.git(other, ["push", "-q", "origin", "HEAD:refs/heads/sil-data"]);
+    };
+
+    appendRecord("usage_events", usage("s-1"));
+    exportNew(world(a));
+    const attempts: number[] = [];
+    const out = pushIfDue(world(a), new Date(), true, {
+      beforePush: (attempt) => {
+        attempts.push(attempt);
+        if (attempt === 1) advance();
+      },
+    });
+    expect(out).toBe("pushed");
+    expect(attempts).toEqual([1, 2]);
+    const advanced = git.git(other, ["rev-parse", "HEAD"]);
+    const mine = git.git(paths.syncDir(W), ["rev-parse", "HEAD"]);
+    expect(git.git(origin, ["rev-parse", "sil-data"])).toBe(mine);
+    expect(git.isAncestor(origin, advanced, "sil-data")).toBe(true);
+    expect(originFiles()).toContain("machines/laptop/events/usage_events/00000001.jsonl");
+    expect(originFiles()).toContain("machines/zz/note-1.json");
+
+    appendRecord("usage_events", usage("s-2"));
+    exportNew(world(a));
+    const err = thrown(() => pushIfDue(world(a), new Date(), true, { beforePush: advance }));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("git push");
+    expect(readSyncState(W).errors.push).toContain("git push");
+    expect(originFiles()).not.toContain("machines/laptop/events/usage_events/00000002.jsonl");
+  });
+
+  test("fetchData: a branch origin never had is fine, one that vanished is an error", () => {
+    const a = machine("laptop");
+    use(a);
+    fetchData(world(a));
+    expect(readSyncState(W).errors.fetch).toBeNull();
+    pushIfDue(world(a), new Date(), true);
+    fetchData(world(a));
+    const fetched = readSyncState(W).last_fetch;
+
+    git.git(origin, ["branch", "-D", "sil-data"]);
+    const err = thrown(() => fetchData(world(a)));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("vanished");
+    expect(readSyncState(W).errors.fetch).toContain("vanished");
+    expect(readSyncState(W).last_fetch).toBe(fetched);
   });
 });
 
@@ -372,7 +622,8 @@ describe("sync state", () => {
       exported: {},
       worldless: {},
       worldless_scanned: {},
-      error: null,
+      quarantined: {},
+      errors: { tree: null, export: null, push: null, fetch: null },
       pull_error: null,
     });
     const s = { ...empty, last_push: "2026-12-08T10:00:00.000Z", exported: { usage_events: 4 } };
@@ -386,6 +637,8 @@ describe("sync state", () => {
     saveDoc("sync_state", W, { ...empty, exported: { usage_events: "four" } });
     expect(thrown(() => readSyncState(W))).toBeInstanceOf(StateReadError);
     saveDoc("sync_state", W, { last_export: null });
+    expect(thrown(() => readSyncState(W))).toBeInstanceOf(StateReadError);
+    saveDoc("sync_state", W, { ...empty, errors: { tree: null, export: 3, push: null, fetch: null } });
     expect(thrown(() => readSyncState(W))).toBeInstanceOf(StateReadError);
   });
 });

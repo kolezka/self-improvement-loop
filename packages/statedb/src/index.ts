@@ -31,6 +31,7 @@ export {
 } from "./status.ts";
 export {
   appendRecord,
+  countQuarantined,
   exportJsonl,
   logStateLineOnce,
   type ReadMode,

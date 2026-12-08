@@ -4,6 +4,7 @@
 import {
   fsx,
   isSyncCurator,
+  syncOn,
   ledgerPath,
   OpenClawRuleDelivery,
   paths,
@@ -20,7 +21,7 @@ import {
   type World,
 } from "@sil/core";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { appendRecord, ensureImported, legacyWorlds, openState, readRecords, type Stream, STREAMS } from "@sil/statedb";
+import { appendRecord, ensureImported, legacyWorlds, openState, readDoc, readRecords, type Stream, STREAMS } from "@sil/statedb";
 import {
   evidenceDirs,
   listReflectionHeads,
@@ -617,6 +618,14 @@ const COMPACT_SLACK_DAYS = 30;
  * samples), oldest dropped first. Today's line bounds, as rows (design D11). */
 export const TRIM_BOUNDS = { hook_runs: 40000, nudge_fires: 5000, payload_samples: 2000 } as const;
 
+type TrimBounds = Record<keyof typeof TRIM_BOUNDS, number>;
+let trimBounds: TrimBounds = TRIM_BOUNDS;
+
+/** Lower the trim bounds in a test; null restores TRIM_BOUNDS. */
+export function setTrimBoundsForTest(bounds: Partial<TrimBounds> | null): void {
+  trimBounds = bounds === null ? TRIM_BOUNDS : { ...TRIM_BOUNDS, ...bounds };
+}
+
 /** Most rows one DELETE removes, so a hook waits on one chunk, never a whole pass. */
 export const TRIM_CHUNK_ROWS = 1000;
 
@@ -639,15 +648,56 @@ function deleteInChunks(db: Database, sql: string, args: SQLQueryBindings[]): nu
   }
 }
 
+interface SyncFloors {
+  /** Highest exported row id per synced world, 0 when none or unreadable. */
+  floors: Record<string, number>;
+  /** Why a synced world's sync state could not be read; all its rows are kept. */
+  errors: Record<string, string>;
+}
+
+/** The export floor of `stream` for each synced world, read from its
+ * `sync_state` doc. An unreadable doc keeps the world at 0 and is reported,
+ * so its rows are never deleted on a guess. */
+function syncFloors(worlds: readonly string[], stream: Stream): SyncFloors {
+  const floors: [string, number][] = [];
+  const errors: [string, string][] = [];
+  for (const world of new Set(worlds)) {
+    let floor = 0;
+    try {
+      const doc = readDoc("sync_state", world, "strict");
+      if (doc !== null) {
+        const exported = doc["exported"];
+        if (exported === null || typeof exported !== "object" || Array.isArray(exported)) throw new Error(`the sync state of world ${JSON.stringify(world)}: exported is not an object`);
+        if (Object.hasOwn(exported, stream)) {
+          const value = (exported as Record<string, unknown>)[stream];
+          if (!Number.isSafeInteger(value) || (value as number) < 0) throw new Error(`the sync state of world ${JSON.stringify(world)}: exported.${stream} is not a row id`);
+          floor = value as number;
+        }
+      }
+    } catch (error) {
+      errors.push([world, reasonOf(error)]);
+    }
+    floors.push([world, floor]);
+  }
+  return { floors: Object.fromEntries(floors), errors: Object.fromEntries(errors) };
+}
+
+// True for a row of a synced world above that world's export floor. The world
+// is the body's, as the exporter reads it. `?N` is a JSON object of floors.
+const unexported = (alias: string, param: string): string => `EXISTS (
+  SELECT 1 FROM json_each(${param}) f
+  WHERE json_type(${alias}.body, '$.world') = 'text' AND f.key = json_extract(${alias}.body, '$.world') AND ${alias}.id > f.value
+)`;
+
 // Rows compaction deletes: hook_run rows, rows with no string ts, and rows
 // past the cutoff that are not the newest of their (world, ref) by ts (ties to
 // the higher id). Scorecards read that newest ts as last_used, so it stays
-// whatever its age.
+// whatever its age. Unexported rows of a synced world are never candidates.
 const COMPACT_CANDIDATES_SQL = `
-SELECT id FROM log_records WHERE stream = 'usage_events' AND (
-  json_extract(body, '$.kind') = 'hook_run'
-  OR ts IS NULL
-  OR (ts < ?1 AND id NOT IN (
+SELECT r.id FROM log_records r WHERE r.stream = 'usage_events' AND NOT ${unexported("r", "?2")} AND (
+  json_extract(r.body, '$.kind') = 'hook_run'
+  OR r.ts IS NULL
+  OR (r.ts < ?1 AND r.id NOT IN (
     SELECT id FROM (
       SELECT id, row_number() OVER (PARTITION BY world, json_extract(body, '$.ref') ORDER BY ts DESC, id DESC) AS rank
       FROM log_records
@@ -655,7 +705,7 @@ SELECT id FROM log_records WHERE stream = 'usage_events' AND (
     ) WHERE rank = 1
   ))
 )
-ORDER BY id`;
+ORDER BY r.id`;
 
 /** Delete usage event rows by id, TRIM_CHUNK_ROWS per BEGIN IMMEDIATE. */
 function deleteUsageIds(db: Database, ids: number[]): number {
@@ -681,16 +731,24 @@ const reasonOf = (error: unknown): string => (error instanceof Error ? error.mes
  * per (world, ref) stays whatever its age: `scorecards` reads it as
  * `last_used`, and that is what the retire proposal runs on.
  *
+ * Rows of a world with sync on that are not yet exported (id above its
+ * `sync_state` exported floor) are kept. When a synced world's sync state
+ * cannot be read, all its rows are kept, the rest compact, and then this
+ * throws StateWriteError naming the world.
+ *
  * A legacy or spill file is imported first, so its rows are compacted too.
  * Deletes commit TRIM_CHUNK_ROWS at a time, so a hook waits on one chunk.
  * Any failure throws StateWriteError starting with the usage log's label.
  * Call this from the worker, inside the worker lock. */
 export function compactUsageEvents(cfg: Config, now: Date = new Date()): number {
   const label = STREAMS.usage_events.label(null);
+  let deleted: number;
+  let syncErrors: Record<string, string>;
   try {
     ensureImported({ store: "usage_events", world: null });
     const keepDays = cfg.promotion.retire_after_days + COMPACT_SLACK_DAYS;
     const cutoff = new Date(now.getTime() - keepDays * 86_400_000).toISOString();
+    const sync = syncFloors(cfg.worlds.filter(syncOn).map((w) => w.name), "usage_events");
     const db = openState();
     // Chosen once, outside the write lock: recomputing the newest per ref in
     // every chunk held the lock for 36 ms a chunk at 60k rows and grew with
@@ -698,11 +756,15 @@ export function compactUsageEvents(cfg: Config, now: Date = new Date()): number 
     // newest of its (world, ref) can only get newer. replaceStream --force
     // deletes and reinserts the rows under new AUTOINCREMENT ids, so a stale
     // candidate id can only miss a row, never hit a replacement.
-    const ids = (db.query(COMPACT_CANDIDATES_SQL).all(cutoff) as { id: number }[]).map((r) => r.id);
-    return deleteUsageIds(db, ids);
+    const ids = (db.query(COMPACT_CANDIDATES_SQL).all(cutoff, JSON.stringify(sync.floors)) as { id: number }[]).map((r) => r.id);
+    deleted = deleteUsageIds(db, ids);
+    syncErrors = sync.errors;
   } catch (error) {
     throw new StateWriteError(`${label} cannot be compacted (${reasonOf(error)})`);
   }
+  const unread = Object.values(syncErrors);
+  if (unread.length > 0) throw new StateWriteError(`${label} kept every row of a world whose sync state cannot be read (${unread.join("; ")}); ${deleted} other rows were compacted`);
+  return deleted;
 }
 
 export interface TrimResult {
@@ -710,35 +772,44 @@ export interface TrimResult {
   nudge_fires: number;
   /** Rows deleted per world that has payload samples, 0 included. */
   payload_samples: Record<string, number>;
+  /** Synced worlds whose sync state could not be read, with the reason; none of their nudge fires were trimmed. */
+  sync_state_errors: Record<string, string>;
 }
 
 // Rows past the newest `bound` of one stream (and one world), oldest first.
-const trimSql = (perWorld: boolean): string => {
-  const where = perWorld ? "stream = ?1 AND world = ?2" : "stream = ?1";
+// With `?4` floors, unexported rows of a synced world are skipped.
+const trimSql = (perWorld: boolean, synced: boolean): string => {
+  const where = (t: string): string => (perWorld ? `${t}stream = ?1 AND ${t}world = ?2` : `${t}stream = ?1`);
   return `
 DELETE FROM log_records WHERE id IN (
-  SELECT id FROM log_records WHERE ${where} AND id NOT IN (
-    SELECT id FROM log_records WHERE ${where} ORDER BY id DESC LIMIT ?3
-  )
-  ORDER BY id LIMIT ${TRIM_CHUNK_ROWS}
+  SELECT r.id FROM log_records r WHERE ${where("r.")} AND r.id NOT IN (
+    SELECT id FROM log_records WHERE ${where("")} ORDER BY id DESC LIMIT ?3
+  )${synced ? ` AND NOT ${unexported("r", "?4")}` : ""}
+  ORDER BY r.id LIMIT ${TRIM_CHUNK_ROWS}
 )`;
 };
 
 /** Keep each hook-written stream inside its TRIM_BOUNDS row count. Like any
  * store access (D4), each trim first imports a legacy or spill file waiting at
- * the old path, so its lines are trimmed with the rows. Any failure throws
- * StateWriteError starting with that stream's label. Call this from the
+ * the old path, so its lines are trimmed with the rows. Nudge fires of a
+ * world in `syncedWorlds` above its exported floor are kept past the bound
+ * until the export catches up; a synced world whose sync state cannot be read
+ * keeps all of them and is listed in `sync_state_errors`. Any other failure
+ * throws StateWriteError starting with that stream's label. Call this from the
  * worker, inside the worker lock, after compaction. */
-export function trimStreams(): TrimResult {
+export function trimStreams(syncedWorlds: readonly string[] = []): TrimResult {
+  let sync: SyncFloors = { floors: {}, errors: {} };
   const trimOne = (stream: "hook_runs" | "nudge_fires" | "payload_samples", world: string | null): number => {
     try {
       ensureImported({ store: stream, world });
-      return deleteInChunks(openState(), trimSql(world !== null), [stream, world, TRIM_BOUNDS[stream]]);
+      if (stream !== "nudge_fires") return deleteInChunks(openState(), trimSql(world !== null, false), [stream, world, trimBounds[stream]]);
+      sync = syncFloors(syncedWorlds, stream);
+      return deleteInChunks(openState(), trimSql(false, true), [stream, null, trimBounds[stream], JSON.stringify(sync.floors)]);
     } catch (error) {
       throw new StateWriteError(`${STREAMS[stream].label(world)} cannot be trimmed (${reasonOf(error)})`);
     }
   };
-  const result: TrimResult = { hook_runs: trimOne("hook_runs", null), nudge_fires: trimOne("nudge_fires", null), payload_samples: {} };
+  const result: TrimResult = { hook_runs: trimOne("hook_runs", null), nudge_fires: trimOne("nudge_fires", null), payload_samples: {}, sync_state_errors: sync.errors };
   let worlds: string[];
   try {
     // Worlds with rows, and worlds whose payload file still waits to be imported.

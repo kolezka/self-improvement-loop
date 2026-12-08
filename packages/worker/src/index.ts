@@ -15,6 +15,7 @@ import {
   QueueEntry as QueueEntrySchema,
   SKIPPED_BELOW_MIN_TOOL_USES,
   StateReadError,
+  syncOn,
   worldForCwd,
   writeHookSnapshot,
   type Config,
@@ -379,8 +380,9 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
         log({ action: "compact_usage_events", result: `failed: ${(e as Error).message}` });
       }
       try {
-        const trimmed = trimStreams();
-        if (trimmed.hook_runs + trimmed.nudge_fires + Object.values(trimmed.payload_samples).reduce((a, b) => a + b, 0) > 0) {
+        const trimmed = trimStreams(config.worlds.filter(syncOn).map((w) => w.name));
+        const deleted = trimmed.hook_runs + trimmed.nudge_fires + Object.values(trimmed.payload_samples).reduce((a, b) => a + b, 0);
+        if (deleted > 0 || Object.keys(trimmed.sync_state_errors).length > 0) {
           log({ action: "trim_streams", result: trimmed });
         }
       } catch (e) {

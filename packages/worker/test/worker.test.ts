@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
-import { closeState, openState, readRecords } from "@sil/statedb";
+import { appendRecord, closeState, openState, readRecords } from "@sil/statedb";
+import { setTrimBoundsForTest } from "@sil/feedback";
 import { entryPath, listQueue, loadEntry, setQueueCleared, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
 import {
@@ -495,7 +496,21 @@ describe("runOnce usage events", () => {
 
     expect((openState().query("SELECT count(*) AS n FROM log_records WHERE stream = 'hook_runs'").get() as { n: number }).n).toBe(40000);
     const trim = workerLines().find((l) => l["action"] === "trim_streams");
-    expect(trim?.["result"]).toEqual({ hook_runs: 2, nudge_fires: 0, payload_samples: {} });
+    expect(trim?.["result"]).toEqual({ hook_runs: 2, nudge_fires: 0, payload_samples: {}, sync_state_errors: {} });
+  });
+
+  test("keeps nudge fires of a synced world that are not exported yet", async () => {
+    prepareEnv();
+    setTrimBoundsForTest({ nudge_fires: 5 });
+    try {
+      for (let i = 0; i < 10; i++) appendRecord("nudge_fires", { ts: new Date().toISOString(), world: "default", pattern: `p${i}` });
+      const config = cfg();
+      config.worlds = [{ ...world(), sync: { enabled: true, machine_id: "desktop", push_interval_minutes: 30, curator: false } }];
+      await runOnce(config, { reflect: false, curriculum: false, chat: goodChat });
+      expect((openState().query("SELECT count(*) AS n FROM log_records WHERE stream = 'nudge_fires'").get() as { n: number }).n).toBe(10);
+    } finally {
+      setTrimBoundsForTest(null);
+    }
   });
 
   test("a compaction that fails is logged and the run goes on", async () => {

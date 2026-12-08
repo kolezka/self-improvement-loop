@@ -1893,7 +1893,9 @@ export function pullDefault(world: World, cfg: Config): PullResult {
         before = pullLedgerAt(world, repo, base);
       } catch (e) {
         if (!(e instanceof ReviewError)) throw e;
-        return still(`cannot reconcile links for the switch from ${ready} to ${branch}: ${e.message}`, to);
+        // No rows to diff is not "every row is gone": the pass below asks only what the new HEAD serves.
+        before = null;
+        note = `could not diff ledgers for the switch from ${ready} to ${branch} (${e.message}); instead removed every link into ${repo} that ${branch} does not serve`;
       }
     }
   } else {

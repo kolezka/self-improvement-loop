@@ -1104,20 +1104,24 @@ describe("a ready-branch switch reconciles links", () => {
     expect(git.readReadyTip(m.follower)).toBe(tip);
   });
 
-  test("an unreadable ledger at the old ready tip is reported and the new branch is not marked ready", () => {
+  test("an unparseable ledger at the remembered tip does not block the switch, and the parse error is noted", () => {
     const { m, config, tip } = renamedWithLedgerChange();
-    g(m.follower, ["update-ref", "-d", git.READY_TIP_REF]);
     g(m.follower, ["checkout", "-q", "main"]);
     write(m.follower, "promotions.json", "{ not json");
-    commitAll(m.follower, ["promotions.json"], "chore: break the ledger");
+    const broken = commitAll(m.follower, ["promotions.json"], "chore: break the ledger");
+    g(m.follower, ["update-ref", git.READY_TIP_REF, broken]);
     g(m.follower, ["checkout", "-q", "-b", "trunk", tip]);
 
     const out = review.pullDefault(m.world, config);
 
-    expect(out.pulled).toBe(false);
-    expect(out.reason).toContain("is unreadable; not reconciling links");
-    expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
-    expect(git.readOriginHead(m.follower)).toBe("main");
-    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBe("trunk");
+    expect(out.reason).toBeNull();
+    expect(out.ready_error).toBeNull();
+    expect(out.note).toContain(`the ledger at ${broken.slice(0, 12)}:promotions.json is unreadable`);
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(lstatSync(otherLink()).isSymbolicLink()).toBe(true);
+    expect(git.readOriginHead(m.follower)).toBe("trunk");
+    expect(git.readOriginHead(m.follower, git.ORIGIN_HEAD_PENDING_REF)).toBeNull();
+    expect(git.readReadyTip(m.follower)).toBe(tip);
   });
 });

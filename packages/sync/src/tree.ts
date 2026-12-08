@@ -1,24 +1,22 @@
 // The sil-data worktree of a world's target: bootstrap, the machine claim,
-// and the fetch, merge and push against origin.
+// and the fetch, merge and push against origin. Every git call goes through
+// run.ts, which keeps the operator's hooks out.
 
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { fsx, isSyncCurator, paths, syncOn, targetRoot, type World } from "@sil/core";
-import { git } from "@sil/curriculum";
+import { ensureIdentity, failure, g, isAncestor, isRepo, refExists, run, type RunResult, SyncError } from "./run.ts";
 import { readSyncState, type SyncStep, writeSyncState } from "./state.ts";
 
-export class SyncError extends Error {
-  override name = "SyncError";
-}
+export { SyncError } from "./run.ts";
 
 export const BRANCH = "sil-data";
 const REMOTE_REF = `refs/remotes/origin/${BRANCH}`;
-// The root commit this machine started sil-data with, in the target's config:
-// the only history sync may replay onto origin after a lost creation race.
+// The root commit this machine started sil-data with, in the target's own
+// (--local) config: the only history sync may replay onto origin after a
+// lost creation race.
 const ROOT_KEY = "sil.syncroot";
-// A remote that has not answered in two minutes is down, not slow.
-const NET_TIMEOUT_MS = 120_000;
 
 /** The world's own machine id; throws SyncError when sync is off or it has none. */
 export function selfId(world: World): string {
@@ -28,71 +26,31 @@ export function selfId(world: World): string {
   return id;
 }
 
-/** `-c` args for every git call that runs in the operator's repo: their hooks
- * and signing key are not ours to trigger from a background worker. */
-export function quiet(world: string): string[] {
-  const empty = join(dirname(paths.syncDir(world)), "sync-hooks-off");
-  mkdirSync(empty, { recursive: true });
-  return ["-c", `core.hooksPath=${empty}`, "-c", "commit.gpgsign=false"];
-}
-
-/** Run a git command that reaches origin: bounded, and never prompting. */
-function net(repo: string, args: string[]): git.GitResult {
-  const started = Date.now();
-  let proc;
-  try {
-    proc = Bun.spawnSync(["git", ...args], {
-      cwd: repo,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: NET_TIMEOUT_MS,
-    });
-  } catch (e) {
-    throw new SyncError(`git ${args.join(" ")} could not start: ${(e as Error).message}`);
-  }
-  const elapsedMs = Date.now() - started;
-  const signal = proc.exitCode === null ? (proc.signalCode ?? null) : null;
-  if (signal !== null) throw new SyncError(git.signalMessage(args, signal, elapsedMs, NET_TIMEOUT_MS));
-  return {
-    code: proc.exitCode,
-    stdout: proc.stdout.toString(),
-    stderr: proc.stderr.toString(),
-    signal,
-    elapsedMs,
-    timedOut: false,
-  };
-}
-
-const failed = (args: string[], res: git.GitResult): SyncError =>
-  new SyncError(`git ${args.join(" ")}: ${(res.stderr || res.stdout).trim() || `exited ${res.code}`}`);
-
 /** Whether origin has the sil-data branch (`git ls-remote`). */
 function remoteHasBranch(target: string): boolean {
   const args = ["ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${BRANCH}`];
-  const res = net(target, args);
+  const res = run(target, args, { network: true });
   if (res.code === 0) return true;
   if (res.code === 2) return false;
-  throw failed(args, res);
+  throw failure(args, res);
 }
 
 function fetchBranch(repo: string): string {
   const args = ["fetch", "-q", "origin", `+refs/heads/${BRANCH}:${REMOTE_REF}`];
-  const res = net(repo, args);
-  if (res.code !== 0) throw failed(args, res);
-  return git.git(repo, ["rev-parse", REMOTE_REF]);
+  const res = run(repo, args, { network: true });
+  if (res.code !== 0) throw failure(args, res);
+  return g(repo, ["rev-parse", REMOTE_REF]);
 }
 
 /** Push HEAD of the data tree to origin's sil-data; a rejection is a non-zero code. */
-function pushBranch(world: string, dir: string): git.GitResult {
-  return net(dir, [...quiet(world), "push", "-q", "origin", `HEAD:refs/heads/${BRANCH}`]);
+function pushBranch(dir: string): RunResult {
+  return run(dir, ["push", "-q", "origin", `HEAD:refs/heads/${BRANCH}`], { network: true });
 }
 
 /** The proposal branches of the world in its target, sorted. */
 function pendingProposals(target: string, world: string): string[] {
   const prefix = `refs/heads/curriculum/${world.toLowerCase()}/`;
-  return git
-    .git(target, ["for-each-ref", "--format=%(refname)", prefix])
+  return g(target, ["for-each-ref", "--format=%(refname)", prefix])
     .split("\n")
     .filter(Boolean)
     .map((ref) => ref.slice("refs/heads/".length))
@@ -132,22 +90,23 @@ function isDataTree(target: string, dir: string): boolean {
   }
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw new SyncError(`${dir} is not a directory; the sync tree is not read through links`);
   if (readdirSync(dir).length === 0) return false;
-  const top = git.git(dir, ["rev-parse", "--show-toplevel"], { check: false });
-  const common = git.git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { check: false });
-  const targetCommon = git.git(target, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  const branch = git.git(dir, ["symbolic-ref", "-q", "HEAD"], { check: false });
+  const top = g(dir, ["rev-parse", "--show-toplevel"], { check: false });
+  const common = g(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { check: false });
+  const targetCommon = g(target, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const branch = g(dir, ["symbolic-ref", "-q", "HEAD"], { check: false });
   if (top === "" || real(top) !== real(dir) || common === "" || real(common) !== real(targetCommon) || branch !== `refs/heads/${BRANCH}`) {
     throw new SyncError(`${dir} exists and is not the ${BRANCH} worktree of ${target}; move it away to let sync create it`);
   }
   return true;
 }
 
-const roots = (repo: string, ref: string): string[] => git.git(repo, ["rev-list", "--max-parents=0", ref]).split("\n").filter(Boolean);
+const roots = (repo: string, ref: string): string[] => g(repo, ["rev-list", "--max-parents=0", ref]).split("\n").filter(Boolean);
 
 /** Whether `ref`'s history is the one this machine started: a single root,
  * recorded under ROOT_KEY when sync created it. */
 function startedHere(repo: string, ref: string): boolean {
-  const recorded = git.git(repo, ["config", "--get", ROOT_KEY], { check: false });
+  // --local: a value inherited from the global or system config is not this repo's record.
+  const recorded = g(repo, ["config", "--local", "--get", ROOT_KEY], { check: false });
   const r = roots(repo, ref);
   return recorded !== "" && r.length === 1 && r[0] === recorded;
 }
@@ -155,28 +114,38 @@ function startedHere(repo: string, ref: string): boolean {
 const notOurs = (what: string): SyncError =>
   new SyncError(`${what} was not started by sync on this machine; move the ${BRANCH} branch away to let sync create it`);
 
-function createDataTree(world: World, target: string, dir: string): void {
-  git.git(target, ["worktree", "prune"]);
+export interface TreeOptions {
+  /** Called right after a new orphan branch is created. A throw there is a crash at that point. For tests. */
+  interrupt?: (point: "branch") => void;
+}
+
+function createDataTree(world: World, target: string, dir: string, opts: TreeOptions): void {
+  g(target, ["worktree", "prune"]);
   const local = `refs/heads/${BRANCH}`;
-  if (git.refExists(target, local)) {
+  if (refExists(target, local)) {
     // Reused only when sync made it: started here, or tracking origin's branch.
-    const tracksOrigin = git.refExists(target, REMOTE_REF) && git.gitRaw(target, ["merge-base", local, REMOTE_REF]).code === 0;
+    const seen = readSyncState(world.name).remote_seen;
+    const tracksOrigin =
+      (refExists(target, REMOTE_REF) && run(target, ["merge-base", local, REMOTE_REF]).code === 0) ||
+      (seen !== null && refExists(target, seen) && isAncestor(target, seen, local));
     if (!startedHere(target, local) && !tracksOrigin) throw notOurs(`the local ${BRANCH} branch of ${target}`);
   } else if (remoteHasBranch(target)) {
     fetchBranch(target);
-    git.git(target, ["branch", "--no-track", BRANCH, REMOTE_REF]);
-    git.git(target, ["config", `branch.${BRANCH}.remote`, "origin"]);
-    git.git(target, ["config", `branch.${BRANCH}.merge`, local]);
+    g(target, ["branch", "--no-track", BRANCH, REMOTE_REF]);
+    g(target, ["config", `branch.${BRANCH}.remote`, "origin"]);
+    g(target, ["config", `branch.${BRANCH}.merge`, local]);
   } else {
     // An empty root commit: a machine that loses the creation race replays
     // everything after it onto the winner's branch (see integrate).
-    const tree = git.git(target, ["hash-object", "-t", "tree", "-w", "/dev/null"]);
-    const sha = git.git(target, [...quiet(world.name), "commit-tree", tree, "-m", `chore(sync): start sil-data on ${selfId(world)}`]);
-    git.git(target, ["branch", "--no-track", BRANCH, sha]);
-    git.git(target, ["config", ROOT_KEY, sha]);
+    const tree = g(target, ["hash-object", "-t", "tree", "-w", "/dev/null"]);
+    const sha = g(target, ["commit-tree", tree, "-m", `chore(sync): start sil-data on ${selfId(world)}`]);
+    // The record first: a crash after the branch exists must not strand it as foreign.
+    g(target, ["config", "--local", ROOT_KEY, sha]);
+    g(target, ["branch", "--no-track", BRANCH, sha]);
+    opts.interrupt?.("branch");
   }
   mkdirSync(dirname(dir), { recursive: true });
-  git.git(target, [...quiet(world.name), "worktree", "add", "-q", dir, BRANCH]);
+  g(target, ["worktree", "add", "-q", dir, BRANCH]);
 }
 
 export interface MachineClaim {
@@ -220,13 +189,13 @@ function writeClaim(world: string, dir: string, self: string, claim: MachineClai
 /** Stage `rels` (paths in the data tree). Returns whether any of them changed. */
 export function stagePaths(dir: string, rels: string[]): boolean {
   // -f: the operator's global excludes must not drop a batch or reflection.
-  git.git(dir, ["add", "-f", "-A", "--", ...rels]);
-  return git.git(dir, ["diff", "--cached", "--name-only", "--", ...rels]) !== "";
+  g(dir, ["add", "-f", "-A", "--", ...rels]);
+  return g(dir, ["diff", "--cached", "--name-only", "--", ...rels]) !== "";
 }
 
 /** Commit only `rels`, whatever else a crashed run left in the index. */
 export function commitStaged(world: string, dir: string, rels: string[], message: string): void {
-  git.git(dir, [...quiet(world), "commit", "-q", "-m", message, "--only", "--", ...rels]);
+  g(dir, ["commit", "-q", "-m", message, "--only", "--", ...rels]);
 }
 
 /** Update the claim's curator flag and pending proposals; true when they changed. */
@@ -256,16 +225,16 @@ export function recorded<T>(world: string, step: SyncStep, fn: () => T): T {
   }
 }
 
-function claimTree(world: World): string {
+function claimTree(world: World, opts: TreeOptions): string {
   const self = selfId(world);
   const target = targetRoot(world);
-  if (!git.isRepo(target)) throw new SyncError(`the target of world ${JSON.stringify(world.name)} (${target}) is not a git repo`);
-  if (git.git(target, ["remote", "get-url", "origin"], { check: false }) === "") {
+  if (!isRepo(target)) throw new SyncError(`the target of world ${JSON.stringify(world.name)} (${target}) is not a git repo`);
+  if (g(target, ["remote", "get-url", "origin"], { check: false }) === "") {
     throw new SyncError(`the target of world ${JSON.stringify(world.name)} (${target}) has no origin remote`);
   }
-  git.ensureIdentity(target);
+  ensureIdentity(target);
   const dir = paths.syncDir(world.name);
-  if (!isDataTree(target, dir)) createDataTree(world, target, dir);
+  if (!isDataTree(target, dir)) createDataTree(world, target, dir, opts);
 
   const host = hostname();
   const claim = readClaim(dir, self);
@@ -295,8 +264,8 @@ function claimTree(world: World): string {
  * Claims `machines/<id>/MACHINE.json` for this host, and throws SyncError when
  * another hostname holds it. The operator's checkout is never switched.
  * Failures are recorded as the `tree` error, which a success clears. */
-export function ensureDataTree(world: World): string {
-  const dir = recorded(world.name, "tree", () => claimTree(world));
+export function ensureDataTree(world: World, opts: TreeOptions = {}): string {
+  const dir = recorded(world.name, "tree", () => claimTree(world, opts));
   const s = readSyncState(world.name);
   if (s.errors.tree !== null) writeSyncState(world.name, { ...s, errors: { ...s.errors, tree: null } });
   return dir;
@@ -307,30 +276,37 @@ export function ensureDataTree(world: World): string {
  * commits past this machine's recorded root are replayed onto origin's
  * branch, and only when they touch nothing outside `machines/<self>/`. */
 function integrate(world: World, dir: string, remote: string): void {
-  if (git.isAncestor(dir, remote, "HEAD")) return;
-  const base = git.gitRaw(dir, ["merge-base", "HEAD", remote]);
+  if (isAncestor(dir, remote, "HEAD")) return;
+  const base = run(dir, ["merge-base", "HEAD", remote]);
   if (base.code === 0) {
-    const res = git.gitRaw(dir, [...quiet(world.name), "merge", "-q", "--no-edit", remote]);
+    const res = run(dir, ["merge", "-q", "--no-edit", remote]);
     if (res.code !== 0) {
-      git.gitRaw(dir, ["merge", "--abort"]);
-      throw new SyncError(`merging origin/${BRANCH} failed: ${(res.stderr || res.stdout).trim()}`);
+      run(dir, ["merge", "--abort"]);
+      throw new SyncError(`merging origin/${BRANCH} failed: ${(res.stderr || res.stdout.toString()).trim()}`);
     }
     return;
   }
-  if (base.code !== 1) throw new SyncError(`git merge-base HEAD ${remote}: ${(base.stderr || base.stdout).trim()}`);
+  if (base.code !== 1) throw new SyncError(`git merge-base HEAD ${remote}: ${(base.stderr || base.stdout.toString()).trim()}`);
   if (!startedHere(dir, "HEAD")) throw notOurs(`the local ${BRANCH} history, unrelated to origin/${BRANCH},`);
   const root = roots(dir, "HEAD")[0]!;
   const own = `machines/${selfId(world)}/`;
-  const touched = git.git(dir, ["log", "--format=", "--name-only", "--no-renames", "-m", `${root}..HEAD`]).split("\n").filter(Boolean);
+  const touched = g(dir, ["log", "--format=", "--name-only", "--no-renames", "-m", `${root}..HEAD`]).split("\n").filter(Boolean);
   const outside = [...new Set(touched.filter((p) => !p.startsWith(own)))].sort();
   if (outside.length > 0) {
     throw new SyncError(`the local ${BRANCH} history changes paths outside ${own} (${outside.join(", ")}); not replaying it onto origin/${BRANCH}`);
   }
-  const res = git.gitRaw(dir, [...quiet(world.name), "rebase", "-q", "--onto", remote, root]);
+  const res = run(dir, ["rebase", "-q", "--onto", remote, root]);
   if (res.code !== 0) {
-    git.gitRaw(dir, ["rebase", "--abort"]);
-    throw new SyncError(`rebasing onto origin/${BRANCH} failed: ${(res.stderr || res.stdout).trim()}`);
+    run(dir, ["rebase", "--abort"]);
+    throw new SyncError(`rebasing onto origin/${BRANCH} failed: ${(res.stderr || res.stdout.toString()).trim()}`);
   }
+}
+
+/** Record that origin had sil-data at `sha`. Kept in the sync state, not in a
+ * ref, so a pruning fetch cannot erase it. */
+function markSeen(world: string, sha: string): void {
+  const s = readSyncState(world);
+  if (s.remote_seen !== sha) writeSyncState(world, { ...s, remote_seen: sha });
 }
 
 /** Fetch origin's sil-data and integrate it. The remote head, or null when
@@ -338,13 +314,15 @@ function integrate(world: World, dir: string, remote: string): void {
  * gone from origin now throws SyncError. */
 function fetchAndIntegrate(world: World, dir: string): string | null {
   if (!remoteHasBranch(targetRoot(world))) {
-    if (git.refExists(dir, REMOTE_REF)) {
-      throw new SyncError(`origin's ${BRANCH} branch vanished: it was fetched or pushed before, and origin no longer has it`);
+    const seen = readSyncState(world.name).remote_seen;
+    if (seen !== null) {
+      throw new SyncError(`origin's ${BRANCH} branch vanished: it was seen at ${seen}, and origin no longer has it; not recreating it`);
     }
     return null;
   }
   const remote = fetchBranch(dir);
   integrate(world, dir, remote);
+  markSeen(world.name, remote);
   return remote;
 }
 
@@ -374,23 +352,27 @@ export function pushIfDue(world: World, now: Date, force = false, opts: PushOpti
     const dir = ensureDataTree(world);
     const remote = fetchAndIntegrate(world, dir);
     const stamp = now.toISOString();
-    if (remote !== null && git.git(dir, ["rev-parse", "HEAD"]) === remote) {
+    if (remote !== null && g(dir, ["rev-parse", "HEAD"]) === remote) {
       const s = readSyncState(world.name);
       writeSyncState(world.name, { ...s, last_fetch: stamp, errors: { ...s.errors, push: null } });
       return "nothing";
     }
     opts.beforePush?.(1);
-    let res = pushBranch(world.name, dir);
+    let res = pushBranch(dir);
     if (res.code !== 0) {
       fetchAndIntegrate(world, dir);
       opts.beforePush?.(2);
-      res = pushBranch(world.name, dir);
-      if (res.code !== 0) throw new SyncError(`git push origin HEAD:refs/heads/${BRANCH}: ${(res.stderr || res.stdout).trim() || `exited ${res.code}`}`);
+      res = pushBranch(dir);
+      if (res.code !== 0) throw new SyncError(`git push origin HEAD:refs/heads/${BRANCH}: ${(res.stderr || res.stdout.toString()).trim() || `exited ${res.code}`}`);
     }
-    // Marks the branch as seen on origin, so a later disappearance is an error.
-    git.git(dir, ["update-ref", REMOTE_REF, "HEAD"]);
     const s = readSyncState(world.name);
-    writeSyncState(world.name, { ...s, last_push: stamp, last_fetch: stamp, errors: { ...s.errors, push: null } });
+    writeSyncState(world.name, {
+      ...s,
+      last_push: stamp,
+      last_fetch: stamp,
+      remote_seen: g(dir, ["rev-parse", "HEAD"]),
+      errors: { ...s.errors, push: null },
+    });
     return "pushed";
   });
 }

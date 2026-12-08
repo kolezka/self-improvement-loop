@@ -2,7 +2,7 @@
 // origin and two simulated machines (each its own state dir, data dir and clone).
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { paths, StateReadError, World } from "@sil/core";
@@ -178,6 +178,22 @@ describe("ensureDataTree", () => {
     expect(err?.message).toContain("not started by sync on this machine");
     expect(readSyncState(W).errors.tree).toContain("not started by sync on this machine");
     expect(existsSync(paths.syncDir(W))).toBe(false);
+  });
+
+  test("a bootstrap interrupted right after creating the branch resumes on the next run", () => {
+    const a = machine("laptop");
+    use(a);
+    const err = thrown(() =>
+      ensureDataTree(world(a), {
+        interrupt: (point) => {
+          if (point === "branch") throw new Error("interrupted at branch");
+        },
+      }),
+    );
+    expect(err?.message).toBe("interrupted at branch");
+    expect(git.refExists(a.target, "refs/heads/sil-data")).toBe(true);
+    const dir = ensureDataTree(world(a));
+    expect(headFiles(dir)).toEqual(["machines/laptop/MACHINE.json"]);
   });
 
   test("a claimed machine_id with another hostname throws SyncError", () => {
@@ -367,6 +383,57 @@ describe("exportNew", () => {
     expect(err?.message).toContain("symlink");
   });
 
+  test("a reflection whose parse throws is skipped and counted, and an invalid leftover copy is removed", () => {
+    const a = machine("laptop");
+    use(a);
+    ensureDataTree(world(a));
+    const rdir = paths.reflectionsDir(W);
+    mkdirSync(rdir, { recursive: true });
+    const badId = (w: string): string => `---\nid:\n  toString: 1\nworld: ${w}\ncreated: 2026-12-01\n---\nPattern: some-pattern\n`;
+    writeFileSync(join(rdir, "foreign-bad-id.md"), badId("other"));
+    writeFileSync(join(rdir, "own-bad-id.md"), badId(W));
+    const broken = "---\nid: broken\nworld: default\nPattern: some-pattern\n";
+    writeFileSync(join(rdir, "broken.md"), broken);
+    const leftover = join(paths.syncDir(W), "machines", "laptop", "reflections", "broken.md");
+    mkdirSync(join(leftover, ".."), { recursive: true });
+    writeFileSync(leftover, broken);
+
+    const out = exportNew(world(a));
+    expect(out.reflections).toBe(0);
+    expect(out.reflections_skipped).toBe(3);
+    expect(existsSync(leftover)).toBe(false);
+    const dir = paths.syncDir(W);
+    expect(headFiles(dir).filter((f) => f.includes("/reflections/"))).toEqual([]);
+    expect(git.git(dir, ["status", "--porcelain"])).toBe("");
+  });
+
+  test("operator git hooks never run from sync", () => {
+    const a = machine("laptop");
+    use(a);
+    appendRecord("usage_events", usage("s-1"));
+    exportNew(world(a));
+    const dir = paths.syncDir(W);
+    const hooks = join(tmp, "operator-hooks");
+    const marker = join(tmp, "hook-ran");
+    mkdirSync(hooks);
+    for (const name of ["post-checkout", "pre-commit", "post-commit", "pre-push", "post-merge", "reference-transaction"]) {
+      writeFileSync(join(hooks, name), `#!/bin/sh\necho ${name} >> "${marker}"\nexit 1\n`);
+      chmodSync(join(hooks, name), 0o755);
+    }
+    appendFileSync(process.env["GIT_CONFIG_GLOBAL"]!, `[core]\n\thooksPath = ${hooks}\n`);
+    // The receiving side of a file-path origin runs the remote's own hooks; those are the server's, not the operator's.
+    mkdirSync(join(tmp, "origin-hooks"));
+    git.git(origin, ["config", "--local", "core.hooksPath", join(tmp, "origin-hooks")]);
+    // A committed batch changed on disk: recovery checks it out from HEAD.
+    appendFileSync(join(dir, "machines/laptop/events/usage_events/00000001.jsonl"), "garbage\n");
+    appendRecord("usage_events", usage("s-2"));
+    exportNew(world(a));
+    pushIfDue(world(a), new Date(), true);
+    fetchData(world(a));
+    expect(existsSync(marker) ? readFileSync(marker, "utf8") : "").toBe("");
+    expect(git.git(dir, ["status", "--porcelain"])).toBe("");
+  });
+
   test("an inconsistent batch history fails the export with SyncError", () => {
     const a = machine("laptop");
     use(a);
@@ -400,6 +467,27 @@ describe("exportNew", () => {
     expect(err?.message).toContain("000000002.jsonl");
 
     commitRaw(dir, { [`${ev}/000000002.jsonl`]: null }, "clean");
+
+    // A committed symlink whose target reads as a valid batch is still not a batch.
+    const next = join(tmp, "next.jsonl");
+    writeFileSync(next, one.replace(/"row":(\d+)/, (_m, n) => `"row":${Number(n) + 5}`));
+    symlinkSync(next, join(dir, ev, "00000002.jsonl"));
+    git.git(dir, ["add", "--", `${ev}/00000002.jsonl`]);
+    git.git(dir, ["commit", "-q", "-m", "link"]);
+    err = thrown(() => exportNew(world(a)));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("00000002.jsonl");
+    git.git(dir, ["rm", "-q", "--", `${ev}/00000002.jsonl`]);
+    git.git(dir, ["commit", "-q", "-m", "unlink"]);
+
+    // An executable batch is not a plain blob either.
+    commitRaw(dir, { [`${ev}/00000002.jsonl`]: readFileSync(next, "utf8") }, "exec");
+    git.git(dir, ["update-index", "--chmod=+x", "--", `${ev}/00000002.jsonl`]);
+    git.git(dir, ["commit", "-q", "-m", "chmod"]);
+    err = thrown(() => exportNew(world(a)));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("00000002.jsonl");
+    commitRaw(dir, { [`${ev}/00000002.jsonl`]: null }, "drop exec");
     appendRecord("usage_events", usage("s-2"));
     expect(exportNew(world(a)).rows["usage_events"]).toBe(1);
     expect(readSyncState(W).errors.export).toBeNull();
@@ -540,7 +628,10 @@ describe("pushIfDue and fetchData", () => {
     const b = machine("desktop");
     use(a);
     ensureDataTree(world(a));
+    const root = git.git(a.target, ["config", "--local", "--get", "sil.syncroot"]);
     git.git(a.target, ["config", "--unset", "sil.syncroot"]);
+    // The same value in the global config is not this repo's bootstrap record.
+    appendFileSync(process.env["GIT_CONFIG_GLOBAL"]!, `[sil]\n\tsyncroot = ${root}\n`);
     use(b);
     exportNew(world(b));
     pushIfDue(world(b), new Date(), true);
@@ -567,6 +658,7 @@ describe("pushIfDue and fetchData", () => {
 
     appendRecord("usage_events", usage("s-1"));
     exportNew(world(a));
+    const local = git.git(paths.syncDir(W), ["rev-parse", "HEAD"]);
     const attempts: number[] = [];
     const out = pushIfDue(world(a), new Date(), true, {
       beforePush: (attempt) => {
@@ -580,6 +672,7 @@ describe("pushIfDue and fetchData", () => {
     const mine = git.git(paths.syncDir(W), ["rev-parse", "HEAD"]);
     expect(git.git(origin, ["rev-parse", "sil-data"])).toBe(mine);
     expect(git.isAncestor(origin, advanced, "sil-data")).toBe(true);
+    expect(git.isAncestor(origin, local, "sil-data")).toBe(true);
     expect(originFiles()).toContain("machines/laptop/events/usage_events/00000001.jsonl");
     expect(originFiles()).toContain("machines/zz/note-1.json");
 
@@ -607,6 +700,15 @@ describe("pushIfDue and fetchData", () => {
     expect(err?.message).toContain("vanished");
     expect(readSyncState(W).errors.fetch).toContain("vanished");
     expect(readSyncState(W).last_fetch).toBe(fetched);
+
+    // A pruning fetch drops the remote-tracking ref; the branch still counts as seen.
+    git.git(a.target, ["fetch", "-q", "--prune", "origin"]);
+    expect(git.refExists(a.target, "refs/remotes/origin/sil-data")).toBe(false);
+    expect(thrown(() => fetchData(world(a)))?.message).toContain("vanished");
+    const pushErr = thrown(() => pushIfDue(world(a), new Date(), true));
+    expect(pushErr).toBeInstanceOf(SyncError);
+    expect(readSyncState(W).errors.push).toContain("vanished");
+    expect(git.git(origin, ["branch", "--list", "sil-data"])).toBe("");
   });
 });
 
@@ -623,6 +725,7 @@ describe("sync state", () => {
       worldless: {},
       worldless_scanned: {},
       quarantined: {},
+      remote_seen: null,
       errors: { tree: null, export: null, push: null, fetch: null },
       pull_error: null,
     });

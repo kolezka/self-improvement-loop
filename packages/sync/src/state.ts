@@ -17,6 +17,8 @@ export interface SyncState {
   worldless_scanned: Record<string, number>;
   /** Quarantined lines per stream at the last export: they never became rows, so they are not exported. */
   quarantined: Record<string, number>;
+  /** The origin sil-data head this machine last fetched or pushed; once set, a missing branch on origin is an error. */
+  remote_seen: string | null;
   /** The last failure of each step, cleared only by that step's own success. */
   errors: SyncErrors;
   pull_error: string | null;
@@ -26,7 +28,7 @@ export type SyncStep = "tree" | "export" | "push" | "fetch";
 export type SyncErrors = Record<SyncStep, string | null>;
 
 const STEPS: readonly SyncStep[] = ["tree", "export", "push", "fetch"];
-const TEXT_KEYS = ["last_export", "last_push", "last_fetch", "last_pull", "pull_error"] as const;
+const TEXT_KEYS = ["last_export", "last_push", "last_fetch", "last_pull", "remote_seen", "pull_error"] as const;
 const COUNT_KEYS = ["exported", "worldless", "worldless_scanned", "quarantined"] as const;
 
 export function emptySyncState(): SyncState {
@@ -39,6 +41,7 @@ export function emptySyncState(): SyncState {
     worldless: {},
     worldless_scanned: {},
     quarantined: {},
+    remote_seen: null,
     errors: { tree: null, export: null, push: null, fetch: null },
     pull_error: null,
   };

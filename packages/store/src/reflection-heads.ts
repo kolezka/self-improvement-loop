@@ -4,11 +4,10 @@
 // costs speed.
 
 import { statSync } from "node:fs";
-import { relative } from "node:path";
 import { fsx, paths, Reflection, StateReadError, type Reflection as ReflectionT } from "@sil/core";
 import { logStateLineOnce, reasonOf, readReflectionIndex, type ReflectionIndexRow, type ReflectionIndexUpsert, updateReflectionIndex, worldKey } from "@sil/statedb";
 import { loadAliases } from "./aliases.ts";
-import { type ExtraDir, extraDirMachine, extraDirPath, qualifyReflection, readReflectionStrict, reflectionFromText, sortNewestFirst, walkMarkdown } from "./reflections.ts";
+import { dirEntry, type ExtraDir, logSkippedPeers, qualifyReflection, readReflectionInto, readReflectionStrict, reflectionFromText, sortNewestFirst, walkEntry } from "./reflections.ts";
 
 /** A reflection without its body and lesson, plus the file's mtime from the same stat. */
 export type ReflectionHead = Omit<ReflectionT, "body" | "lesson"> & { mtime_ms: number };
@@ -90,20 +89,23 @@ function headsPass(world: string, extraDirs: ExtraDir[], mode: Mode): Reflection
   const seen = new Set<string>();
   const strictWalk = mode === "strict";
   for (const entry of [paths.reflectionsDir(world), ...extraDirs]) {
-    const d = extraDirPath(entry);
-    const machine = extraDirMachine(entry);
-    const label = (p: string): string => {
-      const rel = relative(d, p);
-      return rel === "" ? `the reflections dir of world ${JSON.stringify(world)}` : rel;
-    };
-    for (const { path: p, real } of walkMarkdown(d, seen, strictWalk ? { unreadable, label } : undefined)) {
-      if (relative(d, p).startsWith("..")) continue;
+    const e = dirEntry(world, entry);
+    const peer = e.machine !== null;
+    for (const { path: p, real } of walkEntry(e, seen, unreadable, strictWalk)) {
       let st;
       try {
         st = statSync(real);
       } catch (err) {
-        // Gone since the listing: moved on. Anything else is named when strict.
-        if (strictWalk && fsx.errnoCode(err) !== "ENOENT") unreadable.push(label(p));
+        // Gone since the listing: moved on. Anything else is named when strict, or for a peer.
+        if ((strictWalk || peer) && fsx.errnoCode(err) !== "ENOENT") unreadable.push(e.label(p));
+        continue;
+      }
+      if (peer) {
+        // Peer evidence never enters the local index: read strictly, qualified, not stored.
+        const r = readReflectionInto(p, world, e.label(p), unreadable);
+        if (!r) continue;
+        const { body: _body, lesson: _lesson, ...head } = r;
+        heads.push(qualifyReflection({ ...head, mtime_ms: st.mtimeMs }, e.machine));
         continue;
       }
       const row = rows?.get(real);
@@ -113,15 +115,14 @@ function headsPass(world: string, extraDirs: ExtraDir[], mode: Mode): Reflection
         // stored under another walked path is stale.
         if (stored && stored.path === p) {
           kept.add(real);
-          heads.push(qualifyReflection({ ...stored, mtime_ms: st.mtimeMs }, machine));
+          heads.push({ ...stored, mtime_ms: st.mtimeMs });
           continue;
         }
       }
-      const { r, store } = parseChanged(p, world, label(p), mode, st.mtimeMs, unreadable);
+      const { r, store } = parseChanged(p, world, e.label(p), mode, st.mtimeMs, unreadable);
       if (!r) continue;
       const { body: _body, lesson: _lesson, ...head } = r;
-      // The index keeps the file's own head; a peer's is qualified on the way out only.
-      heads.push(qualifyReflection({ ...head, mtime_ms: st.mtimeMs }, machine));
+      heads.push({ ...head, mtime_ms: st.mtimeMs });
       if (!store) continue;
       kept.add(real);
       upserts.push({
@@ -148,6 +149,8 @@ function headsPass(world: string, extraDirs: ExtraDir[], mode: Mode): Reflection
       logIndexUnused(world, error);
     }
   }
+  // Tolerant: only a peer's problems were collected, and they are reported, not thrown.
+  if (mode === "tolerant") logSkippedPeers(world, unreadable);
   const out = heads.filter((h) => h.world === world);
   sortNewestFirst(out);
   return { heads: out, unreadable };
@@ -197,11 +200,11 @@ export function reflectedSessions(world: string, extraDirs: ExtraDir[] = []): Ma
 }
 
 export function patternCounts(world: string, extraDirs: ExtraDir[] = []): Record<string, number> {
-  const counts: Record<string, number> = {};
+  const counts = new Map<string, number>();
   const aliases = loadAliases(world);
   for (const r of listReflectionHeads(world, extraDirs)) {
-    const p = aliases[r.pattern] ?? r.pattern;
-    counts[p] = (counts[p] ?? 0) + 1;
+    const p = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
+    counts.set(p, (counts.get(p) ?? 0) + 1);
   }
-  return counts;
+  return Object.fromEntries(counts);
 }

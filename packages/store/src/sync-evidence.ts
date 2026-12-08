@@ -2,7 +2,7 @@
 // the local store or its quarantine; a malformed peer line is reported to the
 // caller, which owns where it is recorded.
 
-import { type Dirent, readdirSync } from "node:fs";
+import { type Dirent, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fsx, isSyncCurator, paths, StateReadError, type World } from "@sil/core";
 import type { Stream } from "@sil/statedb";
@@ -29,10 +29,27 @@ function listDir(dir: string, label: string, keep: (e: Dirent) => boolean): stri
 }
 
 /** Every peer machine id under the world's sync tree except `self`, sorted.
- * Peers write this tree, so a symlink in it is never followed. */
+ * A symlinked machine entry is listed so its reader reports it; peers write
+ * this tree, so no reader follows a symlink in it. */
 function peerMachines(world: string, self: string): string[] {
   const dir = join(paths.syncDir(world), "machines");
-  return listDir(dir, `the sync machines dir of world ${JSON.stringify(world)}`, (e) => e.isDirectory() && e.name !== self);
+  return listDir(dir, `the sync machines dir of world ${JSON.stringify(world)}`, (e) => (e.isDirectory() || e.isSymbolicLink()) && e.name !== self);
+}
+
+/** The first of `rels` under `machineDir` that is a symlink, as named in `bad`
+ * ("." for the machine dir itself), or null. A missing one ends the check. */
+function firstLink(machineDir: string, rels: string[], label: string): string | null {
+  for (const rel of rels) {
+    let isLink: boolean;
+    try {
+      isLink = lstatSync(join(machineDir, rel)).isSymbolicLink();
+    } catch (err) {
+      if (fsx.errnoCode(err) === "ENOENT") return null;
+      throw new StateReadError(`${label} cannot be read (${fsx.errnoCode(err)})`);
+    }
+    if (isLink) return rel === "" ? "." : rel;
+  }
+  return null;
 }
 
 export function peerReflectionDirs(world: string, self: string): { dir: string; machine: string }[] {
@@ -51,6 +68,7 @@ export function evidenceDirs(world: World, extra: ExtraDir[] = []): ExtraDir[] {
 
 export interface PeerEvents {
   records: Record<string, unknown>[];
+  /** `file` is relative to the machine dir; `line` 0 means the path itself (a symlink or not a file). */
   bad: { machine: string; file: string; line: number }[];
 }
 
@@ -62,23 +80,42 @@ function srcRow(v: unknown, machine: string): number | null {
   return src["row"] as number;
 }
 
-/** Every peer's records of `stream` in `world`, machine then batch order.
- * Rows are deduplicated on their `_src`, session ids are qualified by the
- * machine and `_src` is removed. A line that is not a JSON object, or whose
- * `_src` does not name its own machine and a row, is reported in `bad`; strict
- * mode throws on any. A dir or batch that cannot be read throws in both modes. */
+/** Every peer's records of `stream` (one of SYNC_STREAMS) in `world`,
+ * machine then batch order. A line of another world is skipped. A line that is
+ * not a JSON object, has no string world, or whose `_src` does not name its own
+ * machine and a row, is reported in `bad`, as is a symlink or a non-file batch
+ * on the peer's path; strict mode throws on any. Rows are deduplicated on
+ * `_src`, session ids are qualified by the machine and `_src` is removed. A dir
+ * or batch that cannot be read throws in both modes. */
 export function readPeerEvents(world: string, stream: Stream, self: string, mode: "strict" | "tolerant"): PeerEvents {
+  if (!SYNC_STREAMS.includes(stream)) throw new Error(`${stream} is not a synced stream`);
   const records: Record<string, unknown>[] = [];
   const bad: PeerEvents["bad"] = [];
   const seen = new Set<string>();
   for (const machine of peerMachines(world, self)) {
-    const dir = join(paths.syncDir(world), "machines", machine, "events", stream);
+    const machineDir = join(paths.syncDir(world), "machines", machine);
+    const dir = join(machineDir, "events", stream);
     const label = `the ${stream} batches of machine ${JSON.stringify(machine)} in world ${JSON.stringify(world)}`;
-    const batches = listDir(dir, label, (e) => e.isFile() && BATCH_RE.test(e.name));
+    const link = firstLink(machineDir, ["", "events", `events/${stream}`], label);
+    if (link !== null) {
+      bad.push({ machine, file: link, line: 0 });
+      continue;
+    }
+    const batches = listDir(dir, label, (e) => BATCH_RE.test(e.name));
     // Zero padding sorts by name until a counter outgrows it.
     batches.sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
     for (const name of batches) {
       const file = `events/${stream}/${name}`;
+      let isFile: boolean;
+      try {
+        isFile = lstatSync(join(dir, name)).isFile();
+      } catch (err) {
+        throw new StateReadError(`peer batch ${file} of machine ${JSON.stringify(machine)} in world ${JSON.stringify(world)} cannot be read (${fsx.errnoCode(err)})`);
+      }
+      if (!isFile) {
+        bad.push({ machine, file, line: 0 });
+        continue;
+      }
       let text: string;
       try {
         text = fsx.readText(join(dir, name));
@@ -94,13 +131,22 @@ export function readPeerEvents(world: string, stream: Stream, self: string, mode
         } catch {
           v = null;
         }
-        const row = v !== null && typeof v === "object" && !Array.isArray(v) ? srcRow((v as Record<string, unknown>)["_src"], machine) : null;
+        if (v === null || typeof v !== "object" || Array.isArray(v)) {
+          bad.push({ machine, file, line: i + 1 });
+          continue;
+        }
+        const { _src: src, ...rec } = v as Record<string, unknown>;
+        // Export writes only rows with a world, so a line without one is malformed.
+        if (typeof rec["world"] !== "string") {
+          bad.push({ machine, file, line: i + 1 });
+          continue;
+        }
+        if (rec["world"] !== world) continue;
+        const row = srcRow(src, machine);
         if (row === null) {
           bad.push({ machine, file, line: i + 1 });
           continue;
         }
-        const { _src: _drop, ...rec } = v as Record<string, unknown>;
-        if (rec["world"] !== world) continue;
         const key = `${machine}\0${row}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -110,8 +156,8 @@ export function readPeerEvents(world: string, stream: Stream, self: string, mode
     }
   }
   if (mode === "strict" && bad.length > 0) {
-    const where = bad.map((b) => `${b.machine} ${b.file} line ${b.line}`).join(", ");
-    throw new StateReadError(`peer ${stream} of world ${JSON.stringify(world)} has ${bad.length} malformed ${bad.length === 1 ? "line" : "lines"}: ${where}`);
+    const where = bad.map((b) => (b.line === 0 ? `${b.machine} ${b.file}` : `${b.machine} ${b.file} line ${b.line}`)).join(", ");
+    throw new StateReadError(`peer ${stream} of world ${JSON.stringify(world)} has ${bad.length} malformed ${bad.length === 1 ? "entry" : "entries"}: ${where}`);
   }
   return { records, bad };
 }

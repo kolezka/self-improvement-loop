@@ -2,11 +2,11 @@
 // read in place and never enters the local store or its quarantine.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paths, StateReadError, World } from "@sil/core";
-import { closeState, readRecords } from "@sil/statedb";
+import { closeState, readRecords, readReflectionIndex } from "@sil/statedb";
 import {
   evidenceDirs,
   listReflectionHeads,
@@ -71,6 +71,18 @@ function batch(machine: string, stream: string, seq: number, lines: string[], wo
   return p;
 }
 
+function peerFile(machine: string, name: string, text: string): string {
+  const dir = join(machineDir(machine), "reflections");
+  mkdirSync(dir, { recursive: true });
+  const p = join(dir, name);
+  writeFileSync(p, text);
+  return p;
+}
+
+const stateLog = (): string => (existsSync(paths.logFile("state")) ? readFileSync(paths.logFile("state"), "utf8") : "");
+
+const VALID = (id: string, world = W): string => `---\nid: ${id}\nworld: ${world}\ncreated: 2026-12-01\n---\nPattern: shared-pattern\n`;
+
 const line = (machine: string, row: number, body: Record<string, unknown>): string => JSON.stringify({ ...body, _src: { machine, row } });
 
 const worldWith = (sync: Record<string, unknown> | undefined): World => World.parse({ name: W, remote: "push", ...(sync ? { sync } : {}) });
@@ -128,6 +140,86 @@ describe("peer reflections", () => {
     expect(peerReflectionDirs(W, "desktop")).toEqual([]);
   });
 
+  test("a combined heads scan indexes local reflections only", () => {
+    const local = writeReflection(W, { id: "r-1" }, "Pattern: shared-pattern\n");
+    peerReflection("laptop", "r-1", "s-1");
+    peerFile("laptop", "r-other.md", VALID("r-other", "other"));
+    const extra = peerReflectionDirs(W, "desktop");
+    for (let pass = 0; pass < 2; pass++) {
+      expect(listReflectionHeads(W, extra).map((h) => h.id).sort()).toEqual(["laptop/r-1", "r-1"]);
+      listReflectionHeadsStrict(W, extra);
+    }
+    expect(readReflectionIndex(W).map((r) => r.path)).toEqual([realpathSync(local)]);
+  });
+
+  test("a peer .md symlink pointing outside the sync tree is refused", () => {
+    const outside = join(tmp, "outside.md");
+    writeFileSync(outside, VALID("x"));
+    mkdirSync(join(machineDir("laptop"), "reflections"), { recursive: true });
+    symlinkSync(outside, join(machineDir("laptop"), "reflections", "x.md"));
+    peerReflection("laptop", "r-1", "s-1");
+    const extra = peerReflectionDirs(W, "desktop");
+    expect(listReflections(W, extra).map((r) => r.id)).toEqual(["laptop/r-1"]);
+    expect(listReflectionHeads(W, extra).map((r) => r.id)).toEqual(["laptop/r-1"]);
+    expect(stateLog()).toContain("laptop/x.md");
+    for (const strict of [() => listReflectionsStrict(W, extra), () => listReflectionHeadsStrict(W, extra)]) {
+      expect(thrown(strict)?.message).toContain("laptop/x.md");
+    }
+  });
+
+  test("a symlinked peer machine or reflections dir is refused", () => {
+    const outside = join(tmp, "outside-dir");
+    mkdirSync(join(outside, "reflections"), { recursive: true });
+    writeFileSync(join(outside, "reflections", "x.md"), VALID("x"));
+    mkdirSync(join(paths.syncDir(W), "machines"), { recursive: true });
+    symlinkSync(outside, machineDir("ghost"));
+    mkdirSync(machineDir("laptop"), { recursive: true });
+    symlinkSync(join(outside, "reflections"), join(machineDir("laptop"), "reflections"));
+    const extra = peerReflectionDirs(W, "desktop");
+    expect(extra.map((d) => d.machine)).toEqual(["ghost", "laptop"]);
+    expect(listReflections(W, extra)).toEqual([]);
+    expect(listReflectionHeads(W, extra)).toEqual([]);
+    expect(stateLog()).toContain("ghost");
+    const err = thrown(() => listReflectionsStrict(W, extra));
+    expect(err?.message).toContain("ghost");
+    expect(err?.message).toContain("laptop");
+    expect(thrown(() => listReflectionHeadsStrict(W, extra))?.message).toContain("ghost");
+  });
+
+  test("a peer reflection with an unclosed header is never reinterpreted", () => {
+    peerFile("laptop", "r-9.md", "---\nid: r-9\nworld: other\nPattern: shared-pattern\n");
+    peerReflection("laptop", "r-1", "s-1");
+    const extra = peerReflectionDirs(W, "desktop");
+    expect(listReflections(W, extra).map((r) => r.id)).toEqual(["laptop/r-1"]);
+    expect(listReflectionHeads(W, extra).map((r) => r.id)).toEqual(["laptop/r-1"]);
+    expect(stateLog()).toContain("laptop/r-9.md");
+    for (const strict of [() => listReflectionsStrict(W, extra), () => listReflectionHeadsStrict(W, extra)]) {
+      expect(thrown(strict)?.message).toContain("laptop/r-9.md");
+    }
+  });
+
+  test("an unreadable peer reflections dir is surfaced, not read as empty", () => {
+    peerReflection("laptop", "r-1", "s-1");
+    const dir = join(machineDir("laptop"), "reflections");
+    chmodSync(dir, 0o000);
+    locked.push(dir);
+    const extra = peerReflectionDirs(W, "desktop");
+    expect(listReflections(W, extra)).toEqual([]);
+    expect(listReflectionHeads(W, extra)).toEqual([]);
+    expect(stateLog()).toContain("machine \"laptop\"");
+    for (const strict of [() => listReflectionsStrict(W, extra), () => listReflectionHeadsStrict(W, extra)]) {
+      const err = thrown(strict);
+      expect(err).toBeInstanceOf(StateReadError);
+      expect(err!.message).toContain("machine \"laptop\"");
+    }
+  });
+
+  test("a pattern named like an Object.prototype member counts once", () => {
+    writeReflection(W, {}, "Pattern: constructor\n");
+    writeReflection(W, {}, "Pattern: to-string\n");
+    expect(patternCounts(W)).toEqual({ constructor: 1, "to-string": 1 });
+  });
+
   test("an unreadable sync dir throws", () => {
     peerReflection("laptop", "r-1", "s-1");
     const machines = join(paths.syncDir(W), "machines");
@@ -180,10 +272,26 @@ describe("readPeerEvents", () => {
     expect(records.map((r) => r["session_id"])).toEqual(["laptop/s-1", "laptop/s-2", "laptop/s-3"]);
   });
 
-  test("records of another world are skipped", () => {
-    batch("laptop", "usage_events", 1, [usage("laptop", 1), usage("laptop", 2, { world: "other" }), line("laptop", 3, { session_id: "s-3" })]);
-    const { records } = readPeerEvents(W, "usage_events", "desktop", "strict");
+  test("records of another world are skipped before their _src is checked", () => {
+    batch("laptop", "usage_events", 1, [usage("laptop", 1), usage("laptop", 2, { world: "other" }), JSON.stringify({ world: "other", session_id: "s-3" }), line("server", 4, { world: "other" })]);
+    expect(readPeerEvents(W, "usage_events", "desktop", "strict")).toEqual({ records: [{ world: W, session_id: "laptop/s-1", artifact: "skill:x" }], bad: [] });
+  });
+
+  test("a line without a string world is bad, since export never writes one", () => {
+    batch("laptop", "usage_events", 1, [usage("laptop", 1), line("laptop", 2, { session_id: "s-2" }), line("laptop", 3, { world: 7 })]);
+    const { records, bad } = readPeerEvents(W, "usage_events", "desktop", "tolerant");
     expect(records.map((r) => r["session_id"])).toEqual(["laptop/s-1"]);
+    expect(bad).toEqual([
+      { machine: "laptop", file: "events/usage_events/00000001.jsonl", line: 2 },
+      { machine: "laptop", file: "events/usage_events/00000001.jsonl", line: 3 },
+    ]);
+  });
+
+  test("a stream outside the six synced ones is refused", () => {
+    batch("laptop", "proposal_events", 1, [line("laptop", 1, { world: W, pattern: "p" })]);
+    for (const mode of ["strict", "tolerant"] as const) {
+      expect(thrown(() => readPeerEvents(W, "proposal_events", "desktop", mode))?.message).toContain("proposal_events is not a synced stream");
+    }
   });
 
   test("a null session id stays null", () => {
@@ -230,8 +338,37 @@ describe("readPeerEvents", () => {
     batch("laptop", "usage_events", 1, [usage("laptop", 1)]);
     symlinkSync(join(tmp, "elsewhere.jsonl"), join(machineDir("laptop"), "events", "usage_events", "00000002.jsonl"));
     writeFileSync(join(tmp, "elsewhere.jsonl"), `${usage("laptop", 2)}\n`);
-    expect(peerReflectionDirs(W, "desktop").map((d) => d.machine)).toEqual(["laptop"]);
-    expect(readPeerEvents(W, "usage_events", "desktop", "strict").records.map((r) => r["session_id"])).toEqual(["laptop/s-1"]);
+    const tolerant = readPeerEvents(W, "usage_events", "desktop", "tolerant");
+    expect(tolerant.records.map((r) => r["session_id"])).toEqual(["laptop/s-1"]);
+    expect(tolerant.bad).toEqual([
+      { machine: "ghost", file: ".", line: 0 },
+      { machine: "laptop", file: "events/usage_events/00000002.jsonl", line: 0 },
+    ]);
+    const err = thrown(() => readPeerEvents(W, "usage_events", "desktop", "strict"));
+    expect(err).toBeInstanceOf(StateReadError);
+    expect(err!.message).toContain("ghost");
+  });
+
+  test("a symlinked events or stream dir is reported, not followed", () => {
+    const outside = join(tmp, "outside-stream");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "00000001.jsonl"), `${usage("laptop", 1)}\n`);
+    mkdirSync(join(machineDir("laptop"), "events"), { recursive: true });
+    symlinkSync(outside, join(machineDir("laptop"), "events", "usage_events"));
+    const outsideEvents = join(tmp, "outside-events");
+    mkdirSync(join(outsideEvents, "usage_events"), { recursive: true });
+    writeFileSync(join(outsideEvents, "usage_events", "00000001.jsonl"), `${usage("server", 1)}\n`);
+    mkdirSync(machineDir("server"), { recursive: true });
+    symlinkSync(outsideEvents, join(machineDir("server"), "events"));
+
+    expect(readPeerEvents(W, "usage_events", "desktop", "tolerant")).toEqual({
+      records: [],
+      bad: [
+        { machine: "laptop", file: "events/usage_events", line: 0 },
+        { machine: "server", file: "events", line: 0 },
+      ],
+    });
+    expect(thrown(() => readPeerEvents(W, "usage_events", "desktop", "strict"))).toBeInstanceOf(StateReadError);
   });
 
   test("an unreadable peer stream dir throws in both modes", () => {

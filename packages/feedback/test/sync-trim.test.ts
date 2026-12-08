@@ -6,8 +6,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AliasSemanticConfig, StateWriteError, type Config, type World } from "@sil/core";
-import { appendRecord, closeState, openState, saveDoc, type Stream } from "@sil/statedb";
-import { compactUsageEvents, setTrimBoundsForTest, trimStreams } from "../src/index.ts";
+import { appendRecord, closeState, openState, replaceStream, saveDoc, type Stream } from "@sil/statedb";
+import { compactUsageEvents, trimStreams } from "../src/index.ts";
+import { setTrimBoundsForTest } from "@sil/feedback/testing";
 import { restoreEnv, setSilDirs } from "../../transcript/test/fixture.ts";
 
 let tmpDir: string;
@@ -62,13 +63,37 @@ function append(stream: Stream, n: number, record: (i: number) => Record<string,
 const idsOf = (stream: Stream, world: string | null): number[] =>
   (openState().query("SELECT id FROM log_records WHERE stream = ? AND world IS ? ORDER BY id").all(stream, world) as { id: number }[]).map((r) => r.id);
 
-function exported(world: string, floors: Record<string, number>): void {
+function exported(world: string, floors: Record<string, number>, extra: Record<string, unknown> = {}): void {
   saveDoc("sync_state", world, {
     last_export: null, last_push: null, last_fetch: null, last_pull: null,
     exported: floors, worldless: {}, worldless_scanned: {}, quarantined: {},
     remote_seen: null, errors: { tree: null, export: null, push: null, fetch: null }, pull_error: null,
+    ...extra,
   });
 }
+
+/** Raw JSONL lines through replaceStream, kept as written (duplicate keys included); returns their ids. */
+function rawLines(stream: Stream, lines: string[]): number[] {
+  replaceStream(stream, `${lines.join("\n")}\n`, "test", true);
+  return (openState().query("SELECT id FROM log_records WHERE stream = ? ORDER BY id").all(stream) as { id: number }[]).map((r) => r.id);
+}
+
+const allIds = (stream: Stream): number[] =>
+  (openState().query("SELECT id FROM log_records WHERE stream = ? ORDER BY id").all(stream) as { id: number }[]).map((r) => r.id);
+
+/** Every DELETE of `stream` rows aborts with `message`, as a failing write would. */
+function failDeletes(stream: Stream, message: string): void {
+  openState().run(`CREATE TRIGGER fail_${stream} BEFORE DELETE ON log_records WHEN old.stream = '${stream}' BEGIN SELECT RAISE(ABORT, '${message}'); END`);
+}
+
+const thrown = (fn: () => unknown): Error => {
+  try {
+    fn();
+  } catch (error) {
+    return error as Error;
+  }
+  throw new Error("expected a throw");
+};
 
 /** A sync_state row that is not a JSON object: a strict read throws. */
 function corruptSyncState(world: string): void {
@@ -133,6 +158,42 @@ describe("trimStreams keeps unexported rows of synced worlds", () => {
     expect(idsOf("nudge_fires", "a")).toEqual(synced);
   });
 
+  test("a row with two world keys belongs to the last one, as the exporter reads it", () => {
+    // The exporter's JSON.parse keeps the last key: these rows are a's, unexported.
+    const kept = rawLines("nudge_fires", Array.from({ length: 10 }, (_, i) => `{"world":"b","world":"a","pattern":"p${i}"}`));
+    expect(trimStreams(["a"]).nudge_fires).toBe(0);
+    expect(allIds("nudge_fires")).toEqual(kept);
+  });
+
+  test("a row whose last world key is unsynced trims as before", () => {
+    const ids = rawLines("nudge_fires", Array.from({ length: 10 }, (_, i) => `{"world":"a","world":"b","pattern":"p${i}"}`));
+    expect(trimStreams(["a"]).nudge_fires).toBe(5);
+    expect(allIds("nudge_fires")).toEqual(ids.slice(5));
+  });
+
+  test("a sync state the sync reader rejects keeps every row of its world, whatever its floor", () => {
+    const ids = append("nudge_fires", 10, fire("a"));
+    // A valid floor covering every row: only the whole-doc validation keeps them.
+    exported("a", { nudge_fires: ids.at(-1)! }, { last_export: 5 });
+    const result = trimStreams(["a"]);
+    expect(result.sync_state_errors["a"]).toContain("last_export");
+    expect(result.nudge_fires).toBe(0);
+    expect(idsOf("nudge_fires", "a")).toEqual(ids);
+  });
+
+  test("a later trim failure keeps the sync state diagnostic", () => {
+    append("nudge_fires", 10, fire("a"));
+    corruptSyncState("a");
+    setTrimBoundsForTest({ nudge_fires: 5, payload_samples: 1 });
+    appendRecord("payload_samples", { world: "w", i: 0 }, "w");
+    appendRecord("payload_samples", { world: "w", i: 1 }, "w");
+    failDeletes("payload_samples", "disk gone");
+    const error = thrown(() => trimStreams(["a"]));
+    expect(error).toBeInstanceOf(StateWriteError);
+    expect(error.message).toContain("disk gone");
+    expect(error.message).toContain('the sync state of world "a"');
+  });
+
   test("without synced worlds the trim is unchanged", () => {
     append("nudge_fires", 10, fire("a"));
     expect(trimStreams().nudge_fires).toBe(5);
@@ -152,6 +213,31 @@ describe("compactUsageEvents keeps unexported rows of synced worlds", () => {
     // The newest of the ref stays whatever its age.
     expect(compactUsageEvents(config, NOW)).toBe(4);
     expect(idsOf("usage_events", "a")).toEqual([ids[0]!]);
+  });
+
+  test("a row with two world keys belongs to the last one, as the exporter reads it", () => {
+    const kept = rawLines("usage_events", Array.from({ length: 5 }, (_, i) => `{"ts":"${ago(200, i)}","session_id":"s${i}","world":"b","world":"a","kind":"skill","ref":"skill:r"}`));
+    expect(compactUsageEvents(cfg([world("a", true), world("b", false)]), NOW)).toBe(0);
+    expect(allIds("usage_events")).toEqual(kept);
+  });
+
+  test("a sync state the sync reader rejects keeps every row of its world, whatever its floor", () => {
+    const ids = append("usage_events", 5, oldUse("a"));
+    exported("a", { usage_events: ids.at(-1)! }, { last_export: 5 });
+    const error = thrown(() => compactUsageEvents(cfg([world("a", true)]), NOW));
+    expect(error).toBeInstanceOf(StateWriteError);
+    expect(error.message).toContain("last_export");
+    expect(idsOf("usage_events", "a")).toEqual(ids);
+  });
+
+  test("a later compaction failure keeps the sync state diagnostic", () => {
+    append("usage_events", 5, oldUse("b"));
+    corruptSyncState("a");
+    failDeletes("usage_events", "disk gone");
+    const error = thrown(() => compactUsageEvents(cfg([world("a", true), world("b", false)]), NOW));
+    expect(error).toBeInstanceOf(StateWriteError);
+    expect(error.message).toContain("disk gone");
+    expect(error.message).toContain('the sync state of world "a"');
   });
 
   test("rows of a world without sync compact as before", () => {

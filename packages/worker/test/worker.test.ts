@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
 import { appendRecord, closeState, openState, readRecords } from "@sil/statedb";
-import { setTrimBoundsForTest } from "@sil/feedback";
+import { setTrimBoundsForTest } from "@sil/feedback/testing";
 import { entryPath, listQueue, loadEntry, setQueueCleared, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
 import {

@@ -215,18 +215,47 @@ describe("peer reflections", () => {
     }
   });
 
-  test("a linked machines dir is refused, not enumerated into evidence", () => {
-    const outside = join(tmp, "outside-machines");
-    mkdirSync(join(outside, "laptop", "reflections"), { recursive: true });
-    writeFileSync(join(outside, "laptop", "reflections", "r-1.md"), VALID("r-1"));
+  test("a linked sync root fails loud, even when it points at an empty dir", () => {
+    const curator = worldWith({ enabled: true, machine_id: "desktop", curator: true });
+    for (const [root, label] of [["machines", `the sync machines dir of world "${W}"`], [".", `the sync dir of world "${W}"`]] as const) {
+      rmSync(paths.syncDir(W), { recursive: true, force: true });
+      const empty = mkdtempSync(join(tmp, "empty-"));
+      if (root === "machines") {
+        mkdirSync(paths.syncDir(W), { recursive: true });
+        symlinkSync(empty, join(paths.syncDir(W), "machines"));
+      } else {
+        mkdirSync(join(paths.syncDir(W), ".."), { recursive: true });
+        symlinkSync(empty, paths.syncDir(W));
+      }
+      for (const read of [() => peerReflectionDirs(W, "desktop"), () => evidenceDirs(curator), () => listReflections(W, evidenceDirs(curator)), () => listReflectionsStrict(W, evidenceDirs(curator))]) {
+        const err = thrown(read);
+        expect(err).toBeInstanceOf(StateReadError);
+        expect(err!.message).toContain(label);
+      }
+      expect(peerReflectionProblems(W, "desktop")).toEqual([label]);
+    }
+  });
+
+  test("a missing machines dir reads as no peers", () => {
     mkdirSync(paths.syncDir(W), { recursive: true });
-    symlinkSync(outside, join(paths.syncDir(W), "machines"));
+    expect(peerReflectionDirs(W, "desktop")).toEqual([]);
+    expect(evidenceDirs(worldWith({ enabled: true, machine_id: "desktop", curator: true }))).toEqual([]);
+  });
+
+  test("peer metadata that cannot be converted is reported, not thrown as a TypeError", () => {
+    peerReflection("laptop", "ok", "s-1");
+    peerFile("laptop", "lf.md", "---\nid: {toString: invalid}\nworld: default\n---\nPattern: shared-pattern\n");
+    peerFile("laptop", "crlf.md", "---\r\nid: {toString: invalid}\r\nworld: default\r\n---\r\nPattern: shared-pattern\r\n");
     const extra = peerReflectionDirs(W, "desktop");
-    expect(listReflections(W, extra)).toEqual([]);
-    expect(listReflectionHeads(W, extra)).toEqual([]);
-    expect(thrown(() => listReflectionsStrict(W, extra))).toBeInstanceOf(StateReadError);
-    expect(thrown(() => listReflectionHeadsStrict(W, extra))).toBeInstanceOf(StateReadError);
-    expect(peerReflectionProblems(W, "desktop")).toEqual([`the sync machines dir of world "${W}"`]);
+    expect(listReflections(W, extra).map((r) => r.id)).toEqual(["laptop/ok"]);
+    expect(listReflectionHeads(W, extra).map((r) => r.id)).toEqual(["laptop/ok"]);
+    expect(peerReflectionProblems(W, "desktop")).toEqual(["laptop/crlf.md", "laptop/lf.md"]);
+    for (const strict of [() => listReflectionsStrict(W, extra), () => listReflectionHeadsStrict(W, extra)]) {
+      const err = thrown(strict);
+      expect(err).toBeInstanceOf(StateReadError);
+      expect(err!.message).toContain("laptop/crlf.md");
+      expect(err!.message).toContain("laptop/lf.md");
+    }
   });
 
   test("a peer CRLF header is read as its LF form", () => {

@@ -205,7 +205,19 @@ export function parseReflection(path: string, world: string): ReflectionT | null
  * is not a reflection (no `Pattern:` line). A file that cannot be read, or a
  * reflection that does not make a valid record, raises StateReadError named
  * by `label`. */
-export function readReflectionStrict(path: string, world: string, label: string, normalizeCrlf = false): ReflectionT | null {
+export function readReflectionStrict(path: string, world: string, label: string, peer = false): ReflectionT | null {
+  if (!peer) return readReflectionText(path, world, label, false);
+  // A peer's file is untrusted input: whatever its metadata makes the parser
+  // throw (an `id` map whose toString is not callable) is that file's problem.
+  try {
+    return readReflectionText(path, world, label, true);
+  } catch (err) {
+    if (err instanceof StateReadError) throw err;
+    throw new StateReadError(`reflection ${label} is not a valid reflection record (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
+function readReflectionText(path: string, world: string, label: string, normalizeCrlf: boolean): ReflectionT | null {
   let text: string | null;
   try {
     text = fsx.readTextIfPresent(path);

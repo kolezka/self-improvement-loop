@@ -69,13 +69,15 @@ function syncRootLink(world: string): "." | "machines" | null {
   return null;
 }
 
+const rootLabel = (world: string, root: "." | "machines"): string =>
+  root === "." ? `the sync dir of world ${JSON.stringify(world)}` : `the sync machines dir of world ${JSON.stringify(world)}`;
+
 /** Labels of the peer reflection files and dirs a tolerant read of the world
  * skips: symlinks, unreadable entries and malformed files. A linked sync root
  * is one problem; nothing under it is listed. */
 export function peerReflectionProblems(world: string, self: string): string[] {
   const root = syncRootLink(world);
-  if (root === ".") return [`the sync dir of world ${JSON.stringify(world)}`];
-  if (root === "machines") return [`the sync machines dir of world ${JSON.stringify(world)}`];
+  if (root !== null) return [rootLabel(world, root)];
   const problems: string[] = [];
   const seen = new Set<string>();
   for (const peer of peerReflectionDirs(world, self)) {
@@ -85,7 +87,12 @@ export function peerReflectionProblems(world: string, self: string): string[] {
   return problems;
 }
 
+/** Every peer's reflections dir, sorted by machine. A linked sync dir or
+ * `machines` dir throws in every mode, so a curator fails loud rather than
+ * reading an empty or foreign tree as no peers. */
 export function peerReflectionDirs(world: string, self: string): { dir: string; machine: string }[] {
+  const root = syncRootLink(world);
+  if (root !== null) throw new StateReadError(`${rootLabel(world, root)} is a symlink; peer reflections are not read through it`);
   return peerMachines(world, self).map((machine) => ({ dir: join(paths.syncDir(world), "machines", machine, "reflections"), machine }));
 }
 

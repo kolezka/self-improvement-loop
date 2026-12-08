@@ -41,17 +41,24 @@ function urlSecrets(url: string): string[] {
   return [...out].sort((a, b) => b.length - a.length);
 }
 
-function maskRemote(text: string, url: string): string {
+/** Every `scheme://userinfo@` in `text`, then the secrets of all `urls` by
+ * value, the longest first: one that starts with another must go whole, or
+ * its tail is left behind the shorter one's mask. */
+function maskRemotes(text: string, urls: readonly string[]): string {
   let out = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, "$1***@");
-  for (const secret of urlSecrets(url)) out = out.split(secret).join("***");
+  const secrets = [...new Set(urls.flatMap(urlSecrets))].sort((a, b) => b.length - a.length);
+  for (const secret of secrets) out = out.split(secret).join("***");
   return out;
 }
 
 /** For text git or the remote wrote, never for words written here: any
- * `scheme://userinfo@` is masked first, then the secrets of `url` by value,
- * then `url` is named `origin`. */
-export function redactRemote(text: string, url = ""): string {
-  let out = maskRemote(text, url);
-  if (url) for (const form of new Set([url, maskRemote(url, url)])) out = out.split(form).join("origin");
+ * `scheme://userinfo@` is masked first, with or without a URL to go by, then
+ * the secrets of `url` (one remote URL or all of them) by value, then each
+ * URL is named `origin`. */
+export function redactRemote(text: string, url: string | readonly string[] = ""): string {
+  const urls = (typeof url === "string" ? [url] : [...url]).filter((u) => u !== "");
+  let out = maskRemotes(text, urls);
+  const forms = [...new Set(urls.flatMap((u) => [u, maskRemotes(u, urls)]))].sort((a, b) => b.length - a.length);
+  for (const form of forms) out = out.split(form).join("origin");
   return out;
 }

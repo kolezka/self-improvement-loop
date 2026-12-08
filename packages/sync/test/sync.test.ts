@@ -5,11 +5,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { paths, StateReadError, World } from "@sil/core";
+import { paths, redactRemote, StateReadError, World } from "@sil/core";
 import { git } from "@sil/curriculum";
 import { appendRecord, closeState, openState, saveDoc } from "@sil/statedb";
 import { readPeerEvents, writeReflection } from "@sil/store";
-import { emptySyncState, ensureDataTree, exportNew, fetchData, pushIfDue, readSyncState, SyncError, writeSyncState } from "../src/index.ts";
+import { emptySyncState, ensureDataTree, exportNew, fetchData, pushIfDue, readSyncState, requireSyncGit, setGitVersionProbe, SyncError, writeSyncState } from "../src/index.ts";
+import { remoteFailure } from "../src/run.ts";
 
 const W = "default";
 const ENV_KEYS = ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_PLUGIN_ROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"];
@@ -1168,5 +1169,98 @@ describe("origin's diagnostics", () => {
       if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
       else process.env["GIT_SSH_COMMAND"] = saved;
     }
+  });
+});
+
+describe("fix round 4: masking across every URL", () => {
+  test("a secret that is a prefix of another URL's secret leaves no tail", () => {
+    const shorter = "https://bot:syntheticCommon@one.invalid/repo.git";
+    const longer = "https://bot:syntheticCommon-visibleTail@two.invalid/repo.git";
+    const text = "remote: token syntheticCommon-visibleTail refused, then syntheticCommon refused";
+    for (const urls of [[shorter, longer], [longer, shorter]]) {
+      expect(redactRemote(text, urls)).toBe("remote: token *** refused, then *** refused");
+    }
+    // An https user name is a secret too, raw and percent-decoded.
+    expect(redactRemote("denied for tokenAsUser-long%21 and tokenAsUser-long! and tokenAsUser", ["https://tokenAsUser@one.invalid/r.git", "https://tokenAsUser-long%21@two.invalid/r.git"])).toBe(
+      "denied for *** and *** and ***",
+    );
+  });
+
+  test("a failing push with a short and a long push credential shows neither, nor the tail", () => {
+    const a = machine("laptop");
+    use(a);
+    ensureDataTree(world(a));
+    const ssh = join(tmp, "fake-ssh-tail");
+    writeFileSync(ssh, "#!/bin/sh\necho 'remote: syntheticCommon-visibleTail refused; syntheticCommon refused' >&2\nexit 128\n");
+    chmodSync(ssh, 0o755);
+    const saved = process.env["GIT_SSH_COMMAND"];
+    process.env["GIT_SSH_COMMAND"] = ssh;
+    try {
+      git.git(a.target, ["remote", "set-url", "--push", "origin", "ssh://git:syntheticCommon@one.invalid/repo.git"]);
+      git.git(a.target, ["remote", "set-url", "--add", "--push", "origin", "ssh://git:syntheticCommon-visibleTail@two.invalid/repo.git"]);
+      const err = thrown(() => pushIfDue(world(a), new Date(), true));
+      expect(err).toBeInstanceOf(SyncError);
+      expect(err?.message).toContain("*** refused; *** refused");
+      expect(err?.message).not.toContain("visibleTail");
+      expect(err?.message).not.toContain("syntheticCommon");
+      expect(readSyncState(W).errors.push).not.toContain("visibleTail");
+    } finally {
+      if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
+      else process.env["GIT_SSH_COMMAND"] = saved;
+    }
+  });
+
+  test("with no URL to look up, a URL in the text still loses its userinfo", () => {
+    const notARepo = join(tmp, "not-a-repo");
+    mkdirSync(notARepo);
+    const res = { code: 128, stdout: Buffer.alloc(0), stderr: "fatal: unable to access 'https://bot:s3cretvalue@host.invalid/repo.git/': denied\n" };
+    const err = remoteFailure(notARepo, ["fetch", "origin"], res);
+    expect(err.message).toBe("git fetch origin: fatal: unable to access 'https://***@host.invalid/repo.git/': denied");
+  });
+});
+
+describe("fix round 4: git version gate", () => {
+  afterEach(() => setGitVersionProbe(null));
+
+  const refusal = (text: string): string | undefined => {
+    setGitVersionProbe(() => text);
+    return thrown(() => requireSyncGit())?.message;
+  };
+
+  test("an older git is refused with the version found", () => {
+    expect(refusal("git version 2.45.2\n")).toBe("sil sync needs git 2.46 or newer (found 2.45.2)");
+    expect(refusal("git version 2.39.5 (Apple Git-154)\n")).toBe("sil sync needs git 2.46 or newer (found 2.39.5)");
+    expect(refusal("git version 1.9.1\n")).toBe("sil sync needs git 2.46 or newer (found 1.9.1)");
+    setGitVersionProbe(() => "git version 2.45.2\n");
+    expect(thrown(() => requireSyncGit())).toBeInstanceOf(SyncError);
+  });
+
+  test("2.46 and newer pass, in every spelling git prints", () => {
+    for (const ok of ["git version 2.46.0\n", "git version 2.54.0 (Apple Git-157)\n", "git version 2.47.1.windows.1\n", "git version 2.46.0-rc1\n", "git version 2.50.GIT\n", "git version 3.0.0\n", "git version 10.1.0\n"]) {
+      expect(refusal(ok)).toBeUndefined();
+    }
+  });
+
+  test("a version that cannot be read is refused, not assumed new enough", () => {
+    expect(refusal("gti: command not found\n")).toBe('sil sync needs git 2.46 or newer (could not read a version from "gti: command not found")');
+    expect(refusal("")).toBe('sil sync needs git 2.46 or newer (could not read a version from "")');
+  });
+
+  test("git is asked once per process", () => {
+    let asked = 0;
+    setGitVersionProbe(() => {
+      asked++;
+      return "git version 2.45.2\n";
+    });
+    expect(thrown(() => requireSyncGit())).toBeDefined();
+    expect(thrown(() => requireSyncGit())).toBeDefined();
+    expect(asked).toBe(1);
+  });
+
+  test("the installed git is read when nothing is stubbed", () => {
+    setGitVersionProbe(null);
+    const installed = /^git version (\d+)\.(\d+)/.exec(git.git(tmp, ["version"]))!;
+    const newEnough = Number(installed[1]) > 2 || (Number(installed[1]) === 2 && Number(installed[2]) >= 46);
+    expect(thrown(() => requireSyncGit()) === undefined).toBe(newEnough);
   });
 });

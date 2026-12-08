@@ -9,7 +9,7 @@ import { Config, GitError, loadConfig, paths, saveConfig } from "@sil/core";
 import { git } from "@sil/curriculum";
 import * as review from "@sil/review";
 import { appendRecord, closeState } from "@sil/statedb";
-import { readSyncState } from "@sil/sync";
+import { readSyncState, setGitVersionProbe } from "@sil/sync";
 import * as worker from "@sil/worker";
 import { hostSlug } from "../src/commands/sync.ts";
 import { run } from "../src/main.ts";
@@ -517,5 +517,72 @@ describe("fix round 3", () => {
     const logged = lines.filter((l) => l["action"] === "sync_pull");
     expect(logged).toHaveLength(1);
     expect(JSON.stringify(logged[0]!["result"])).toContain(P);
+  });
+});
+
+describe("fix round 4: git older than 2.46", () => {
+  const OLD = "git version 2.39.5 (Apple Git-154)\n";
+  const NEEDS = "sil sync needs git 2.46 or newer (found 2.39.5)";
+  afterEach(() => setGitVersionProbe(null));
+
+  test("enable refuses before touching the target, the sync tree or the config", async () => {
+    const m = machine("laptop");
+    setGitVersionProbe(() => OLD);
+    const r = await sil(["sync", "enable", "--world", W, "--machine-id", "laptop"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toBe(`error: ${NEEDS}`);
+    expect(world().sync).toBeUndefined();
+    expect(existsSync(paths.syncDir(W))).toBe(false);
+    expect(git.git(m.target, ["for-each-ref", "refs/sil", "refs/heads/sil-data"])).toBe("");
+  });
+
+  test("sync now refuses and leaves the sync state as it was", async () => {
+    machine("laptop");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "laptop"])).code).toBe(0);
+    const before = readSyncState(W);
+    setGitVersionProbe(() => OLD);
+    const r = await sil(["sync", "now"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toBe(`error: ${NEEDS}`);
+    expect(r.out).toBe("");
+    expect(readSyncState(W)).toEqual(before);
+  });
+
+  test("the worker pass records the refusal, runs no sync step, and status shows it", async () => {
+    const m = machine("laptop");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "laptop"])).code).toBe(0);
+    const before = readSyncState(W);
+    const dataTip = git.git(paths.syncDir(W), ["rev-parse", "HEAD"]);
+    advanceOrigin("later.md");
+    const head = git.git(m.target, ["rev-parse", "HEAD"]);
+    setGitVersionProbe(() => OLD);
+    const summary = await worker.runOnce(loadConfig(), { reflect: false });
+    expect(summary.sync?.[W]).toEqual({ done: {}, errors: { pull: NEEDS }, pull: null, pull_outcome: "blocked", pull_detail: NEEDS });
+    expect(readSyncState(W)).toEqual({ ...before, pull_error: NEEDS });
+    expect(git.git(paths.syncDir(W), ["rev-parse", "HEAD"])).toBe(dataTip);
+    expect(git.git(m.target, ["rev-parse", "HEAD"])).toBe(head);
+    expect((await sil(["status"])).out).toContain(`pull blocked: ${NEEDS}`);
+
+    // A git new enough again: the next pass syncs and clears the refusal.
+    setGitVersionProbe(null);
+    const next = await worker.runOnce(loadConfig(), { reflect: false });
+    expect(next.sync?.[W]?.errors).toEqual({});
+    expect(readSyncState(W).pull_error).toBeNull();
+  });
+
+  test("a world with sync off is not asked about git", async () => {
+    machine("laptop");
+    let asked = 0;
+    setGitVersionProbe(() => {
+      asked++;
+      return OLD;
+    });
+    const summary = await worker.runOnce(loadConfig(), { reflect: false });
+    expect(summary.sync).toBeUndefined();
+    const now = await sil(["sync", "now"]);
+    expect([now.code, now.out, now.err]).toEqual([0, "no world has sync enabled", ""]);
+    expect((await sil(["sync", "status"])).code).toBe(0);
+    expect((await sil(["status"])).code).toBe(0);
+    expect(asked).toBe(0);
   });
 });

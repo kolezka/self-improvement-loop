@@ -5,3 +5,4 @@ export { type ExportOptions, type ExportPoint, type ExportResult, exportNew } fr
 export { emptySyncState, type PullRecord, readSyncState, type SyncErrors, type SyncState, type SyncStep, writeSyncState } from "./state.ts";
 export { BRANCH, ensureDataTree, fetchData, type MachineClaim, type PushOptions, pushIfDue, SyncError } from "./tree.ts";
 export { checkOriginHistory, type PeerClaim, readMachineClaims } from "./bootstrap.ts";
+export { requireSyncGit, setGitVersionProbe } from "./git-version.ts";

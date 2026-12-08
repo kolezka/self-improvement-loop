@@ -563,6 +563,12 @@ the reflections and feedback of all of them. Data travels on the `sil-data`
 branch of the world's target repo, pushed to its `origin` without review
 (it holds reflections as written; keep that remote private).
 
+Every synced machine needs git 2.46 or newer (`git version`): the pull records
+the ready branch with `git update-ref --stdin` and its `symref-update`
+command, which older gits do not have. `sil sync enable` and `sil sync now`
+check this first and refuse on an older git, before they touch the target,
+the sync tree or the config. Worlds with sync off need no particular version.
+
 ### First machine
 
 The target needs an `origin` that has its default branch:
@@ -644,6 +650,8 @@ stay on the old curator; the new one starts without them.
   `sil sync now --world <w>`.
 - **Dirty tree or another branch checked out**: commit or stash, switch back
   to the default branch, then `sil sync now`.
+- **Old git** (`sil sync needs git 2.46 or newer (found X.Y.Z)`): see
+  Troubleshooting.
 - **Link problems** (kept links, `link_error` or `ready_tip_error` after an
   accept): `sil artifacts relink --world <w>` relinks every live skill and
   agent; the next pull reconciles from there.
@@ -1000,6 +1008,18 @@ endpoint needs its `base_url` reachable and `api_key_env` set.
 is registered only after the branch is merged and the merge check passes. Pull
 the default branch locally if you merged remotely, then ask the agent to run
 the pending register command.
+
+**`sil sync needs git 2.46 or newer (found X.Y.Z)`.** The git on this machine is
+too old for sync. `sil sync enable` and `sil sync now` print this and exit 1
+without changing anything. The worker records it as the world's blocked pull
+on every pass (`sil status`, `sil sync status`, `sil logs worker`) and runs no
+sync step: nothing is exported, pushed, fetched or pulled until git is
+upgraded. The rest of the pass still runs. Upgrade git (`brew install git`,
+or your distribution's package), make sure the new binary is first on the
+`PATH` the worker runs with (under launchd that is the plist's `PATH`, not
+your shell's; `/usr/bin/git` from the Xcode tools can be older), then restart
+the worker, which reads the version once per process. The next pass clears
+the error.
 
 **Curriculum keeps gating a pattern out.** `sil curriculum plan --world <w>`
 prints the reason per pattern with no model calls. `sil curriculum run --world <w>`

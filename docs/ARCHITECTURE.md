@@ -448,10 +448,18 @@ Under `worker.lock`:
    Ready means both `refs/sil/ready-tip` and `refs/sil/origin-head`,
    written in one `update-ref --stdin` transaction (origin-head stays a
    symref, so git 2.46 or later) and only after links were fully reconciled.
+   On an older git the pass runs no step and records a blocked pull naming
+   the version found; `sil sync enable` and `sil sync now` refuse up front.
    A checkout with no ready tip (a fresh clone) and every branch switch get a
    full scan of the link dirs first; a link counts as this world's only when
-   this world's target is the longest configured target, compared by real
-   path, holding what it points at, so a world nested inside keeps its links.
+   this world's target is the longest configured target holding what it
+   points at, so a world nested inside keeps its links. Every configured
+   target is walked one component at a time (symlinks followed, `..` applied
+   to where the walk has got to, missing trailing components appended to the
+   deepest existing directory), never collapsed lexically. A configured
+   target that cannot be walked (a dangling or looping symlink, an
+   unsearchable directory) leaves every link under this world's target in
+   place, listed as kept with the reason.
 1. **Reflect.** For each pending queue entry that is `ended` or idle for
    `idle_minutes` and has at least `min_tool_uses`: build an evidence pack
    (`evidencePack` in `@sil/transcript`), list existing pattern slugs for the world,

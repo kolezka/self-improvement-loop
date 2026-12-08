@@ -4,7 +4,7 @@
 import { hostname } from "node:os";
 import { Config, ConfigError, loadConfig, paths, saveConfig, SLUG_RE, syncOn, targetRoot, ValidationError, type World, worldNamed, writeHookSnapshot } from "@sil/core";
 import { git } from "@sil/curriculum";
-import { checkOriginHistory, ensureDataTree, exportNew, fetchData, readMachineClaims, SyncError } from "@sil/sync";
+import { checkOriginHistory, ensureDataTree, exportNew, fetchData, readMachineClaims, requireSyncGit, SyncError } from "@sil/sync";
 import type { SyncPassResult, SyncReport } from "@sil/worker";
 import { defaultDeps, type Deps } from "../deps.ts";
 
@@ -69,6 +69,7 @@ function requireNoOtherCurator(world: World, self: string): void {
  * that says "synced" without it would break the world. A ref left by an earlier
  * attempt proves nothing about this one. */
 export async function cmdSyncEnable(opts: SyncEnableOptions, deps: Deps = defaultDeps): Promise<number> {
+  requireSyncGit();
   const cfg = loadConfig();
   const world = worldNamed(cfg, opts.world);
   // Keep a machine id once set: changing it orphans the old directory in sil-data.
@@ -152,6 +153,7 @@ export async function cmdSyncNow(opts: { world?: string }, deps: Deps = defaultD
     console.log("no world has sync enabled");
     return 0;
   }
+  requireSyncGit();
   const results = await deps.worker.withLock(async () => {
     const out: [string, SyncPassResult][] = [];
     for (const w of worlds) out.push([w.name, await deps.worker.syncPass(w, cfg, new Date(), { force: true, fetch: true })]);

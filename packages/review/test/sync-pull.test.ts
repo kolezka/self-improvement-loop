@@ -1323,3 +1323,94 @@ describe("fix round 3", () => {
     expect(readlinkSync(childLink)).toBe(join(alias, "skills", "child-skill"));
   });
 });
+
+describe("fix round 4", () => {
+  /** The follower with a child world whose link sits in the shared link dir. */
+  function withChildLink(m: Machines, childTarget: string, linkTarget: string): { cfg: ReturnType<typeof makeCfg>; childLink: string } {
+    const child = makeWorld({ name: "child", target: childTarget, repos: [join(env.tmp, "child-repo")] });
+    const childLink = join(dirname(skillLink()), "child-skill");
+    mkdirSync(dirname(childLink), { recursive: true });
+    symlinkSync(linkTarget, childLink);
+    return { cfg: makeCfg({ worlds: [m.world, child] }), childLink };
+  }
+
+  test("a nested world configured through a symlinked ancestor, its own dir missing, keeps its link", () => {
+    const m = machines();
+    mkdirSync(join(m.follower, "holder"));
+    const alias = join(env.tmp, "holder-alias");
+    symlinkSync(join(m.follower, "holder"), alias);
+    // Physically <follower>/holder/nested-target, which does not exist yet.
+    const childTarget = join(alias, "nested-target");
+    const linkTarget = join(m.follower, "holder", "nested-target", "skills", "child-skill");
+    const { cfg, childLink } = withChildLink(m, childTarget, linkTarget);
+
+    const out = review.pullDefault(m.world, cfg);
+
+    expect(out.removed).toEqual([]);
+    expect(readlinkSync(childLink)).toBe(linkTarget);
+  });
+
+  test("a nested world configured with `..` across a symlink keeps its link", () => {
+    const m = machines();
+    const real = join(m.follower, "nested-target");
+    mkdirSync(join(real, "skills", "child-skill"), { recursive: true });
+    writeFileSync(join(real, "skills", "child-skill", "SKILL.md"), skillBody("child-skill"));
+    mkdirSync(join(m.follower, "sub"));
+    symlinkSync(join(m.follower, "sub"), join(env.tmp, "hop"));
+    // Physically hop/.. is the follower; lexically it is env.tmp.
+    const childTarget = `${env.tmp}/hop/../nested-target`;
+    const linkTarget = join(real, "skills", "child-skill");
+    const { cfg, childLink } = withChildLink(m, childTarget, linkTarget);
+
+    const out = review.pullDefault(m.world, cfg);
+
+    expect(out.removed).toEqual([]);
+    expect(readlinkSync(childLink)).toBe(linkTarget);
+  });
+
+  test("a world whose target root cannot be resolved leaves every link under this target in place, with the reason", () => {
+    const m = machines();
+    const real = join(m.follower, "nested-target");
+    mkdirSync(join(real, "skills", "child-skill"), { recursive: true });
+    writeFileSync(join(real, "skills", "child-skill", "SKILL.md"), skillBody("child-skill"));
+    symlinkSync(join(env.tmp, "nowhere"), join(env.tmp, "dangling"));
+    const linkTarget = join(real, "skills", "child-skill");
+    const { cfg, childLink } = withChildLink(m, join(env.tmp, "dangling", "nested-target"), linkTarget);
+
+    const out = review.pullDefault(m.world, cfg);
+
+    expect(out.removed).toEqual([]);
+    expect(readlinkSync(childLink)).toBe(linkTarget);
+    expect(out.kept.map((k) => [k.link, k.reason])).toEqual([
+      [childLink, `cannot tell where the target ${join(env.tmp, "dangling", "nested-target")} leads (${join(realpathSync(env.tmp), "dangling")} is a dangling symlink); ownership unknown`],
+    ]);
+  });
+
+  test("a world whose target holds this one, or is this one, does not claim this world's links", () => {
+    const m = machines();
+    mkdirSync(join(m.follower, "skills", "stray"), { recursive: true });
+    const stray = join(dirname(skillLink()), "stray");
+    mkdirSync(dirname(stray), { recursive: true });
+    symlinkSync(join(m.follower, "skills", "stray"), stray);
+    const outer = makeWorld({ name: "outer", target: env.tmp, repos: [join(env.tmp, "outer-repo")] });
+    const twin = makeWorld({ name: "twin", target: `${m.follower}/`, repos: [join(env.tmp, "twin-repo")] });
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world, outer, twin] }));
+
+    expect(out.removed).toEqual([stray]);
+    expect(out.kept).toEqual([]);
+  });
+
+  test("without the child world configured, the same link is this world's stray and is removed", () => {
+    const m = machines();
+    const real = join(m.follower, "nested-target");
+    mkdirSync(join(real, "skills", "child-skill"), { recursive: true });
+    const childLink = join(dirname(skillLink()), "child-skill");
+    mkdirSync(dirname(childLink), { recursive: true });
+    symlinkSync(join(real, "skills", "child-skill"), childLink);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+
+    expect(out.removed).toEqual([childLink]);
+  });
+});

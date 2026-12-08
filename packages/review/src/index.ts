@@ -24,6 +24,7 @@ import {
   isSlug,
   type Ledger,
   LockHeld,
+  paths,
   type PromotionEntry,
   requireCurator,
   type ReviewDetail,
@@ -1376,7 +1377,7 @@ function realOr(p: string): string {
   }
 }
 
-export type ReapOutcome = { kind: "absent" } | { kind: "removed" } | { kind: "kept"; reason: string; owned: boolean };
+export type ReapOutcome = { kind: "absent" } | { kind: "removed" } | { kind: "kept"; reason: string; owned: boolean; unknown?: boolean };
 
 class OwnershipUnknown extends Error {}
 
@@ -1434,11 +1435,25 @@ function physicalPath(p: string): string {
   return at;
 }
 
+/** An absolute form of `p` with every `..` left for the physical walk:
+ * resolve() and join() would collapse it lexically, across any symlink. */
+const unresolved = (p: string): string => (p.startsWith("/") ? p : `${process.cwd()}/${p}`);
+
+/** A world's target as configured, `~` expanded and nothing collapsed. */
+function configuredTarget(world: World): string {
+  const raw = world.target;
+  if (raw === null) return targetRoot(world);
+  return raw.startsWith("~/") ? `${paths.expandHome("~")}/${raw.slice(2)}` : paths.expandHome(raw);
+}
+
 /** Remove `link` only when it is a symlink whose target physically lies
- * inside `owner`. Anything else stays and says why; `owned` marks a link
- * proven ours that still could not be removed. Only a missing link is
- * absent. Never throws. */
-export function reapLink(link: string, owner: string, nested: string[] = []): ReapOutcome {
+ * inside `owner` and inside no target of `others` (the other configured
+ * worlds' targets) nested there: the longest target holding it owns it.
+ * Anything else stays and says why; `owned` marks a link proven ours that
+ * still could not be removed, `unknown` one inside `owner` whose owner
+ * cannot be told because another target does not resolve. Only a missing
+ * link is absent. Never throws. */
+export function reapLink(link: string, owner: string, others: string[] = []): ReapOutcome {
   let raw: string;
   try {
     if (!lstatSync(link).isSymbolicLink()) return { kind: "kept", reason: "not a symlink; never removed", owned: false };
@@ -1449,26 +1464,30 @@ export function reapLink(link: string, owner: string, nested: string[] = []): Re
   }
   // Joined, not resolved: resolve() would collapse `..` before the walk.
   const target = raw.startsWith("/") ? raw : `${dirname(link)}/${raw}`;
-  let inside: boolean;
+  let where: string;
+  let ownerRoot: string;
   try {
+    where = physicalPath(target);
     // The owner walks the same way: retiring a world's only skill can remove
     // the skills dir itself.
-    inside = isWithin(physicalPath(target), physicalPath(resolve(owner)));
+    ownerRoot = physicalPath(unresolved(owner));
   } catch (err) {
     const why = err instanceof OwnershipUnknown ? err.message : fsx.errnoCode(err);
     return { kind: "kept", reason: `cannot tell where ${raw} leads (${why}); ownership unknown`, owned: false };
   }
-  if (!inside) return { kind: "kept", reason: `points to ${raw}, outside ${owner}`, owned: false };
-  // Inside `owner`, but inside another world's target nested there: that world's link.
-  for (const other of nested) {
+  if (!isWithin(where, ownerRoot)) return { kind: "kept", reason: `points to ${raw}, outside ${owner}`, owned: false };
+  for (const other of others) {
     let otherRoot: string;
     try {
-      otherRoot = physicalPath(resolve(other));
+      otherRoot = physicalPath(unresolved(other));
     } catch (err) {
+      // That target could lie anywhere, this link's target included.
       const why = err instanceof OwnershipUnknown ? err.message : fsx.errnoCode(err);
-      return { kind: "kept", reason: `cannot tell where the target ${other} leads (${why}); ownership unknown`, owned: false };
+      return { kind: "kept", reason: `cannot tell where the target ${other} leads (${why}); ownership unknown`, owned: false, unknown: true };
     }
-    if (isWithin(physicalPath(target), otherRoot)) return { kind: "kept", reason: `points into ${other}, another world's target`, owned: false };
+    if (otherRoot !== ownerRoot && isWithin(otherRoot, ownerRoot) && isWithin(where, otherRoot)) {
+      return { kind: "kept", reason: `points into ${other}, another world's target`, owned: false };
+    }
   }
   try {
     unlinkSync(link);
@@ -1928,22 +1947,18 @@ export function pullDefault(world: World, cfg: Config): PullResult {
     if (now !== to) throw new GitError(`after merge --ff-only ${to}, HEAD is ${now}`);
   }
 
-  const root = targetRoot(world);
-  // A link is this world's only when this target is the longest configured
-  // target holding what it points at: a world nested inside shares link dirs.
-  // Compared physically: a world may be configured through an alias path.
-  const rootPath = realOr(resolve(root));
-  const nested = cfg.worlds
-    .filter((w) => w.name !== world.name)
-    .map((w) => realOr(resolve(targetRoot(w))))
-    .filter((t) => t !== rootPath && isWithin(t, rootPath));
+  // A world nested inside this target shares link dirs: reapLink weighs every
+  // other configured target, as configured, so no path is collapsed lexically.
+  const root = configuredTarget(world);
+  const others = cfg.worlds.filter((w) => w.name !== world.name).map(configuredTarget);
   const reaped: { pattern: string; link: string }[] = [];
   const kept: KeptLink[] = [];
   for (const { pattern, link, scanned } of candidates) {
-    const out = reapLink(link, root, nested);
+    const out = reapLink(link, root, others);
     if (out.kind === "removed") reaped.push({ pattern, link });
-    // A scanned entry that is not ours was never a candidate: not worth a line.
-    else if (out.kind === "kept" && (out.owned || !scanned)) kept.push({ pattern, link, reason: out.reason });
+    // A scanned entry that is not ours was never a candidate: not worth a
+    // line. One that may be ours, were another target readable, is.
+    else if (out.kind === "kept" && (out.owned || out.unknown || !scanned)) kept.push({ pattern, link, reason: out.reason });
     if (out.kind === "kept" && out.owned) problems.push(`${link}: ${out.reason}`);
   }
   pullProbe?.(repo, "reaped");

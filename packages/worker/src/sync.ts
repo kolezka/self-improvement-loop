@@ -13,6 +13,7 @@ import {
   pushIfDue,
   readMachineClaims,
   readSyncState,
+  requireSyncGit,
   type SyncState,
   writeSyncState,
 } from "@sil/sync";
@@ -58,8 +59,9 @@ export function pullOutcome(pull: PullRecord | null, error: string | null): { ou
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** ensureDataTree, exportNew, pushIfDue, fetchData (curator, or `fetch`),
- * then the default-branch pull. Each step's failure is recorded (sync state
+/** Refused whole, and recorded as a blocked pull, on a git older than sync
+ * needs. Else ensureDataTree, exportNew, pushIfDue, fetchData (curator, or
+ * `fetch`), then the default-branch pull. Each step's failure is recorded (sync state
  * errors, `pull_error`) and returned; it never stops the steps after it. */
 export async function syncPass(world: World, cfg: Config, now: Date, opts: SyncPassOptions = {}): Promise<SyncPassResult> {
   const out: SyncPassResult = { done: {}, errors: {}, pull: null, pull_outcome: null, pull_detail: null };
@@ -70,6 +72,21 @@ export async function syncPass(world: World, cfg: Config, now: Date, opts: SyncP
       out.errors[name] = message(e);
     }
   };
+  // Before the first step: an older git cannot record readiness, so nothing is started.
+  try {
+    requireSyncGit();
+  } catch (e) {
+    const refusal = message(e);
+    out.errors.pull = refusal;
+    out.pull_outcome = "blocked";
+    out.pull_detail = refusal;
+    try {
+      writeSyncState(world.name, { ...readSyncState(world.name), pull_error: refusal });
+    } catch (err) {
+      out.errors.pull = `${refusal}; the refusal could not be recorded (${message(err)})`;
+    }
+    return out;
+  }
   step("tree", () => {
     ensureDataTree(world);
     return "ok";

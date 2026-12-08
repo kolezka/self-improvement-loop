@@ -555,6 +555,87 @@ Two things need a hand after an import:
   recorded in the manifest and reported as a note, but never copied. Clone that
   repo on the new host and check the path still matches.
 
+## Running one world on several machines (`sil sync`)
+
+Sync makes several of your machines one loop for a world: every machine pulls
+accepted artifacts from the target's default branch, and the curator counts
+the reflections and feedback of all of them. Data travels on the `sil-data`
+branch of the world's target repo, pushed to its `origin` without review
+(it holds reflections as written; keep that remote private).
+
+### First machine
+
+The target needs an `origin` that has its default branch:
+
+```
+git -C <target> remote add origin <url>        # if it has none
+git -C <target> push -u origin <branch>
+sil sync enable --world <w> --curator
+```
+
+`--curator` needs `remote: push` or `pr` on the world. Enable fills
+`machine_id` from the host name (pass `--machine-id <slug>` to choose), writes
+the config, creates the sync tree, exports, and pulls once so the default
+branch is recorded. It exits 1 if that pull could not record it, with the
+reason.
+
+### Later machines
+
+Clone the repo into the target path, then enable without `--curator`:
+
+```
+git clone <url> <target>
+sil sync enable --world <w>
+```
+
+A target whose history is unrelated to origin's default branch is refused
+with a message to clone instead. Move it away and clone.
+
+### Day to day
+
+The worker syncs on every pass. To do it now: `sil sync now [--world <w>]`
+(takes the worker lock, pushes regardless of the interval, fetches, pulls).
+`sil sync status [--world <w>] [--json]` shows per world the machine id and
+role, the last export, push, fetch and pull, exported, row-without-world and
+quarantined counts, each step's last error, the last pull's note, kept links
+and ready error, and the peers seen in the sync tree with their `updated`
+time. `sil status` and the console Overview show one sync line per world.
+
+### Switching the curator
+
+Moving pending proposals between machines is not supported. On the old
+curator, accept or reject what is pending, then demote it and publish that:
+
+```
+sil sync enable --world <w>          # old curator: curator off
+sil sync now --world <w>
+sil sync enable --world <w> --curator  # new curator, after a sync now there
+```
+
+`--curator` refuses while another machine's `MACHINE.json` says it is the
+curator with pending proposals. Aliases stay on the old curator; the new one
+starts without them.
+
+### When a pull does not move
+
+- **Ahead of origin** (`<branch> is ahead of origin's <branch>`): a local
+  commit on the default branch was never published, which blocks every later
+  accept. Check it with `git -C <target> fetch origin` and
+  `git -C <target> log origin/<branch>..<branch>`, then
+  `git -C <target> push origin <branch>`.
+- **Default branch renamed** (`origin's default branch changed from <old> to
+  <new>`): reads keep using `<old>` until a pull reaches `<new>`. Run
+  `git -C <target> fetch origin` and `git -C <target> switch <new>`, then
+  `sil sync now --world <w>`.
+- **Dirty tree or another branch checked out**: commit or stash, switch back
+  to the default branch, then `sil sync now`.
+- **Link problems** (kept links, `link_error` or `ready_tip_error` after an
+  accept): `sil artifacts relink --world <w>` relinks every live skill and
+  agent; the next pull reconciles from there.
+
+`sil sync disable --world <w>` stops syncing; the sync tree and the branch
+stay. Changing `machine_id` later orphans the old directory in `sil-data`.
+
 ## Rotating API keys
 
 Edit the env var named by `llm.yaml`'s `api_key_env` (or your shell profile), then

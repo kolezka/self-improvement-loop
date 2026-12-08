@@ -44,6 +44,10 @@ session ──hooks──▶ usage events + reflection queue        (fast, one b
 4. **Nothing reaches a shared remote without a human.** Curriculum stages branches in
    a scratch worktree of the target repo. Accept happens in the web UI (or CLI) and
    is bound to a `reviewed_state` digest of exactly what the human saw.
+   One recorded exception: on a synced world the worker pushes the `sil-data`
+   branch of the target (reflections and feedback events, unredacted) to its
+   `origin` without asking. The operator owns every machine and the repo and
+   chose this; the default branch keeps the human gate. See Multi-machine sync.
 5. **Feedback is data the planner reads.** Usage, fires, helpful/misfire votes and
    human `/feedback` entries become per-artifact scorecards. The planner proposes
    `refine` and `retire-candidate`; a human decides.
@@ -399,10 +403,47 @@ otherwise a nonzero code is reported as a process observation.
 
 Full contract, limits and commands: `docs/OPENCLAW.md`.
 
+## Multi-machine sync (`@sil/sync`)
+
+Opt-in per world (`sync:` in config.yaml). Several machines of one operator
+share a world through its target repo:
+
+- **Default branch.** Every machine pulls it (`pullDefault` in `@sil/review`):
+  fetch, then `merge --ff-only` only when the default branch is checked out
+  with a clean tree, then links are reconciled from the old and new ledger.
+  The default branch name comes from origin's HEAD and is recorded in
+  `refs/sil/origin-head` only after a pull reaches it; synced reads that need
+  it refuse until then.
+- **`sil-data`.** An orphan branch, checked out in a second worktree at
+  `<data dir>/worlds/<world>/sync/`, never in the operator's checkout. Each
+  machine writes only `machines/<id>/`: `MACHINE.json` (id, hostname,
+  curator, pending proposals, updated), byte copies of its reflections and
+  immutable event batches. Only rows whose `world` is the synced world are
+  exported. Pushes are batched on `push_interval_minutes`.
+- **Curator.** Exactly one machine per world has `curator: true`. It stages,
+  accepts and rejects, and reads peer evidence from the sync tree beside its
+  own store (foreign evidence never enters the local store). Every other
+  machine refuses those actions with the curator's `machine_id`.
+
+Sync state (last export, push, fetch, pull, the per-step errors and the last
+pull result) is the `sync_state` document in loop state. Each failure is
+recorded and shown in `sil status`, `sil sync status` and the console; it
+never stops reflection or curriculum on the data already present.
+
+Commands: `sil sync enable --world <w> [--curator] [--machine-id <id>]`,
+`sil sync disable --world <w>`, `sil sync now [--world <w>]`,
+`sil sync status [--world <w>] [--json]`. Design record:
+`docs/superpowers/specs/2026-12-08-multi-machine-sync-design.md`.
+
 ## Worker (`sil worker --once | --loop`)
 
 Under `worker.lock`:
 
+0. **Sync.** For each synced world, in order: `ensureDataTree`, `exportNew`,
+   `pushIfDue`, `fetchData` (curator only), `pullDefault`. A failed step is
+   recorded in the sync state and the run summary (`sync.<world>`), and the
+   steps after it still run. A pull that moves nothing is logged with its
+   reason, note, kept links and ready error.
 1. **Reflect.** For each pending queue entry that is `ended` or idle for
    `idle_minutes` and has at least `min_tool_uses`: build an evidence pack
    (`evidencePack` in `@sil/transcript`), list existing pattern slugs for the world,
@@ -423,7 +464,8 @@ Under `worker.lock`:
    waits on one chunk at most. Then `trimStreams` keeps `hook_runs` at 40000
    rows, `nudge_fires` at 5000 and `payload_samples` at 2000 per world, oldest
    rows first.
-3. **Curriculum.** If the interval elapsed: `run(world, cfg, { apply: true })` in `@sil/curriculum`, the V1
+3. **Curriculum.** Skipped on a synced world where this machine is not the
+   curator. If the interval elapsed: `run(world, cfg, { apply: true })` in `@sil/curriculum`, the V1
    gate stack (route, rule-writability, lint, integrity, judge) against a scratch
    worktree; stages branches, never pushes.
 4. **Export.** If the world configures Outline, push new reflections (best effort).

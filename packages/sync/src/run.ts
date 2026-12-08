@@ -7,6 +7,9 @@ import { statSync } from "node:fs";
 import { git as curriculumGit } from "@sil/curriculum";
 
 const NO_HOOKS = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"];
+// The tree holds exact bytes: the operator's line-ending conversion must not
+// rewrite a checkout or a staged file.
+const EXACT_BYTES = ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "core.safecrlf=false"];
 // A local git command that has not answered in a minute is stuck, not slow.
 const LOCAL_TIMEOUT_MS = 60_000;
 // A remote that has not answered in two minutes is down, not slow.
@@ -35,7 +38,7 @@ export function run(repo: string, args: string[], opts: RunOptions = {}): RunRes
   const started = Date.now();
   let proc;
   try {
-    proc = Bun.spawnSync(["git", ...NO_HOOKS, ...args], {
+    proc = Bun.spawnSync(["git", ...NO_HOOKS, ...EXACT_BYTES, ...args], {
       cwd: repo,
       env,
       stdin: opts.stdin === undefined ? "ignore" : Buffer.from(opts.stdin),

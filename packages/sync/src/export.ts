@@ -83,10 +83,31 @@ function isWorldReflection(tmp: string, bytes: Buffer, world: string, label: str
   }
 }
 
+/** Whether HEAD of the data tree holds `rel` as a plain blob that is a valid
+ * reflection of `world`. The blob is judged, never its checkout, which
+ * line-ending conversion or a stray edit can change. */
+function committedCopyIsValid(dir: string, world: string, rel: string, label: string): boolean {
+  for (const entry of g(dir, ["ls-tree", "-z", "HEAD", "--", rel]).split("\0").filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    const [mode, type, id] = entry.slice(0, tab).split(" ");
+    if (entry.slice(tab + 1) !== rel || mode !== "100644" || type !== "blob" || !id) continue;
+    const blob = catBlobs(dir, [id])[0]!;
+    const tmp = tempFile(world, blob);
+    try {
+      return isWorldReflection(tmp, blob, world, label);
+    } finally {
+      unlinkSync(tmp);
+    }
+  }
+  return false;
+}
+
 /** Copy this world's valid reflection files whose copy is missing or differs.
  * Symlinks and non-files are ignored; other worlds' and invalid files are
  * never copied, and a copy of one already in the tree is removed. */
-function copyReflections(world: string, dest: string): { copied: number; skipped: number } {
+function copyReflections(world: string, dir: string, self: string): { copied: number; skipped: number } {
+  const destRel = `machines/${self}/reflections`;
+  const dest = join(dir, destRel);
   const src = paths.reflectionsDir(world);
   try {
     if (!lstatSync(src).isDirectory()) throw new SyncError(`${src} is a symlink or not a directory; reflections are not exported through it`);
@@ -112,8 +133,14 @@ function copyReflections(world: string, dest: string): { copied: number; skipped
     const tmp = tempFile(world, bytes);
     if (!isWorldReflection(tmp, bytes, world, e.name)) {
       unlinkSync(tmp);
-      // The copy goes only when it is this same invalid file or invalid itself; a valid committed copy stays.
-      if (present !== null && (present.equals(bytes) || !isWorldReflection(to, present, world, e.name))) unlinkSync(to);
+      const rel = `${destRel}/${e.name}`;
+      if (committedCopyIsValid(dir, world, rel, e.name)) {
+        // A valid committed copy stays, and its checkout goes back to those bytes.
+        g(dir, ["--literal-pathspecs", "checkout", "-q", "HEAD", "--", rel]);
+      } else if (present !== null && (present.equals(bytes) || !isWorldReflection(to, present, world, e.name))) {
+        // An uncommitted copy goes only when it is this same invalid file or invalid itself.
+        unlinkSync(to);
+      }
       skipped += 1;
       continue;
     }
@@ -182,7 +209,7 @@ export function exportNew(world: World, opts: ExportOptions = {}): ExportResult 
       atomicPut(world.name, join(dir, events, stream, `${String(seq).padStart(SEQ_WIDTH, "0")}.jsonl`), `${lines.join("\n")}\n`);
     }
 
-    const refl = copyReflections(world.name, join(dir, "machines", self, "reflections"));
+    const refl = copyReflections(world.name, dir, self);
     refreshClaim(world, dir, self);
     opts.interrupt?.("written");
     const own = [`machines/${self}`];

@@ -285,11 +285,13 @@ function integrate(world: World, dir: string, remote: string): void {
   if (isAncestor(dir, remote, "HEAD")) return;
   const base = run(dir, ["merge-base", "HEAD", remote]);
   if (base.code === 0) {
-    const res = run(dir, ["merge", "-q", "--no-edit", remote]);
+    // The operator's merge options for the branch (--no-commit, --squash) would leave HEAD without the remote.
+    const res = run(dir, ["-c", `branch.${BRANCH}.mergeOptions=`, "merge", "-q", "--no-edit", "--commit", "--ff", remote]);
     if (res.code !== 0) {
       run(dir, ["merge", "--abort"]);
       throw new SyncError(`merging origin/${BRANCH} failed: ${(res.stderr || res.stdout.toString()).trim()}`);
     }
+    requireContains(dir, remote);
     return;
   }
   if (base.code !== 1) throw new SyncError(`git merge-base HEAD ${remote}: ${(base.stderr || base.stdout.toString()).trim()}`);
@@ -306,6 +308,14 @@ function integrate(world: World, dir: string, remote: string): void {
     run(dir, ["rebase", "--abort"]);
     throw new SyncError(`rebasing onto origin/${BRANCH} failed: ${(res.stderr || res.stdout.toString()).trim()}`);
   }
+  requireContains(dir, remote);
+}
+
+/** Throw unless HEAD of the data tree has `remote` in its history. A leased
+ * push of any other HEAD would replace the peers' commits on origin. */
+function requireContains(dir: string, remote: string): void {
+  if (isAncestor(dir, remote, "HEAD")) return;
+  throw new SyncError(`the local ${BRANCH} head does not contain origin/${BRANCH} at ${remote}; not pushing over it`);
 }
 
 /** Record that origin had sil-data at `sha`. Kept in the sync state, not in a
@@ -318,7 +328,7 @@ function markSeen(world: string, sha: string): void {
 /** Fetch origin's sil-data and integrate it. The remote head, or null when
  * origin has never had sil-data. A branch fetched or pushed before that is
  * gone from origin now throws SyncError. */
-function fetchAndIntegrate(world: World, dir: string): string | null {
+function fetchAndIntegrate(world: World, dir: string, opts: FetchOptions = {}): string | null {
   const head = remoteHead(targetRoot(world));
   if (head === null) {
     const seen = seenEvidence(world, dir);
@@ -326,6 +336,7 @@ function fetchAndIntegrate(world: World, dir: string): string | null {
     return null;
   }
   markSeen(world.name, head);
+  opts.interrupt?.("listed");
   const remote = fetchBranch(dir);
   markSeen(world.name, remote);
   integrate(world, dir, remote);
@@ -340,17 +351,24 @@ function seenEvidence(world: World, dir: string): string | null {
   const seen = readSyncState(world.name).remote_seen;
   if (seen !== null) return `it was seen at ${seen}`;
   if (refExists(dir, REMOTE_REF)) return `${REMOTE_REF} exists`;
-  const self = selfId(world);
-  const peers = g(dir, ["ls-tree", "-d", "--name-only", "HEAD", "machines/"]).split("\n").filter((p) => p !== "" && p !== `machines/${self}`);
-  if (peers.length > 0) return `the local history has ${peers[0]}`;
+  // Every commit, not only HEAD: a peer dir removed since still proves the branch was shared.
+  const own = `machines/${selfId(world)}/`;
+  const touched = g(dir, ["-c", "core.quotePath=false", "log", "--root", "-m", "--no-renames", "--format=", "--name-only", "HEAD", "--", "machines/"]).split("\n");
+  const peer = touched.find((p) => p.startsWith("machines/") && !p.startsWith(own));
+  if (peer !== undefined) return `the local history has ${peer.split("/").slice(0, 2).join("/")}`;
   return null;
 }
 
+export interface FetchOptions {
+  /** Called after `ls-remote` answered and before the fetch. Tests use it to move or break origin there. */
+  interrupt?: (point: "listed") => void;
+}
+
 /** Fetch origin's sil-data into the data tree without pushing. */
-export function fetchData(world: World): void {
+export function fetchData(world: World, opts: FetchOptions = {}): void {
   recorded(world.name, "fetch", () => {
     const dir = ensureDataTree(world);
-    fetchAndIntegrate(world, dir);
+    fetchAndIntegrate(world, dir, opts);
     const s = readSyncState(world.name);
     writeSyncState(world.name, { ...s, last_fetch: new Date().toISOString(), errors: { ...s.errors, fetch: null } });
   });
@@ -379,10 +397,12 @@ export function pushIfDue(world: World, now: Date, force = false, opts: PushOpti
     }
     opts.beforePush?.(1);
     // Only the push that creates the branch, with nothing ever seen, expects it absent.
+    if (remote !== null) requireContains(dir, remote);
     let res = pushBranch(dir, remote ?? "");
     if (res.code !== 0) {
       const again = fetchAndIntegrate(world, dir);
       opts.beforePush?.(2);
+      if (again !== null) requireContains(dir, again);
       res = pushBranch(dir, again ?? "");
       if (res.code !== 0) throw new SyncError(`git push origin HEAD:refs/heads/${BRANCH}: ${(res.stderr || res.stdout.toString()).trim() || `exited ${res.code}`}`);
     }

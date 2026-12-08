@@ -4,7 +4,7 @@
 // reviewed_state refuses before the drafter is ever called).
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths, ReviewError, targetRoot, type World } from "@sil/core";
 import { branchName, git, run, type RunOptions } from "@sil/curriculum";
@@ -20,6 +20,7 @@ import {
   installFakeNudge,
   makeCfg,
   makeWorld,
+  reflectionBody,
   skillDraft,
   silEnv,
   type TestEnv,
@@ -261,5 +262,29 @@ describe("revise", () => {
     expect(fake.calls).toHaveLength(0);
     const after = review.detail(world, cfg(), PATTERN);
     expect(after.commit).toBe(before.commit);
+  });
+});
+
+describe("revise on a sync curator", () => {
+  test("a peer's lesson reaches the drafter and grounds the revision", async () => {
+    const world = makeWorld({ sync: { enabled: true, machine_id: "desktop", push_interval_minutes: 30, curator: true } });
+    addReflections(world, PATTERN, 1);
+    const peerLesson = "Before merging, replay the flamegraph capture against the staging profiler snapshot.";
+    for (const [machine, day] of [["laptop", "2026-09-05"], ["tablet", "2026-09-06"]] as const) {
+      const dir = join(paths.syncDir(world.name), "machines", machine, "reflections");
+      mkdirSync(dir, { recursive: true });
+      const id = `${day}-${PATTERN}-peer`;
+      writeFileSync(join(dir, `${id}.md`), `---\nid: ${id}\nworld: ${world.name}\ncreated: ${day}\n---\n${reflectionBody(PATTERN, day, peerLesson)}`);
+    }
+    initTarget(world);
+    await stage(world);
+    const before = review.detail(world, cfg(), PATTERN);
+    const peerQuote = "replay the flamegraph capture against the staging profiler snapshot before merging";
+    const fake = new FakeChat({ draft: skillDraft(PATTERN, peerQuote) });
+
+    const result = await review.revise(world, cfg(), PATTERN, before.reviewed_state, "Say what to do before merging.", { chat: fake.fn });
+
+    expect(fake.calls[0]!.messages.some((m) => m.content.includes(peerLesson))).toBe(true);
+    expect(result.detail.body).toContain(peerQuote);
   });
 });

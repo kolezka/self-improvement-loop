@@ -2,13 +2,13 @@
 // synced event lines alongside this machine's own.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AliasSemanticConfig, fsx, ledgerPath, paths, type Config, type World } from "@sil/core";
-import { closeState } from "@sil/statedb";
-import { saveLedger } from "@sil/store";
-import { scorecardDiagnostics, scorecards } from "../src/index.ts";
+import { AliasSemanticConfig, fsx, ledgerPath, paths, RULE_END, RULE_START, targetRoot, type Config, type Ledger, type World } from "@sil/core";
+import { appendRecord, closeState } from "@sil/statedb";
+import { managedRuleRevisions, managedRuleText, saveLedger } from "@sil/store";
+import { complaints, scorecardDiagnostics, scorecards } from "../src/index.ts";
 import { restoreEnv, setSilDirs } from "../../transcript/test/fixture.ts";
 
 let tmpDir: string;
@@ -131,5 +131,46 @@ describe("scorecards on the sync curator", () => {
 
     expect(scorecardDiagnostics(w, cfg([w]), { now: NOW }).peer_problems).toEqual(["tablet/broken.md", "laptop events/human/00000001.jsonl line 1"]);
     expect(scorecardDiagnostics(world("default", false), cfg([w]), { now: NOW }).peer_problems).toEqual([]);
+  });
+
+  test("peer delivery receipts count as their own sessions beside colliding local ones; a malformed one is named, not fatal to the rest", () => {
+    const w = world();
+    promotedRule(w);
+    mkdirSync(targetRoot(w), { recursive: true });
+    writeFileSync(join(targetRoot(w), "RULES.md"), `${RULE_START}\n- Read every caller. <!--rule:${PATTERN}-->\n${RULE_END}\n`);
+    const ledger = JSON.parse(readFileSync(ledgerPath(w), "utf8")) as Ledger;
+    const token = managedRuleRevisions(managedRuleText(w), ledger.entries).get(PATTERN)!.token;
+    const receipt = { world: w.name, session_id: "s-0", ts: daysAgo(1), revisions: [token] };
+    appendRecord("openclaw_rule_deliveries", receipt);
+    peerBatch(w.name, "laptop", "openclaw_rule_deliveries", [peerLine("laptop", 1, receipt), peerLine("laptop", 2, { ...receipt, session_id: "s-1" }), "{not json"]);
+
+    expect(cardOf(w).confirmed_delivery_since_revision).toEqual({ sessions: 3 });
+    expect(scorecardDiagnostics(w, cfg([w]), { now: NOW }).peer_problems).toEqual(["laptop events/openclaw_rule_deliveries/00000001.jsonl line 3"]);
+    expect(() => cardOf(w, true)).toThrow(/peer openclaw_rule_deliveries of world "default" has 1 malformed entry: laptop/);
+  });
+
+  test("a peer receipt that is JSON but not a valid receipt is skipped and named in a tolerant build, and fails a strict one", () => {
+    const w = world();
+    promotedRule(w);
+    mkdirSync(targetRoot(w), { recursive: true });
+    writeFileSync(join(targetRoot(w), "RULES.md"), `${RULE_START}\n- Read every caller. <!--rule:${PATTERN}-->\n${RULE_END}\n`);
+    const ledger = JSON.parse(readFileSync(ledgerPath(w), "utf8")) as Ledger;
+    const token = managedRuleRevisions(managedRuleText(w), ledger.entries).get(PATTERN)!.token;
+    appendRecord("openclaw_rule_deliveries", { world: w.name, session_id: "s-0", ts: daysAgo(1), revisions: [token] });
+    peerBatch(w.name, "laptop", "openclaw_rule_deliveries", [peerLine("laptop", 1, { world: w.name, session_id: "s-9", ts: daysAgo(1), revisions: false })]);
+
+    expect(cardOf(w).confirmed_delivery_since_revision).toEqual({ sessions: 1 });
+    expect(scorecardDiagnostics(w, cfg([w]), { now: NOW }).peer_problems).toEqual(["laptop openclaw_rule_deliveries receipt laptop/s-9 is not a valid receipt"]);
+    expect(() => cardOf(w, true)).toThrow(/OpenClaw rule delivery evidence cannot be read/);
+  });
+
+  test("complaints include a peer's misfire reasons and bad-vote notes", () => {
+    const w = world();
+    promotedRule(w);
+    peerBatch(w.name, "laptop", "critic", [peerLine("laptop", 1, { ts: daysAgo(2), world: w.name, ref: REF, verdict: "misfired", reason: "fired on docs", reflection_id: "r1" })]);
+    peerBatch(w.name, "tablet", "human", [peerLine("tablet", 1, { ts: daysAgo(1), world: w.name, ref: REF, vote: "bad", note: "too noisy", session_id: null })]);
+
+    expect(complaints(w, cfg([w]), REF)).toEqual(["fired on docs", "too noisy"]);
+    expect(complaints(world("default", false), cfg([w]), REF)).toEqual([]);
   });
 });

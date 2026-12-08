@@ -2,13 +2,15 @@
 // evidence; a non-curator counts only its own.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { paths, type World } from "@sil/core";
-import { branchName, evidenceDirs, git, plan, run, type RunOptions } from "@sil/curriculum";
+import { ledgerPath, paths, RULE_END, RULE_START, ruleTag, Scorecard, type World } from "@sil/core";
+import { branchName, evidenceDirs, git, plan, reflectionHeads, reflections, run, type RunOptions } from "@sil/curriculum";
+import { saveLedger, writeReflection } from "@sil/store";
 import { reject } from "../../review/src/index.ts";
 import {
   cleanupEnv,
+  commitFile,
   FakeChat,
   fakeGateRunner,
   initTarget,
@@ -16,6 +18,7 @@ import {
   makeCfg,
   makeWorld,
   reflectionBody,
+  ruleBody,
   silEnv,
   skillDraft,
   type TestEnv,
@@ -118,5 +121,77 @@ describe("evidence on the sync curator", () => {
 
     const other = await run(syncWorld(false), makeCfg({ threshold: 3 }), opts({ apply: false }));
     expect(other.peer_problems).toEqual([]);
+  });
+});
+
+const syncLine = (machine: string, row: number, body: Record<string, unknown>): string => JSON.stringify({ ...body, _src: { machine, row } });
+
+function peerBatch(world: World, machine: string, stream: string, lines: string[]): string {
+  const dir = join(paths.syncDir(world.name), "machines", machine, "events", stream);
+  mkdirSync(dir, { recursive: true });
+  const p = join(dir, "00000001.jsonl");
+  writeFileSync(p, lines.map((l) => `${l}\n`).join(""));
+  return p;
+}
+
+describe("a scorecard refine on the sync curator", () => {
+  const REF = `rule:${PATTERN}`;
+  const card = () => Scorecard.parse({ ref: REF, type: "rule", name: PATTERN, misfired: 1, human_bad: 1, helpful: 0, proposal: "refine", reason: "misfires" });
+
+  function seedLive(world: World): string {
+    const repo = initTarget(world);
+    commitFile(repo, "RULES.md", `# Rules\n\n${RULE_START}\n- Run \`rg\` over the changed symbol before calling the change safe. ${ruleTag(PATTERN)}\n${RULE_END}\n`, "chore: rules");
+    saveLedger(ledgerPath(world), {
+      version: 1,
+      entries: {
+        [PATTERN]: { pattern: PATTERN, promoted_at_count: 17, rejected_at_count: 20, status: "promoted", artifact_type: "rule", served_by: { type: "rule", path: "RULES.md" }, last_updated: "2026-09-01T00:00:00Z", promoted_at: null, revised_at: null, revisions: 0, commit: null, feedback: null },
+      },
+    });
+    commitFile(repo, "promotions.json", readFileSync(ledgerPath(world), "utf8"), "chore: ledger");
+    return repo;
+  }
+
+  test("two peer complaints and no local ones ground the refine", async () => {
+    const world = syncWorld(true);
+    seedLive(world);
+    const misfire = "It let me call the change safe before I ran rg over the changed symbol.";
+    const note = "It skipped the graphify inventory on a wrapped consumer.";
+    peerBatch(world, "laptop", "critic", [syncLine("laptop", 1, { ts: "2026-09-20T00:00:00Z", world: world.name, ref: REF, verdict: "misfired", reason: misfire, reflection_id: "r1" })]);
+    peerBatch(world, "tablet", "human", [syncLine("tablet", 1, { ts: "2026-09-21T00:00:00Z", world: world.name, ref: REF, vote: "bad", note, session_id: null })]);
+    const chat = new FakeChat({ draft: { artifact: ruleBody() } });
+
+    const report = await run(world, makeCfg(), opts({ apply: true, chat: chat.fn, cards: [card()] }));
+
+    expect(report.gated_out[PATTERN]).toBeUndefined();
+    expect(chat.promptsFor("drafter")[0]).toContain(misfire);
+    expect(chat.promptsFor("drafter")[0]).toContain(note);
+  });
+
+  test.skipIf(process.getuid?.() === 0)("an unreadable peer batch is a recorded scorecard error, not an empty scorecard set", async () => {
+    const world = syncWorld(true);
+    splitEvidence(world);
+    initTarget(world);
+    const batch = peerBatch(world, "laptop", "human", [syncLine("laptop", 1, { ts: "2026-09-21T00:00:00Z", world: world.name, ref: "rule:x", vote: "bad", note: "", session_id: null })]);
+    chmodSync(batch, 0o000);
+    try {
+      const report = await run(world, makeCfg({ threshold: 3 }), opts({ apply: false }));
+      expect(report.scorecard_error).toMatch(/peer batch events\/human\/00000001\.jsonl of machine "laptop" in world "default" cannot be read/);
+      // The run still plans from reflections, as a local scorecard failure always did.
+      expect(report.staged).toEqual([PATTERN]);
+
+      const local = await run(syncWorld(false), makeCfg({ threshold: 3 }), opts({ apply: false }));
+      expect(local.scorecard_error).toBeNull();
+    } finally {
+      chmodSync(batch, 0o644);
+    }
+  });
+});
+
+describe("the tolerant wrappers resolve aliases by own key", () => {
+  test("a pattern named constructor keeps its name with no aliases file", () => {
+    const world = makeWorld();
+    writeReflection(world.name, { id: "r-constructor", created: "2026-09-01" }, reflectionBody("constructor", "2026-09-01"));
+    expect(reflections(world).map((r) => r.pattern)).toEqual(["constructor"]);
+    expect(reflectionHeads(world).map((r) => r.pattern)).toEqual(["constructor"]);
   });
 });

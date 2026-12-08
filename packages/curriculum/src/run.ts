@@ -65,7 +65,7 @@ import {
   plan,
   reflections,
   scorecardByPattern,
-  scorecards,
+  liveScorecards,
   sourcesText,
   workedSections,
 } from "./plan.ts";
@@ -223,6 +223,7 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
     dropped: {},
     escalations: [],
     peer_problems: [],
+    scorecard_error: null,
     started: fsx.nowIso(),
     finished: null,
     error: null,
@@ -239,7 +240,12 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
   // attempts. Spending it while planning would burn slots on patterns that later
   // gate out (a lint or judge refusal), stranding viable ones at over-cap and
   // staging nothing. The cap is enforced below, on successes.
-  const cards = opts.cards ?? scorecards(world, cfg);
+  let cards = opts.cards;
+  if (cards === undefined) {
+    const live = liveScorecards(world, cfg);
+    cards = live.cards;
+    report.scorecard_error = live.error;
+  }
   const planned = opts.actions ? { actions: opts.actions } : plan(world, cfg, { extraDirs: opts.extraDirs ?? [], cards, items, enforceCap: false });
   const cap = cfg.promotion.per_run_cap;
 

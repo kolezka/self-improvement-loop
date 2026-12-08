@@ -607,6 +607,8 @@ export const RunReport = z.object({
   escalations: z.array(Escalation).default([]),
   // On a sync curator: peer reflections this run could not read and so did not count.
   peer_problems: z.array(z.string()).default([]),
+  // Why the run planned with no scorecards, when building them failed.
+  scorecard_error: z.string().nullable().default(null),
   started: isoTs,
   finished: isoTs.nullable().default(null),
   error: z.string().nullable().default(null),

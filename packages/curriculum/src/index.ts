@@ -77,6 +77,7 @@ export {
   reflections,
   reflectionsStrict,
   scorecardByPattern,
+  liveScorecards,
   scorecards,
   sourcesText,
   watermark,

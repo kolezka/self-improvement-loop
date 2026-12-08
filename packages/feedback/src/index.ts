@@ -129,13 +129,15 @@ export function complaints(world: World, cfg: Config, ref: string, since?: strin
   };
 
   const known = refsByName(installedArtifacts(world, cfg));
-  for (const ev of readRecords("critic", "tolerant").records) {
+  // Peer lines a tolerant read skips are already named by the scorecard diagnostics.
+  const skipped: string[] = [];
+  for (const ev of evidenceRecords(world, "critic", "tolerant", skipped)) {
     if (ev["verdict"] !== "misfired" || ev["world"] !== world.name) continue;
     const rawRef = ev["ref"];
     if (!rawRef || resolveBareRef(String(rawRef), known) !== ref) continue;
     push(ev["ts"], ev["reason"]);
   }
-  for (const ev of readRecords("human", "tolerant").records) {
+  for (const ev of evidenceRecords(world, "human", "tolerant", skipped)) {
     if (ev["vote"] !== "bad" || ev["world"] !== world.name || ev["ref"] !== ref) continue;
     push(ev["ts"], ev["note"]);
   }
@@ -152,17 +154,9 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
   // Every log lives in loop state, read strict for the consoles and tolerant
   // for the worker's rebuild and the planner; the labels are STREAMS'.
   const mode = strict ? "strict" : "tolerant";
-  // On the sync curator every peer's lines of a synced stream are evidence
-  // too; elsewhere only this machine's.
   const self = curatorSelf(world);
   const peerProblems = self === null ? [] : peerReflectionProblems(world.name, self);
-  const readStream = (stream: Stream): Record<string, unknown>[] => {
-    const local = readRecords(stream, mode).records;
-    if (self === null || !SYNC_STREAMS.includes(stream)) return local;
-    const peer = readPeerEvents(world.name, stream, self, mode);
-    for (const b of peer.bad) peerProblems.push(b.line === 0 ? `${b.machine} ${b.file}` : `${b.machine} ${b.file} line ${b.line}`);
-    return [...local, ...peer.records];
-  };
+  const readStream = (stream: Stream): Record<string, unknown>[] => evidenceRecords(world, stream, mode, peerProblems);
   const ledger = strict ? loadLedger(ledgerPath(world)) : loadLedgerSafe(world);
   // Frozen before usage, fires or human feedback add anything: a bare critic
   // ref may only resolve against this world's own installed artifacts, never
@@ -303,7 +297,7 @@ function buildScorecards(world: World, cfg: Config, opts: ScorecardOptions = {})
     }
   }
 
-  const delivered = confirmedRuleSessions(world, ledger, strict, now);
+  const delivered = confirmedRuleSessions(world, ledger, strict, now, peerProblems);
   const splitRates = new Map<string, NonNullable<Scorecard["split_recurrence"]>>();
   for (const entry of Object.values(ledger.entries)) {
     const evaluation = entry.proposal_evaluation;
@@ -386,21 +380,52 @@ function curatorSelf(world: World): string | null {
   return self;
 }
 
-function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, now: Date): Map<string, { sessions: number }> {
+/** A stream's evidence for `world`: this machine's records, plus on the sync
+ * curator every peer's lines of a synced stream, session ids qualified. A peer
+ * line a tolerant read skips is named in `problems`; a strict read throws. */
+function evidenceRecords(world: World, stream: Stream, mode: "strict" | "tolerant", problems: string[]): Record<string, unknown>[] {
+  const local = readRecords(stream, mode).records;
+  const self = curatorSelf(world);
+  if (self === null || !SYNC_STREAMS.includes(stream)) return local;
+  const peer = readPeerEvents(world.name, stream, self, mode);
+  for (const b of peer.bad) problems.push(b.line === 0 ? `${b.machine} ${b.file}` : `${b.machine} ${b.file} line ${b.line}`);
+  return [...local, ...peer.records];
+}
+
+function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, now: Date, peerProblems: string[]): Map<string, { sessions: number }> {
   const none = new Map<string, { sessions: number }>();
   if (!world.rules_inject || !Object.values(ledger.entries).some((entry) => entry.status === "promoted" && servedType(entry) === "rule")) return none;
   try {
     const live = managedRuleRevisions(managedRuleText(world), ledger.entries);
     if (live.size === 0) return none;
     const sessionsByPattern = new Map<string, Set<string>>();
-    const receipts = readRecords("openclaw_rule_deliveries", "strict").records;
+    // `written` is the receipt as its machine wrote it; `sid` the session key,
+    // qualified for a peer's so it stays apart from a local session of that name.
+    const receipts: { written: Record<string, unknown>; sid: unknown; peer: string | null }[] = readRecords("openclaw_rule_deliveries", "strict").records.map((r) => ({ written: r, sid: r["session_id"], peer: null }));
     const self = curatorSelf(world);
-    if (self !== null) receipts.push(...readPeerEvents(world.name, "openclaw_rule_deliveries", self, "strict").records);
-    for (const raw of receipts) {
-      if (raw["world"] !== world.name) continue;
-      const event = OpenClawRuleDelivery.safeParse(raw);
+    if (self !== null) {
+      // A local receipt problem still voids every receipt, as before; a peer's
+      // is that machine's problem, named and skipped by a tolerant build.
+      const peer = readPeerEvents(world.name, "openclaw_rule_deliveries", self, strict ? "strict" : "tolerant");
+      for (const b of peer.bad) peerProblems.push(b.line === 0 ? `${b.machine} ${b.file}` : `${b.machine} ${b.file} line ${b.line}`);
+      for (const r of peer.records) {
+        const sid = r["session_id"];
+        // readPeerEvents qualified a string id as "<machine>/<id>"; a machine id is a slug, so the first "/" splits it.
+        const cut = typeof sid === "string" ? sid.indexOf("/") : -1;
+        receipts.push({ written: cut === -1 ? r : { ...r, session_id: (sid as string).slice(cut + 1) }, sid, peer: cut === -1 ? "a peer" : (sid as string).slice(0, cut) });
+      }
+    }
+    for (const { written, sid, peer } of receipts) {
+      if (written["world"] !== world.name) continue;
+      const event = OpenClawRuleDelivery.safeParse(written);
       const deliveredAt = event.success ? parseTs(event.data.ts) : null;
-      if (!event.success || deliveredAt === null) throw new StateReadError("invalid OpenClaw rule delivery receipt");
+      if (!event.success || deliveredAt === null) {
+        if (peer !== null && !strict) {
+          peerProblems.push(`${peer} openclaw_rule_deliveries receipt ${String(sid)} is not a valid receipt`);
+          continue;
+        }
+        throw new StateReadError("invalid OpenClaw rule delivery receipt");
+      }
       if (deliveredAt > now) continue;
       for (const token of event.data.revisions) {
         const pattern = token.slice(0, token.indexOf(":"));
@@ -408,7 +433,7 @@ function confirmedRuleSessions(world: World, ledger: Ledger, strict: boolean, no
         const acceptedAt = parseTs(revision?.acceptedAt);
         if (revision?.token !== token || acceptedAt === null || deliveredAt < acceptedAt) continue;
         const sessions = sessionsByPattern.get(pattern) ?? new Set<string>();
-        sessions.add(event.data.session_id);
+        sessions.add(peer === null ? event.data.session_id : String(sid));
         sessionsByPattern.set(pattern, sessions);
       }
     }

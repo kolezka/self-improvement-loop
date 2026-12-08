@@ -9,10 +9,10 @@
 // touched; only the artifact commit moves.
 
 import { type Config, ReviewError, type ReviewDetail, targetRoot, type World } from "@sil/core";
-import { artifacts, draftCaps, git, lint, prompts, sameArtifact } from "@sil/curriculum";
+import { artifacts, draftCaps, git, lint, prompts, reflections, sameArtifact } from "@sil/curriculum";
 import * as providers from "@sil/providers";
 import type { ChatFn } from "@sil/providers";
-import { listReflections, recordProposalEvent } from "@sil/store";
+import { recordProposalEvent } from "@sil/store";
 import { detail, diff, withTree, withWorkerLock } from "./index.ts";
 import { snapshot } from "./snapshot.ts";
 
@@ -66,7 +66,8 @@ export async function revise(
   const artifactType = current.artifact_type;
   const existing = artifactType === "rule" ? artifacts.stripRuleTag(current.body, pattern) : current.body;
 
-  const lessons = listReflections(world.name)
+  // The curriculum wrapper: aliased, and on a sync curator every peer's lessons too.
+  const lessons = reflections(world)
     .filter((r) => r.pattern === pattern)
     .map((r) => r.lesson);
 

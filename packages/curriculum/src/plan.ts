@@ -76,7 +76,7 @@ export function reflectionsStrict(world: World, extraDirs: ExtraDir[] = []): Ref
 export function reflections(world: World, extraDirs: ExtraDir[] = []): Reflection[] {
   const aliases = loadAliases(world.name);
   return listReflections(world.name, evidenceDirs(world, extraDirs)).map((r) => {
-    const canonical = aliases[r.pattern] ?? r.pattern;
+    const canonical = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });
 }
@@ -94,7 +94,7 @@ export function reflectionHeadsStrict(world: World, extraDirs: ExtraDir[] = []):
 export function reflectionHeads(world: World, extraDirs: ExtraDir[] = []): ReflectionHead[] {
   const aliases = loadAliases(world.name);
   return listReflectionHeads(world.name, evidenceDirs(world, extraDirs)).map((r) => {
-    const canonical = aliases[r.pattern] ?? r.pattern;
+    const canonical = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });
 }
@@ -278,11 +278,17 @@ export function loadPayloadCorpus(world?: World | null): Record<string, unknown>
  * `now` is injectable so a caller pinning the plan's clock (tests) pins the
  * staleness and rate windows underneath it too, not just `redraftPolicy`. */
 export function scorecards(world: World, cfg: Config, opts: { now?: Date } = {}): Scorecard[] {
+  return liveScorecards(world, cfg, opts).cards;
+}
+
+/** As scorecards(), with the reason when there are none because the build
+ * failed, so a run can record it rather than read it as no signal. */
+export function liveScorecards(world: World, cfg: Config, opts: { now?: Date } = {}): { cards: Scorecard[]; error: string | null } {
   try {
-    return [...feedback.scorecards(world, cfg, opts)];
-  } catch {
+    return { cards: [...feedback.scorecards(world, cfg, opts)], error: null };
+  } catch (err) {
     // A missing scorecard is no proposal, not a crash.
-    return [];
+    return { cards: [], error: err instanceof Error ? err.message : String(err) };
   }
 }
 

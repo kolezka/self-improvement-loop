@@ -60,13 +60,21 @@ export const failure = (args: string[], res: RunResult): SyncError =>
 
 /** A failed call to origin, with what git or the remote wrote masked against
  * origin's fetch and push URLs: a credential in either must not reach an
- * error, the sync state or a log. */
-export function remoteFailure(repo: string, args: string[], res: RunResult): SyncError {
+ * error, the sync state or a log. Never throws: a URL lookup that fails is
+ * skipped and the text is masked with what was found. */
+export function remoteFailure(repo: string, args: string[], res: RunResult, lookup: (repo: string, args: string[]) => RunResult = run): SyncError {
   // Every URL: a remote can have several, and each push URL its own credential.
   // Gathered before any masking, so the secrets of all of them are weighed together.
   const urls: string[] = [];
   for (const which of [["--all"], ["--push", "--all"]]) {
-    const listed = run(repo, ["remote", "get-url", ...which, "origin"]);
+    let listed: RunResult;
+    try {
+      listed = lookup(repo, ["remote", "get-url", ...which, "origin"]);
+    } catch {
+      // A lookup that cannot run costs its URLs only: the other still counts,
+      // and the diagnostic below is the error worth reporting.
+      continue;
+    }
     if (listed.code !== 0) continue;
     urls.push(...listed.stdout.toString().split("\n").map((u) => u.trim()).filter(Boolean));
   }

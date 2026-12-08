@@ -456,10 +456,12 @@ Under `worker.lock`:
    points at, so a world nested inside keeps its links. Every configured
    target is walked one component at a time (symlinks followed, `..` applied
    to where the walk has got to, missing trailing components appended to the
-   deepest existing directory), never collapsed lexically. A configured
+   deepest existing directory), never collapsed lexically; the part that exists is compared in its on-disk
+   spelling. A configured
    target that cannot be walked (a dangling or looping symlink, an
    unsearchable directory) leaves every link under this world's target in
-   place, listed as kept with the reason.
+   place, listed as kept with the reason, and counts as a reconciliation
+   problem: neither ready ref is written, so the next pull scans again.
 1. **Reflect.** For each pending queue entry that is `ended` or idle for
    `idle_minutes` and has at least `min_tool_uses`: build an evidence pack
    (`evidencePack` in `@sil/transcript`), list existing pattern slugs for the world,

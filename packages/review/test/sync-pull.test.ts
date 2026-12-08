@@ -1414,3 +1414,75 @@ describe("fix round 4", () => {
     expect(out.removed).toEqual([childLink]);
   });
 });
+
+describe("fix round 5", () => {
+  /** A stale link of the follower's own in the shared link dir. */
+  function strayLink(m: Machines): string {
+    mkdirSync(join(m.follower, "skills", "stray"), { recursive: true });
+    const stray = join(dirname(skillLink()), "stray");
+    mkdirSync(dirname(stray), { recursive: true });
+    symlinkSync(join(m.follower, "skills", "stray"), stray);
+    return stray;
+  }
+
+  test("a nested world configured in another letter case of its directory keeps its link", () => {
+    const m = machines();
+    const real = join(m.follower, "nested-target");
+    mkdirSync(join(real, "skills", "child-skill"), { recursive: true });
+    const variant = join(m.follower, "NESTED-TARGET");
+    // Only a case-insensitive filesystem has two spellings of one directory.
+    if (!existsSync(variant)) return;
+    const child = makeWorld({ name: "child", target: variant, repos: [join(env.tmp, "child-repo")] });
+    const childLink = join(dirname(skillLink()), "child-skill");
+    mkdirSync(dirname(childLink), { recursive: true });
+    const linkTarget = join(real, "skills", "child-skill");
+    symlinkSync(linkTarget, childLink);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world, child] }));
+
+    expect(out.removed).toEqual([]);
+    expect(readlinkSync(childLink)).toBe(linkTarget);
+    expect(out.problems).toEqual([]);
+  });
+
+  test("an owner configured in another letter case still owns its links", () => {
+    const m = machines();
+    const variant = join(dirname(m.follower), "FOLLOWER");
+    if (!existsSync(variant)) return;
+    const stray = strayLink(m);
+    const world = makeWorld({ target: variant });
+
+    const out = review.pullDefault(world, makeCfg({ worlds: [world] }));
+
+    expect(out.removed).toEqual([stray]);
+  });
+
+  test("an unresolvable other target blocks readiness; once repaired the next pull removes the stale link and records it", () => {
+    const m = machines();
+    const stray = strayLink(m);
+    symlinkSync(join(env.tmp, "nowhere"), join(env.tmp, "dangling"));
+    const childTarget = join(env.tmp, "dangling", "nested-target");
+    const child = makeWorld({ name: "child", target: childTarget, repos: [join(env.tmp, "child-repo")] });
+    const cfg = makeCfg({ worlds: [m.world, child] });
+    const reason = `cannot tell where the target ${childTarget} leads (${join(realpathSync(env.tmp), "dangling")} is a dangling symlink); ownership unknown`;
+
+    const first = review.pullDefault(m.world, cfg);
+
+    expect(first.removed).toEqual([]);
+    expect(lstatSync(stray).isSymbolicLink()).toBe(true);
+    expect(first.kept.map((k) => [k.link, k.reason])).toEqual([[stray, reason]]);
+    expect(first.problems).toEqual([`${stray}: ${reason}`]);
+    expect(first.ready_error).toBeNull();
+    expect(git.readReadyTip(m.follower)).toBeNull();
+    expect(git.readOriginHead(m.follower)).toBeNull();
+
+    // The child's target now leads somewhere, outside the follower.
+    mkdirSync(join(env.tmp, "nowhere"));
+    const second = review.pullDefault(m.world, cfg);
+
+    expect(second.removed).toEqual([stray]);
+    expect(second.problems).toEqual([]);
+    expect(git.readReadyTip(m.follower)).toBe(head(m.follower));
+    expect(git.readOriginHead(m.follower)).toBe("main");
+  });
+});

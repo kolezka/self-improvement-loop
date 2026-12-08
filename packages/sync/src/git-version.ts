@@ -6,21 +6,38 @@ import { run, SyncError } from "./run.ts";
 const MIN_MAJOR = 2;
 const MIN_MINOR = 46;
 
-let probe: (() => string) | null = null;
+interface VersionAnswer {
+  code: number | null;
+  stdout: string;
+}
+
+let probe: (() => VersionAnswer) | null = null;
 // The refusal, or null when git is new enough; undefined until asked.
 let verdict: string | null | undefined;
 
-/** For tests: answer in place of `git version`. Null restores the real git.
+/** For tests: answer in place of `git version`; a string is an exit 0. Null restores the real git.
  * Either way the next check asks again. */
-export function setGitVersionProbe(fn: (() => string) | null): void {
-  probe = fn;
+export function setGitVersionProbe(fn: (() => string | VersionAnswer) | null): void {
+  probe =
+    fn === null
+      ? null
+      : () => {
+          const answer = fn();
+          return typeof answer === "string" ? { code: 0, stdout: answer } : answer;
+        };
   verdict = undefined;
 }
 
 function ask(): string {
-  if (probe !== null) return probe();
-  const res = run(process.cwd(), ["version"]);
-  return res.code === 0 ? res.stdout.toString() : res.stderr;
+  let answer: VersionAnswer;
+  if (probe !== null) answer = probe();
+  else {
+    const res = run(process.cwd(), ["version"]);
+    answer = { code: res.code, stdout: res.stdout.toString() };
+  }
+  // A git that failed says nothing about its version, whatever it printed.
+  if (answer.code !== 0) throw new SyncError(`git version exited ${answer.code}`);
+  return answer.stdout;
 }
 
 function judge(): string | null {

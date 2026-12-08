@@ -1381,9 +1381,21 @@ export type ReapOutcome = { kind: "absent" } | { kind: "removed" } | { kind: "ke
 
 class OwnershipUnknown extends Error {}
 
+/** `at`, an existing path free of symlinks, as the filesystem spells it:
+ * the walk keeps a plain component as the caller wrote it. */
+function onDisk(at: string): string {
+  try {
+    return realpathSync(at);
+  } catch (err) {
+    throw new OwnershipUnknown(`${at}: ${fsx.errnoCode(err)}`);
+  }
+}
+
 /** Where absolute path `p` physically leads, walked one component at a time
  * so `..` applies to where the walk has got to, never lexically before it.
- * A missing plain component ends the walk with the rest appended. Any step
+ * A missing plain component ends the walk with the rest appended. The part
+ * that exists comes back in its on-disk spelling, so two letter cases of one
+ * directory on a case-insensitive filesystem compare equal. Any step
  * through an existing non-directory (`file/..`, `file/.`, `file/`), a
  * symlink that dangles or loops, a `.` or `..` past a missing component or
  * out of a directory that cannot be searched, or any other error throws
@@ -1416,7 +1428,7 @@ function physicalPath(p: string): string {
       if (fsx.errnoCode(err) !== "ENOENT") throw new OwnershipUnknown(`${next}: ${fsx.errnoCode(err)}`);
       const rest = parts.slice(i + 1);
       if (rest.includes("..") || rest.includes(".")) throw new OwnershipUnknown(`${next} is missing and the path steps through it`);
-      return join(next, ...rest);
+      return join(onDisk(at), c, ...rest);
     }
     if (!st.isSymbolicLink()) {
       at = next;
@@ -1432,7 +1444,7 @@ function physicalPath(p: string): string {
     }
   }
   if (trailingSlash && !atIsDir) throw new OwnershipUnknown(`${at} is not a directory`);
-  return at;
+  return onDisk(at);
 }
 
 /** An absolute form of `p` with every `..` left for the physical walk:
@@ -1959,7 +1971,8 @@ export function pullDefault(world: World, cfg: Config): PullResult {
     // A scanned entry that is not ours was never a candidate: not worth a
     // line. One that may be ours, were another target readable, is.
     else if (out.kind === "kept" && (out.owned || out.unknown || !scanned)) kept.push({ pattern, link, reason: out.reason });
-    if (out.kind === "kept" && out.owned) problems.push(`${link}: ${out.reason}`);
+    // Unknown too: not reconciled, so readiness waits and the next pull scans again.
+    if (out.kind === "kept" && (out.owned || out.unknown)) problems.push(`${link}: ${out.reason}`);
   }
   pullProbe?.(repo, "reaped");
   const links = relinkWorld(world, cfg, { liveness: "head" });

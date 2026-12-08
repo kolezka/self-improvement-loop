@@ -10,7 +10,7 @@ import { git } from "@sil/curriculum";
 import { appendRecord, closeState, openState, saveDoc } from "@sil/statedb";
 import { readPeerEvents, writeReflection } from "@sil/store";
 import { emptySyncState, ensureDataTree, exportNew, fetchData, pushIfDue, readSyncState, requireSyncGit, setGitVersionProbe, SyncError, writeSyncState } from "../src/index.ts";
-import { remoteFailure } from "../src/run.ts";
+import { remoteFailure, type RunResult } from "../src/run.ts";
 
 const W = "default";
 const ENV_KEYS = ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_PLUGIN_ROOT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"];
@@ -1262,5 +1262,40 @@ describe("fix round 4: git version gate", () => {
     const installed = /^git version (\d+)\.(\d+)/.exec(git.git(tmp, ["version"]))!;
     const newEnough = Number(installed[1]) > 2 || (Number(installed[1]) === 2 && Number(installed[2]) >= 46);
     expect(thrown(() => requireSyncGit()) === undefined).toBe(newEnough);
+  });
+});
+
+describe("fix round 5", () => {
+  afterEach(() => setGitVersionProbe(null));
+
+  const failed = { code: 128, stdout: Buffer.alloc(0), stderr: "fatal: https://bot:s3cretvalue@host.invalid/repo.git refused; pushtok3nvalue and fetchtok3nvalue denied\n" };
+  const listing = (urls: string): RunResult => ({ code: 0, stdout: Buffer.from(urls), stderr: "" });
+
+  test("a URL lookup that throws does not lose the other lookup or the mask", () => {
+    for (const thrower of [0, 1]) {
+      let calls = 0;
+      const lookup = (_repo: string, args: string[]): RunResult => {
+        if (calls++ === thrower) throw new SyncError("git remote get-url could not start: spawn failed");
+        return listing(args.includes("--push") ? "ssh://git:pushtok3nvalue@one.invalid/r.git\n" : "ssh://git:fetchtok3nvalue@two.invalid/r.git\n");
+      };
+      const err = remoteFailure(tmp, ["push", "origin"], failed, lookup);
+      expect(calls).toBe(2);
+      const [push, fetch] = thrower === 0 ? ["***", "fetchtok3nvalue"] : ["pushtok3nvalue", "***"];
+      expect(err.message).toBe(`git push origin: fatal: https://***@host.invalid/repo.git refused; ${push} and ${fetch} denied`);
+    }
+  });
+
+  test("with git unable to start for either lookup, the diagnostic is still masked and returned", () => {
+    const err = thrown(() => remoteFailure(join(tmp, "no-such-dir"), ["fetch", "origin"], failed));
+    expect(err).toBeUndefined();
+    const out = remoteFailure(join(tmp, "no-such-dir"), ["fetch", "origin"], failed);
+    expect(out.message).toBe("git fetch origin: fatal: https://***@host.invalid/repo.git refused; pushtok3nvalue and fetchtok3nvalue denied");
+  });
+
+  test("a git version that exits nonzero is refused whatever it printed", () => {
+    setGitVersionProbe(() => ({ code: 1, stdout: "git version 2.54.0\n" }));
+    expect(thrown(() => requireSyncGit())?.message).toBe("sil sync needs git 2.46 or newer (git version exited 1)");
+    setGitVersionProbe(() => ({ code: 0, stdout: "git version 2.54.0\n" }));
+    expect(thrown(() => requireSyncGit())).toBeUndefined();
   });
 });

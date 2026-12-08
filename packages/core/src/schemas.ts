@@ -1,5 +1,6 @@
 // Domain schemas. zod is the single source of truth; types are inferred.
 
+import { resolve } from "node:path";
 import { z } from "zod";
 import { targetRoot } from "./config.ts";
 import { duplicateWorldRepo, duplicateWorldRepoProblem } from "./hook-snapshot.ts";
@@ -53,7 +54,7 @@ export type PatchRepo = z.infer<typeof PatchRepo>;
 export const Sync = z.object({
   enabled: z.boolean().default(false),
   machine_id: z.string().nullable().default(null),
-  push_interval_minutes: z.number().default(30),
+  push_interval_minutes: z.number().int().positive().default(30),
   curator: z.boolean().default(false),
 });
 export type Sync = z.infer<typeof Sync>;
@@ -202,7 +203,7 @@ export const Config = z.object({
     if (world.sync.curator && world.remote === "none") {
       ctx.addIssue({ code: "custom", path: ["worlds", index, "sync", "curator"], message: "sync curator requires remote push or pr" });
     }
-    const target = targetRoot(world);
+    const target = resolve(targetRoot(world));
     if (targets.has(target)) {
       ctx.addIssue({ code: "custom", path: ["worlds", index, "target"], message: "synced worlds may not share a target" });
     }

@@ -46,6 +46,24 @@ test("two synced worlds may not share a resolved target", () => {
   expect(() => Config.parse({ worlds: [w("a", null), w("b", join(tmp, "worlds", "a", "learned"))] })).toThrow(/share.*target/);
 });
 
+test("synced target comparison ignores trailing slashes", () => {
+  const sync = { enabled: true, machine_id: "mac" };
+  expect(() => Config.parse({ worlds: [{ name: "a", target: "~/t", sync }, { name: "b", target: "~/t/", sync }] })).toThrow(/share.*target/);
+});
+
+test("synced target comparison resolves parent segments", () => {
+  const sync = { enabled: true, machine_id: "mac" };
+  expect(() => Config.parse({ worlds: [{ name: "a", target: `${tmp}/x/t`, sync }, { name: "b", target: `${tmp}/x/../x/t`, sync }] })).toThrow(/share.*target/);
+});
+
+test.each([0, -5, 1.5])("push interval rejects %s", (push_interval_minutes) => {
+  expect(() => Config.parse({ worlds: [{ name: "w", sync: { enabled: true, machine_id: "mac", push_interval_minutes } }] })).toThrow(/push_interval_minutes/);
+});
+
+test("push interval accepts positive integers", () => {
+  expect(Config.parse({ worlds: [{ name: "w", sync: { enabled: true, machine_id: "mac", push_interval_minutes: 1 } }] }).worlds[0]!.sync!.push_interval_minutes).toBe(1);
+});
+
 test("syncDir sits under the world's data dir", () => {
   expect(paths.syncDir("w")).toBe(join(paths.dataDir(), "worlds", "w", "sync"));
   expect(paths.syncDir("../w")).toBe(join(paths.worldDir("../w"), "sync"));

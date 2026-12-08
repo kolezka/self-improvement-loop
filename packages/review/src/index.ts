@@ -1198,7 +1198,8 @@ export function relink(world: World, pattern: string, artifactType: ArtifactType
     // Retired: the one guarded unlink pull also uses. A link it cannot prove
     // is this world's stays, as another world's link always has.
     if (!live) {
-      reapLink(link, dirname(source));
+      const out = reapLink(link, dirname(source));
+      if (out.kind === "kept" && out.owned) throw new LinkReapError(`${link}: ${out.reason}`);
       return null;
     }
     // Worlds may share a link dir. A link that resolves to something real
@@ -1217,6 +1218,10 @@ export function relink(world: World, pattern: string, artifactType: ArtifactType
   return link;
 }
 
+/** This world's own link could not be removed. Unlike a hand-written file at
+ * another type's path, this is never silent. */
+class LinkReapError extends ReviewError {}
+
 function refuseReplace(link: string): string {
   return `${link} already exists and is not a symlink; refusing to replace it. Move it aside and relink.`;
 }
@@ -1230,15 +1235,19 @@ function refuseReplace(link: string): string {
  * live one alone. */
 function relinkAll(world: World, pattern: string, artifactType: ArtifactType): string | null {
   const link = relink(world, pattern, artifactType);
+  const failed: string[] = [];
   for (const other of ["skill", "agent"] as const) {
     if (other === artifactType) continue;
     try {
       relink(world, pattern, other);
-    } catch {
+    } catch (e) {
       // A hand-written directory at the other type's link path is not this
-      // pattern's link and is never replaced. Nothing to reap, nothing to say.
+      // pattern's link and is never replaced: nothing to say. Our own link
+      // that would not go is.
+      if (e instanceof LinkReapError) failed.push(e.message);
     }
   }
+  if (failed.length > 0) throw new ReviewError(failed.join("; "));
   return link;
 }
 
@@ -1293,51 +1302,78 @@ function realOr(p: string): string {
   }
 }
 
-export type ReapOutcome = { kind: "absent" } | { kind: "removed" } | { kind: "kept"; reason: string };
+export type ReapOutcome = { kind: "absent" } | { kind: "removed" } | { kind: "kept"; reason: string; owned: boolean };
 
-/** `p` with every symlink resolved, including in the ancestors of a suffix
- * that does not exist. Only ENOENT walks up: any other failure (ELOOP,
- * EACCES) throws, because then nobody knows where the path leads. */
-function realThroughAncestors(p: string): string {
-  let head = p;
-  const tail: string[] = [];
-  for (;;) {
-    try {
-      return join(realpathSync(head), ...tail);
-    } catch (err) {
-      if (fsx.errnoCode(err) !== "ENOENT") throw err;
+class OwnershipUnknown extends Error {}
+
+/** Where absolute path `p` physically leads, walked one component at a time
+ * so `..` applies to where the walk has got to, never lexically before it.
+ * A missing plain component ends the walk with the rest appended; a symlink
+ * that dangles or loops, a `..` past a missing component, or any other error
+ * throws OwnershipUnknown. */
+function physicalPath(p: string): string {
+  const parts = p.split("/").filter((c) => c !== "" && c !== ".");
+  let at = "/";
+  for (let i = 0; i < parts.length; i++) {
+    const c = parts[i]!;
+    if (c === "..") {
+      at = dirname(at);
+      continue;
     }
-    const up = dirname(head);
-    if (up === head) return p;
-    tail.unshift(basename(head));
-    head = up;
+    const next = join(at, c);
+    let isLink: boolean;
+    try {
+      isLink = lstatSync(next).isSymbolicLink();
+    } catch (err) {
+      if (fsx.errnoCode(err) !== "ENOENT") throw new OwnershipUnknown(`${next}: ${fsx.errnoCode(err)}`);
+      const rest = parts.slice(i + 1);
+      if (rest.includes("..")) throw new OwnershipUnknown(`${next} is missing and the path climbs out of it`);
+      return join(next, ...rest);
+    }
+    if (!isLink) {
+      at = next;
+      continue;
+    }
+    try {
+      at = realpathSync(next);
+    } catch (err) {
+      const code = fsx.errnoCode(err);
+      throw new OwnershipUnknown(code === "ENOENT" ? `${next} is a dangling symlink` : `${next}: ${code}`);
+    }
   }
+  return at;
 }
 
-/** Remove `link` only when it is a symlink whose target, resolved through
- * every existing ancestor, lies inside `owner`. Anything else stays and says
- * why; only a missing link is absent. Never throws. */
+/** Remove `link` only when it is a symlink whose target physically lies
+ * inside `owner`. Anything else stays and says why; `owned` marks a link
+ * proven ours that still could not be removed. Only a missing link is
+ * absent. Never throws. */
 export function reapLink(link: string, owner: string): ReapOutcome {
-  let current: string;
+  let raw: string;
   try {
-    if (!lstatSync(link).isSymbolicLink()) return { kind: "kept", reason: "not a symlink; never removed" };
-    current = resolve(dirname(link), readlinkSync(link));
+    if (!lstatSync(link).isSymbolicLink()) return { kind: "kept", reason: "not a symlink; never removed", owned: false };
+    raw = readlinkSync(link);
   } catch (err) {
     if (fsx.errnoCode(err) === "ENOENT") return { kind: "absent" };
-    return { kind: "kept", reason: `cannot read the link: ${fsx.errnoCode(err)}` };
+    return { kind: "kept", reason: `cannot read the link: ${fsx.errnoCode(err)}`, owned: false };
   }
+  // Joined, not resolved: resolve() would collapse `..` before the walk.
+  const target = raw.startsWith("/") ? raw : `${dirname(link)}/${raw}`;
   let inside: boolean;
   try {
-    inside = isWithin(realThroughAncestors(current), realThroughAncestors(resolve(owner)));
+    // The owner walks the same way: retiring a world's only skill can remove
+    // the skills dir itself.
+    inside = isWithin(physicalPath(target), physicalPath(resolve(owner)));
   } catch (err) {
-    return { kind: "kept", reason: `cannot resolve where ${current} leads: ${fsx.errnoCode(err)}` };
+    const why = err instanceof OwnershipUnknown ? err.message : fsx.errnoCode(err);
+    return { kind: "kept", reason: `cannot tell where ${raw} leads (${why}); ownership unknown`, owned: false };
   }
-  if (!inside) return { kind: "kept", reason: `points to ${current}, outside ${resolve(owner)}` };
+  if (!inside) return { kind: "kept", reason: `points to ${raw}, outside ${owner}`, owned: false };
   try {
     unlinkSync(link);
   } catch (err) {
     if (fsx.errnoCode(err) === "ENOENT") return { kind: "absent" };
-    return { kind: "kept", reason: `cannot remove the link: ${fsx.errnoCode(err)}` };
+    return { kind: "kept", reason: `cannot remove the link: ${fsx.errnoCode(err)}`, owned: true };
   }
   return { kind: "removed" };
 }
@@ -1387,19 +1423,29 @@ function strayLinks(world: World, cfg: Config, ownDirs: string[]): StrayLink[] {
  * made by hand. Strays are reported, never deleted. A real file or directory at
  * a link path is refused per item, so one hand-written skill does not stop the
  * rest of the repair. */
+/** The link type a ledger row is served by: a promoted, loop-owned row whose
+ * served type is a skill or an agent. Removal on pull and repair both ask
+ * this, so one never recreates what the other removed. */
+function servedLinkType(entry: PromotionEntry | undefined): "skill" | "agent" | null {
+  if (!entry || entry.status !== "promoted" || entry.external_path || entry.served_by?.type === "none") return null;
+  const atype = entryType(entry);
+  return atype === "skill" || atype === "agent" ? atype : null;
+}
+
 export function relinkWorld(world: World, cfg: Config, opts: { dryRun?: boolean } = {}): RelinkWorldResult {
   const ownDir = resolve(worldClaudeConfigDir(world));
   const ownDirs = [resolve(worldSkillsLinkDir(world)), join(ownDir, "agents")].map(realOr);
   const ledger = loadLedger(world);
+  const repo = targetRoot(world);
+  let headSha: string | null = null;
+  const committed = (rel: string): boolean => pullInTree(repo, (headSha ??= pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"])), rel);
   const items: RelinkItem[] = [];
   for (const pattern of Object.keys(ledger.entries).sort()) {
-    const entry = ledger.entries[pattern]!;
-    const atype = entry.artifact_type;
-    if ((atype !== "skill" && atype !== "agent") || entry.external_path) continue;
-    // A retirement is the ledger's word, even with its file still on disk.
-    if (entry.status === "retired") continue;
+    const atype = servedLinkType(ledger.entries[pattern]);
+    if (!atype) continue;
     const info = artifacts.linkInfo(world, atype, pattern);
-    if (!info || !existsSync(info.full)) continue;
+    // Live means committed: an untracked copy is not what the ledger serves.
+    if (!info || !existsSync(info.full) || !committed(artifacts.artifactRel(world, atype, pattern))) continue;
     const planned = plannedLink(info.link, info.source);
     const item: RelinkItem = { pattern, artifact_type: atype, link: info.link, ...planned };
     if (!opts.dryRun && planned.action !== "unchanged" && planned.action !== "refused") {
@@ -1464,13 +1510,35 @@ function pullGit(repo: string, args: string[], network = false): git.GitResult {
   return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString(), signal, elapsedMs, timedOut: false };
 }
 
-function pullFailure(args: string[], res: git.GitResult): GitError {
-  return new GitError(`git ${args.join(" ")}: ${(res.stderr || res.stdout).trim() || `exited ${res.code}`}`, res.stderr);
+/** `text` with `url` named as `origin` and any URL userinfo masked, so a
+ * credential in the remote URL never reaches an error or a log. */
+export function redactRemote(text: string, url = ""): string {
+  const named = url ? text.split(url).join("origin") : text;
+  return named.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]*@/gi, "$1***@");
+}
+
+function pullFailure(args: string[], res: git.GitResult, url = ""): GitError {
+  const msg = `git ${args.join(" ")}: ${(res.stderr || res.stdout).trim() || `exited ${res.code}`}`;
+  return new GitError(redactRemote(msg, url), redactRemote(res.stderr, url));
 }
 
 function pullGitOk(repo: string, args: string[], network = false): string {
   const res = pullGit(repo, args, network);
   if (res.code !== 0) throw pullFailure(args, res);
+  return res.stdout.trim();
+}
+
+/** A network call naming the remote by URL. Every failure, including a
+ * timeout, is reported with the URL redacted. */
+function pullRemoteOk(repo: string, url: string, args: string[]): string {
+  let res: git.GitResult;
+  try {
+    res = pullGit(repo, args, true);
+  } catch (e) {
+    if (e instanceof GitError) throw new GitError(redactRemote(e.message, url), redactRemote(e.stderr, url));
+    throw e;
+  }
+  if (res.code !== 0) throw pullFailure(args, res, url);
   return res.stdout.trim();
 }
 
@@ -1507,7 +1575,7 @@ function pullLedgerAt(world: World, repo: string, sha: string): Ledger {
 
 /** The branch the remote's HEAD names, or null when it reports no symref. */
 function remoteDefault(repo: string, url: string): string | null {
-  const out = pullGitOk(repo, ["ls-remote", "--symref", "--", url, "HEAD"], true);
+  const out = pullRemoteOk(repo, url, ["ls-remote", "--symref", "--", url, "HEAD"]);
   for (const line of out.split("\n")) {
     const m = /^ref: refs\/heads\/(\S+)\tHEAD$/.exec(line);
     if (m) return m[1]!;
@@ -1549,9 +1617,9 @@ export function setPullProbe(fn: ((repo: string) => void) | null): void {
  * the same one at the new commit, by the ledger and the new commit's tree,
  * never by what is on disk. Returns the old type, or null. */
 function droppedLinkType(world: World, repo: string, to: string, before: PromotionEntry, after: PromotionEntry | undefined): "skill" | "agent" | null {
-  const oldType = entryType(before);
-  if ((oldType !== "skill" && oldType !== "agent") || before.status !== "promoted" || before.external_path) return null;
-  if (!after || after.status !== "promoted" || after.external_path || entryType(after) !== oldType) return oldType;
+  const oldType = servedLinkType(before);
+  if (!oldType) return null;
+  if (servedLinkType(after) !== oldType) return oldType;
   return pullInTree(repo, to, artifacts.artifactRel(world, oldType, before.pattern)) ? null : oldType;
 }
 
@@ -1583,7 +1651,9 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   if (dirty.length > 0) return still(dirtyReason(dirty));
 
   const pullRef = `refs/sil/pull/${branch}`;
-  pullGitOk(repo, ["fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", url, `+${want}:${pullRef}`], true);
+  // --refmap= keeps only the explicit destination, even when the URL string
+  // also names a configured remote with its own fetch mappings.
+  pullRemoteOk(repo, url, ["fetch", "--refmap=", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", url, `+${want}:${pullRef}`]);
   const to = pullGitOk(repo, ["rev-parse", "--verify", `${pullRef}^{commit}`]);
   pullProbe?.(repo);
   if (to === from) return still(null);
@@ -1613,7 +1683,7 @@ export function pullDefault(world: World, cfg: Config): PullResult {
   if (now !== to) throw new GitError(`after merge --ff-only ${to}, HEAD is ${now}`);
 
   const root = targetRoot(world);
-  const removed: string[] = [];
+  const reaped: { pattern: string; link: string }[] = [];
   const kept: KeptLink[] = [];
   for (const pattern of Object.keys(before.entries).sort()) {
     const atype = droppedLinkType(world, repo, to, before.entries[pattern]!, Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined);
@@ -1621,10 +1691,21 @@ export function pullDefault(world: World, cfg: Config): PullResult {
     const info = artifacts.linkInfo(world, atype, pattern);
     if (!info) continue;
     const out = reapLink(info.link, root);
-    if (out.kind === "removed") removed.push(info.link);
+    if (out.kind === "removed") reaped.push({ pattern, link: info.link });
     else if (out.kind === "kept") kept.push({ pattern, link: info.link, reason: out.reason });
   }
-  return { pulled: true, from, to, reason: null, links: relinkWorld(world, cfg), removed, kept };
+  const links = relinkWorld(world, cfg);
+  const gone: string[] = [];
+  for (const { pattern, link } of reaped) {
+    try {
+      lstatSync(link);
+      kept.push({ pattern, link, reason: "relinked by the repair pass" });
+    } catch (err) {
+      if (fsx.errnoCode(err) !== "ENOENT") throw err;
+      gone.push(link);
+    }
+  }
+  return { pulled: true, from, to, reason: null, links, removed: gone, kept };
 }
 
 export { INLINE_TYPES, type InlineType, register, type RegisterOptions, type RegisterResult } from "./register.ts";

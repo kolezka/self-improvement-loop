@@ -2,7 +2,7 @@
 // origin and reconciles skill and agent links from the ledger diff.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { GitError, type World } from "@sil/core";
 import { git } from "@sil/curriculum";
@@ -481,4 +481,168 @@ test("a re-home that leaves the old skill file on disk removes the skill link", 
   expect(out.removed).toEqual([skillLink()]);
   expect(() => lstatSync(skillLink())).toThrow();
   expect(out.links!.items.map((i) => [i.artifact_type, i.action])).toEqual([["agent", "linked"]]);
+});
+
+// --- fix round 2 -------------------------------------------------------------
+
+function promotedRow(extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({ version: 1, entries: { [P]: { pattern: P, status: "promoted", artifact_type: "skill", ...extra } } }, null, 2) + "\n";
+}
+
+const agentLink = (): string => join(env.root, "claude", "agents", `${P}.md`);
+const remoteRefs = (repo: string): string[] => refs(repo).split("\n").filter((l) => l.startsWith("refs/remotes/"));
+
+describe("round 2: the fetch writes only its private ref", () => {
+  test("a configured remote whose name equals origin's URL string adds no refs/remotes", () => {
+    const m = machines();
+    g(m.follower, ["remote", "set-url", "origin", "mirror"]);
+    g(m.follower, ["config", "remote.mirror.url", m.origin]);
+    g(m.follower, ["config", "remote.mirror.fetch", "+refs/heads/*:refs/remotes/origin/hijack/*"]);
+    const before = remoteRefs(m.follower);
+    const sha = acceptSkill(m);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+
+    expect(out.to).toBe(sha);
+    expect(remoteRefs(m.follower)).toEqual(before);
+  });
+});
+
+describe("round 2: removal and repair agree on what is served", () => {
+  test("a served_by re-home to an agent: skill link gone, agent link present", () => {
+    const m = machines();
+    acceptSkill(m);
+    const config = makeCfg({ worlds: [m.world] });
+    review.pullDefault(m.world, config);
+    write(m.curator, `agents/${P}.md`, skillBody(P));
+    write(m.curator, "promotions.json", promotedRow({ served_by: { type: "agent", path: `agents/${P}.md` } }));
+    commitAll(m.curator, [`agents/${P}.md`, "promotions.json"], `feat(agent): re-home ${P} via served_by`);
+    g(m.curator, ["push", "-q", "origin", "main"]);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(existsSync(join(m.follower, "skills", P, "SKILL.md"))).toBe(true);
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(out.links!.items.map((i) => [i.artifact_type, i.action])).toEqual([["agent", "linked"]]);
+    expect(realpathSync(agentLink())).toBe(realpathSync(join(m.follower, "agents", `${P}.md`)));
+  });
+
+  test("an artifact missing from the commit but present untracked: link gone and stays gone", () => {
+    const m = machines();
+    write(m.curator, "promotions.json", promotedRow());
+    commitAll(m.curator, ["promotions.json"], "chore: row without its file");
+    g(m.curator, ["push", "-q", "origin", "main"]);
+    const config = makeCfg({ worlds: [m.world] });
+    review.pullDefault(m.world, config);
+    write(m.follower, `skills/${P}/SKILL.md`, skillBody(P));
+    mkdirSync(dirname(skillLink()), { recursive: true });
+    symlinkSync(join(m.follower, "skills", P), skillLink(), "dir");
+    write(m.curator, "other.txt", "x\n");
+    commitAll(m.curator, ["other.txt"], "chore: move");
+    g(m.curator, ["push", "-q", "origin", "main"]);
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.pulled).toBe(true);
+    expect(out.removed).toEqual([skillLink()]);
+    expect(() => lstatSync(skillLink())).toThrow();
+    expect(out.links!.items).toEqual([]);
+    review.relinkWorld(m.world, config);
+    expect(() => lstatSync(skillLink())).toThrow();
+  });
+});
+
+describe("round 2: ownership is resolved strictly", () => {
+  function linkedThenRetired(target: string): { m: Machines; config: ReturnType<typeof makeCfg> } {
+    const m = machines();
+    acceptSkill(m);
+    const config = makeCfg({ worlds: [m.world] });
+    review.pullDefault(m.world, config);
+    rmSync(skillLink());
+    symlinkSync(target, skillLink(), "dir");
+    retireSkill(m);
+    return { m, config };
+  }
+
+  test("a dangling intermediate symlink makes ownership unknown", () => {
+    const m0 = join(env.tmp, "follower");
+    // `dead` sits inside the target but leads nowhere.
+    const through = join(m0, "dead", P);
+    const { m, config } = linkedThenRetired(through);
+    symlinkSync(join(env.tmp, "nowhere", "at-all"), join(m.follower, "dead"), "dir");
+    writeFileSync(join(m.follower, ".git", "info", "exclude"), "dead\n", "utf8");
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.removed).toEqual([]);
+    expect(out.kept.map((k) => k.link)).toEqual([skillLink()]);
+    expect(out.kept[0]!.reason).toContain("dangling");
+    expect(readlinkSync(skillLink())).toBe(through);
+  });
+
+  test("`..` is applied after symlink traversal, not before", () => {
+    const m0 = join(env.tmp, "follower");
+    // Lexically this is <target>/skills/P; physically `escape/..` is env.tmp.
+    const through = `${m0}/escape/../skills/${P}`;
+    const { m, config } = linkedThenRetired(through);
+    mkdirSync(join(env.tmp, "elsewhere", "inner"), { recursive: true });
+    symlinkSync(join(env.tmp, "elsewhere", "inner"), join(m.follower, "escape"), "dir");
+    writeFileSync(join(m.follower, ".git", "info", "exclude"), "escape\n", "utf8");
+
+    const out = review.pullDefault(m.world, config);
+
+    expect(out.removed).toEqual([]);
+    expect(out.kept.map((k) => k.link)).toEqual([skillLink()]);
+    expect(readlinkSync(skillLink())).toBe(through);
+  });
+});
+
+describe("round 2: remote URLs never reach an error", () => {
+  test("a failing fetch from a URL with credentials names no credential", () => {
+    const m = machines();
+    acceptSkill(m);
+    const shim = join(env.tmp, "ssh-shim.sh");
+    writeFileSync(shim, '#!/bin/sh\nfor a; do last=$a; done\nexec sh -c "$last"\n', { mode: 0o755 });
+    g(m.follower, ["remote", "set-url", "origin", `ssh://alice:s3cret@example.invalid${realpathSync(m.origin)}`]);
+    // A file where the private ref's directory must go: ls-remote works, the fetch cannot write.
+    mkdirSync(join(m.follower, ".git", "refs", "sil"), { recursive: true });
+    writeFileSync(join(m.follower, ".git", "refs", "sil", "pull"), "", "utf8");
+    const saved = process.env["GIT_SSH_COMMAND"];
+    process.env["GIT_SSH_COMMAND"] = shim;
+    let caught: unknown;
+    try {
+      review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+    } catch (e) {
+      caught = e;
+    } finally {
+      if (saved === undefined) delete process.env["GIT_SSH_COMMAND"];
+      else process.env["GIT_SSH_COMMAND"] = saved;
+    }
+
+    expect(caught).toBeInstanceOf(GitError);
+    const err = caught as GitError;
+    expect(err.message).toContain("fetch");
+    expect(err.message).not.toContain("s3cret");
+    expect(err.message).not.toContain("alice");
+    expect(err.stderr).not.toContain("s3cret");
+  });
+});
+
+describe("round 2: accept surfaces an owned link it could not remove", () => {
+  test("retire accepted with a read-only link dir reports link_error", () => {
+    const m = machines();
+    acceptSkill(m);
+    review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+    const dir = dirname(skillLink());
+    chmodSync(dir, 0o555);
+    try {
+      expect(() => review.relink(m.world, P, "skill")).not.toThrow();
+      rmSync(join(m.follower, "skills", P), { recursive: true });
+      expect(() => review.relink(m.world, P, "skill")).toThrow(/EACCES/);
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+    expect(lstatSync(skillLink()).isSymbolicLink()).toBe(true);
+  });
 });

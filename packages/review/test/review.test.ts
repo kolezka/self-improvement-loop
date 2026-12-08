@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   type Ledger,
   ledgerPath,
@@ -1551,6 +1551,27 @@ describe("relink", () => {
     expect(existsSync(join(repo, "skills", PATTERN))).toBe(false);
     // A retired skill must not stay listed in the config.
     expect(existsSync(link)).toBe(false);
+  });
+
+  test("accepting a retirement whose link cannot be removed reports link_error", async () => {
+    const world = makeWorld();
+    await accepted(world);
+    const link = join(paths.claudeConfigDir(), "skills", PATTERN);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    review.retire(world, cfg(), PATTERN);
+    const detail = review.detail(world, cfg(), PATTERN);
+    chmodSync(dirname(link), 0o555);
+    let out: review.AcceptResult;
+    try {
+      out = review.accept(world, cfg(), PATTERN, detail.reviewed_state);
+    } finally {
+      chmodSync(dirname(link), 0o755);
+    }
+
+    expect(out.status).toBe("retired");
+    expect(out.link_error).toContain("EACCES");
+    expect(out.link_error).toContain(link);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
   });
 
   test("a retirement reaps the link even when the skill directory survives", async () => {

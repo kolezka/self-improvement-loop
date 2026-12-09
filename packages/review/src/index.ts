@@ -1807,7 +1807,16 @@ function trackedChanges(repo: string): string[] {
   const args = ["status", "--porcelain", "-z", "--untracked-files=no"];
   const res = pullGit(repo, args);
   if (res.code !== 0) throw pullFailure(args, res);
-  return res.stdout.split("\0").filter((rec) => rec.length > 3).map((rec) => rec.slice(3));
+  const recs = res.stdout.split("\0");
+  const out: string[] = [];
+  for (let i = 0; i < recs.length; i++) {
+    const rec = recs[i]!;
+    if (rec.length <= 3) continue;
+    out.push(rec.slice(3));
+    // With -z a rename or copy is followed by its source path as a record of its own.
+    if (rec[0] === "R" || rec[0] === "C" || rec[1] === "R" || rec[1] === "C") i++;
+  }
+  return out;
 }
 
 function dirtyReason(paths: string[]): string {

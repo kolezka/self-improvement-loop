@@ -197,6 +197,21 @@ describe("pullDefault", () => {
     expect(out.links).toBeNull();
   });
 
+  test("a staged rename is named once by its new path, and its original path record is not misread as a change", () => {
+    const m = machines();
+    const before = head(m.follower);
+    g(m.follower, ["mv", "promotions.json", "ledger-renamed.json"]);
+    acceptSkill(m);
+
+    const out = review.pullDefault(m.world, makeCfg({ worlds: [m.world] }));
+
+    expect(out.pulled).toBe(false);
+    expect(out.reason).toContain("uncommitted changes in ledger-renamed.json");
+    // The record after an R entry is its source path, not a status line.
+    expect(out.reason).not.toContain("motions.json");
+    expect(head(m.follower)).toBe(before);
+  });
+
   test("an untracked file alone is not dirty", () => {
     const m = machines();
     write(m.follower, "notes.txt", "scratch\n");

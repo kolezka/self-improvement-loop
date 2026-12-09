@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { type Config, type Ledger, type PromotionEntry, requireCurator, servedType, targetRoot, type World } from "@sil/core";
 import { artifacts, git } from "@sil/curriculum";
 import { loadLedger as loadLedgerFile, parseLedger, saveLedger } from "@sil/store";
-import { commitOnDefault, withWorkerLock } from "./index.ts";
+import { commitAndPublish, type LedgerPublish, pullBeforeDeciding, withWorkerLock } from "./index.ts";
 import { ledgerRel } from "./snapshot.ts";
 
 export interface LedgerSnapshot {
@@ -288,31 +288,35 @@ export interface RepairOptions {
   apply?: boolean;
 }
 
-export interface RepairResult {
+export type RepairResult = LedgerPublish & {
   rows: RepairedRow[];
   applied: boolean;
   commit: string | null;
-}
+};
 
 /** Dry run by default: `rows` is always the full forecast, `applied` says
  * whether anything was actually written. `--apply` takes the worker lock,
- * the same one every other ledger writer takes, and never pushes. */
-export function repairPromotedAt(world: World, _cfg: Config, opts: RepairOptions = {}): RepairResult {
+ * the same one every other ledger writer takes. It pushes only on a synced
+ * world, where it pulls first and publishes like a reject. */
+export function repairPromotedAt(world: World, cfg: Config, opts: RepairOptions = {}): RepairResult {
   const repo = targetRoot(world);
   if (!opts.apply) return { rows: computeRepair(ledgerHistory(world, repo)), applied: false, commit: null };
   requireCurator(world, "repair-promoted-at --apply");
 
   return withWorkerLock(() => {
+    pullBeforeDeciding(world, cfg, "repair-promoted-at --apply");
     const rows = computeRepair(ledgerHistory(world, repo));
     if (!rows.some((r) => r.changed)) return { rows, applied: false, commit: null };
 
     const rel = ledgerRel(world);
     const defaultRef = git.worldDefaultBranch(world, repo);
-    const commit = commitOnDefault(world, repo, defaultRef, "chore(ledger): repair promoted_at from history", (tree) => {
+    const body = `Repairs promoted_at and revisions in the ledger of world \`${world.name}\` from its git history.`;
+    const pr = { slug: "repair-promoted-at", body };
+    const { sha: commit, published } = commitAndPublish(world, repo, defaultRef, "chore(ledger): repair promoted_at from history", pr, (tree) => {
       const ledger = loadLedgerFile(join(tree, rel));
       saveLedger(join(tree, rel), applyRepair(ledger, rows));
       return [rel];
     });
-    return { rows, applied: true, commit };
+    return { rows, applied: true, commit, ...published };
   });
 }

@@ -164,6 +164,8 @@ export function cmdReviewDelete(pattern: string, opts: ReviewDeleteOptions, deps
   if (out.branch_deleted) console.log(`discarded the staged branch ${out.branch_deleted}`);
   if (out.removed) console.log(`removed ${out.removed}`);
   if (out.kept) console.log(`left the inline file in place: ${out.kept}`);
+  if (out.ready_tip_error) process.stderr.write(`warning: ${out.ready_tip_error}\n`);
+  if (out.remote_error) process.stderr.write(`warning: deleted locally; publish failed: ${out.remote_error}\n`);
   return 0;
 }
 

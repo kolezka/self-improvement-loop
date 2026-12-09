@@ -229,7 +229,7 @@ export type RetireResult = {
   removed: string;
 };
 
-export type RemoveResult = {
+export type RemoveResult = LedgerPublish & {
   pattern: string;
   /** The staged branch this delete discarded, if there was one. */
   branch_deleted: string | null;
@@ -564,7 +564,7 @@ export function accept(world: World, cfg: Config, pattern: string, reviewedState
  * is built on it. A base that cannot be brought up to date refuses: publishing
  * onto a stale or diverged base is what the pull exists to prevent. A base that
  * moved fails the digest check after this, and the operator reviews again. */
-function pullBeforeDeciding(world: World, cfg: Config, action: string): void {
+export function pullBeforeDeciding(world: World, cfg: Config, action: string): void {
   if (!syncOn(world)) return;
   let out: PullResult;
   try {
@@ -998,6 +998,37 @@ export function commitOnDefault(
   }
 }
 
+/** What a ledger commit outside any proposal reports on a synced world. */
+export type LedgerPublish = PublishResult & {
+  /** Why the reconciled-tip ref could not follow this commit. The next pull reconciles from the older tip. */
+  ready_tip_error?: string;
+};
+
+/** commitOnDefault for delete, register and repair, which have no proposal
+ * of their own. On a synced world the commit then goes where a reject's does:
+ * the ready tip follows it (it changes no link) and it is published, so origin
+ * has it and the next decision's pull is not left behind it. The caller pulls
+ * first (pullBeforeDeciding) under the same lock. Sync off: commit only. */
+export function commitAndPublish(
+  world: World,
+  repo: string,
+  defaultRef: string,
+  message: string,
+  pr: { slug: string; body: string },
+  mutate: (tree: string) => string[],
+): { sha: string; published: LedgerPublish } {
+  const base = git.git(repo, ["rev-parse", "--verify", `${defaultRef}^{commit}`]);
+  const sha = commitOnDefault(world, repo, defaultRef, message, mutate);
+  if (!syncOn(world)) return { sha, published: {} };
+  const tipError = advanceReadyTip(world, repo, base, sha);
+  const title = message.split("\n")[0]!;
+  // Its own branch name per commit: an earlier merged pull request's branch may still be on origin.
+  const branch = `sil-ledger/${world.name.toLowerCase()}/${pr.slug}-${sha.slice(0, 12)}`;
+  const target = { repo, base_ref: defaultRef, base_sha: base, branch, pattern: pr.slug };
+  const published = publish(world, target, sha, "ledger", false, false, { title, body: pr.body });
+  return { sha, published: { ...(tipError ? { ready_tip_error: tipError } : {}), ...published } };
+}
+
 /** One commit onto `curriculum/<world>/<pattern>`, never merged.
  *
  * `mutate(tree)` returns the paths to add and the commit message. The message
@@ -1172,7 +1203,10 @@ export function retireInner(world: World, _cfg: Config, pattern: string, opts: R
  * wrote it and nothing else holds a copy. */
 export function remove(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): RemoveResult {
   requireCurator(world, "remove");
-  return withWorkerLock(() => removeInner(world, cfg, pattern, opts));
+  return withWorkerLock(() => {
+    pullBeforeDeciding(world, cfg, "delete");
+    return removeInner(world, cfg, pattern, opts);
+  });
 }
 
 function removeInner(world: World, _cfg: Config, pattern: string, opts: ReviewOptions): RemoveResult {
@@ -1196,7 +1230,8 @@ function removeInner(world: World, _cfg: Config, pattern: string, opts: ReviewOp
   let removed = "";
   let row: PromotionEntry | null = null;
 
-  const sha = commitOnDefault(world, repo, defaultRef, `chore(ledger): delete ${pattern}`, (tree) => {
+  const body = `Records the deletion of \`${pattern}\` in world \`${world.name}\`: the row stays as a tombstone that holds the watermark.`;
+  const { sha, published } = commitAndPublish(world, repo, defaultRef, `chore(ledger): delete ${pattern}`, { slug: `delete-${pattern}`, body }, (tree) => {
     const ledger = loadLedgerFile(join(tree, rel));
     const prior = ledger.entries[pattern];
     const touched = [rel];
@@ -1234,6 +1269,7 @@ function removeInner(world: World, _cfg: Config, pattern: string, opts: ReviewOp
     removed,
     kept: row!.origin === "inline" ? (row!.external_path ?? null) : null,
     commit: sha.slice(0, 12),
+    ...published,
   };
 }
 

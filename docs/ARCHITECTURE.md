@@ -656,7 +656,8 @@ from the live ledger (`liveRow`, loaded at the branch's base sha) instead.
 stays the first promotion, `revised_at` moves on every accepted redraft, and
 `revisions` counts them. `sil curriculum repair-promoted-at` recomputes all
 three from the ledger file's own git history for rows the bug already
-corrupted (dry run by default, `--apply` writes and commits, never pushes).
+corrupted (dry run by default, `--apply` writes and commits; on a synced world it
+pulls first and publishes like a reject).
 
 The repair's version identity is the pattern's own artifact content read from
 git at each promoted snapshot (a rule's own tagged bullet only), never the
@@ -900,7 +901,8 @@ row on the next save and rewrite the whole ledger file.
 
 Write path: `register()` in `@sil/review` is the single write point. It takes
 the worker lock and writes one local commit on the target repo's default branch
-through `commitOnDefault`. It never pushes. A nudge (`--type hook`) is read from a
+through `commitAndPublish`. Sync off, it never pushes; on a synced world it
+pulls first, moves the ready tip and publishes like a reject. A nudge (`--type hook`) is read from a
 scratch JSON file, linted, and copied into `nudges_dir` in the same commit as its
 ledger row, so its `served_by.path` is the repo path and it has no
 `external_path`. A dry run runs every check and returns the row without writing,

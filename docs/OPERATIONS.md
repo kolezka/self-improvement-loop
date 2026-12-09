@@ -269,7 +269,8 @@ sil artifacts register --world <w> --type <rule|skill|agent|hook>
 ```
 
 It writes one local commit on the target repo's default branch, with the ledger
-row and, for a nudge, the copied JSON. It never pushes. Exit codes: 0 on
+row and, for a nudge, the copied JSON. Sync off, it never pushes; on a synced
+world it pulls first and publishes like a reject. Exit codes: 0 on
 success, 1 when register refuses, 2 on bad arguments. An unknown action, or a
 register flag (`--type`, `--pattern`, `--path`, `--note`, `--dry-run`) given to
 the bare listing or to `rebuild`, also exits 2, so a forgotten `register` does

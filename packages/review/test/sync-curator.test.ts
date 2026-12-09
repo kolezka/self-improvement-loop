@@ -681,3 +681,100 @@ describe("the curator's own decisions move the ready tip only with their links",
     expect(git.readReadyTip(fx.repo)).toBe(git.head(fx.repo));
   });
 });
+
+describe("delete, register and repair on a synced curator go through the reject path", () => {
+  test("a synced delete pulls first, publishes, moves the ready tip, and the next accept is not blocked", async () => {
+    const { world, repo, origin } = curatorFixture();
+    await stage(world, P);
+    await stage(world, Q);
+    const peer = peerPush(origin);
+
+    const out = review.remove(world, cfg(), P);
+    // The pull ran first: the delete sits on top of the peer commit.
+    expect(git.isAncestor(repo, peer, "main")).toBe(true);
+    expect(out.pushed).toBe(true);
+    expect(out.remote_error).toBeUndefined();
+    expect(out.ready_tip_error).toBeUndefined();
+    expect(originMain(origin)).toBe(git.head(repo));
+    expect(g(origin, ["log", "-1", "--format=%s", "main"])).toBe(`chore(ledger): delete ${P}`);
+    expect(git.readReadyTip(repo)).toBe(git.head(repo));
+
+    const accepted = review.accept(world, cfg(), Q, review.detail(world, cfg(), Q).reviewed_state);
+    expect(accepted.merged).toBe(true);
+    expect(accepted.remote_error).toBeUndefined();
+    expect(originMain(origin)).toBe(git.head(repo));
+  });
+
+  test("a synced register publishes and the next accept is not blocked", async () => {
+    const { world, repo, origin } = curatorFixture();
+    await stage(world, Q);
+    const file = join(env.tmp, "inline-rule.md");
+    writeFileSync(file, "- an inline rule\n", "utf8");
+
+    const out = review.register(world, cfg(), "rule", "inline-rule", file, "a note");
+    expect(out.pushed).toBe(true);
+    expect(out.remote_error).toBeUndefined();
+    expect(originMain(origin)).toBe(git.head(repo));
+    expect(git.readReadyTip(repo)).toBe(git.head(repo));
+
+    const accepted = review.accept(world, cfg(), Q, review.detail(world, cfg(), Q).reviewed_state);
+    expect(accepted.remote_error).toBeUndefined();
+    expect(originMain(origin)).toBe(git.head(repo));
+  });
+
+  test("a synced repair --apply publishes", () => {
+    const { world, repo, origin } = curatorFixture();
+    const rowOf = (commit: string, at: string) => ({
+      pattern: "p",
+      promoted_at_count: 3,
+      rejected_at_count: 0,
+      status: "promoted",
+      artifact_type: "rule",
+      served_by: { type: "rule", path: null },
+      last_updated: at,
+      promoted_at: at,
+      revised_at: at,
+      revisions: 0,
+      commit,
+      feedback: null,
+    });
+    const write = (commit: string, at: string, message: string): void => {
+      writeFileSync(join(repo, "promotions.json"), JSON.stringify({ version: 1, entries: { p: rowOf(commit, at) } }, null, 2), "utf8");
+      g(repo, ["add", "--", "promotions.json"]);
+      g(repo, ["commit", "-q", "-m", message]);
+    };
+    write("aaa", "2026-01-01T00:00:00.000Z", "feat(rule): promote p (reviewed)");
+    write("bbb", "2026-01-10T00:00:00.000Z", "feat(rule): p (reviewed)");
+    g(repo, ["push", "-q", "origin", "main"]);
+    review.pullDefault(world, cfg());
+
+    const out = review.repairPromotedAt(world, cfg(), { apply: true });
+    expect(out.applied).toBe(true);
+    expect(out.pushed).toBe(true);
+    expect(out.remote_error).toBeUndefined();
+    expect(originMain(origin)).toBe(git.head(repo));
+    expect(git.readReadyTip(repo)).toBe(git.head(repo));
+  });
+
+  test("sync off: delete and register stay local even with remote push", async () => {
+    const world = makeWorld({ remote: "push" });
+    const origin = join(env.tmp, "origin.git");
+    mkdirSync(origin, { recursive: true });
+    g(origin, ["init", "-q", "--bare", "-b", "main"]);
+    const repo = initTarget(world);
+    g(repo, ["remote", "add", "origin", origin]);
+    g(repo, ["push", "-q", "origin", "main"]);
+    const before = originMain(origin);
+    await stage(world);
+    const file = join(env.tmp, "inline-rule.md");
+    writeFileSync(file, "- an inline rule\n", "utf8");
+
+    const removed = review.remove(world, cfg(), P);
+    expect(removed.pushed).toBeUndefined();
+    expect(removed.remote_error).toBeUndefined();
+    const registered = review.register(world, cfg(), "rule", "inline-rule", file, "a note");
+    expect(registered.pushed).toBeUndefined();
+    expect(originMain(origin)).toBe(before);
+    expect(g(repo, ["log", "-1", "--format=%s"])).toContain("register inline rule inline-rule");
+  });
+});

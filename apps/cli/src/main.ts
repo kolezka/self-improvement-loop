@@ -42,6 +42,7 @@ import { cmdRulesLink } from "./commands/rules.ts";
 import { cmdScheduleInstall, cmdScheduleShow, cmdScheduleUninstall } from "./commands/schedule.ts";
 import { cmdStateExport, cmdStateMigrate, cmdStateQuarantine, cmdStateStatus } from "./commands/state.ts";
 import { cmdStatus } from "./commands/status.ts";
+import { cmdSyncDisable, cmdSyncEnable, cmdSyncNow, cmdSyncStatus } from "./commands/sync.ts";
 import { cmdWeb } from "./commands/web.ts";
 import { cmdWorker } from "./commands/worker.ts";
 import { cmdWorldsAdd, cmdWorldsImportKb, cmdWorldsList } from "./commands/worlds.ts";
@@ -137,6 +138,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .command("reject")
     .argument("<pattern>")
     .requiredOption("--world <name>")
+    .option("--reviewed-state <hash>", "required on a synced world, where a reject publishes")
     .action(wire((pattern: string, opts) => cmdReviewReject(pattern, opts, deps)));
   review
     .command("rehome")
@@ -157,6 +159,28 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .requiredOption("--world <name>")
     .option("--yes")
     .action(wire((pattern: string, opts) => cmdReviewDelete(pattern, opts, deps)));
+
+  const sync = program.command("sync").description("share a world's evidence across machines through its target's sil-data branch");
+  sync
+    .command("status")
+    .option("--world <name>")
+    .option("--json")
+    .action(wire((opts) => cmdSyncStatus(opts, deps)));
+  sync
+    .command("now")
+    .description("export, push, fetch and pull now, under the worker lock")
+    .option("--world <name>")
+    .action(wire((opts) => cmdSyncNow(opts, deps)));
+  sync
+    .command("enable")
+    .requiredOption("--world <name>")
+    .option("--curator", "this machine stages, accepts and rejects for the world")
+    .option("--machine-id <id>", "defaults to a slug of the host name")
+    .action(wire((opts) => cmdSyncEnable(opts, deps)));
+  sync
+    .command("disable")
+    .requiredOption("--world <name>")
+    .action(wire((opts) => cmdSyncDisable(opts)));
 
   const skillPatch = program.command("skill-patch");
   skillPatch

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
-import { closeState, openState, readRecords } from "@sil/statedb";
+import { appendRecord, closeState, openState, readRecords } from "@sil/statedb";
+import { setTrimBoundsForTest } from "@sil/feedback/testing";
 import { entryPath, listQueue, loadEntry, setQueueCleared, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
 import {
@@ -360,6 +361,33 @@ describe("runOnce entry whose session already has a reflection", () => {
     expect(loadEntry("done", "sess-cut")!.result).toBe("done: a reflection for this session already exists");
   });
 
+  // Recovery reads this machine's own evidence only. On a sync curator, a
+  // peer's reflect run for a session of the same name must not stand in for
+  // the local record the crash lost.
+  test("a peer's reflect run does not satisfy interrupted-reflection recovery on the curator", async () => {
+    prepareEnv();
+    const curator: Config = { ...cfg(), worlds: [{ ...world(), remote: "push", sync: { enabled: true, machine_id: "desktop", push_interval_minutes: 30, curator: true } }] };
+    const entry = writePending("sess-cut", { ended: true });
+    await runOnce(curator, { reflect: true, curriculum: false, chat: goodChat });
+    expect(readRecords("reflect_runs", "tolerant").records).toHaveLength(1);
+
+    closeState();
+    const db = openState();
+    db.run("DELETE FROM log_records WHERE stream IN ('critic', 'reflect_runs')");
+    closeState();
+    rmSync(entryPath("done", "sess-cut"), { force: true });
+    const peerRuns = join(paths.syncDir("default"), "machines", "laptop", "events", "reflect_runs");
+    mkdirSync(peerRuns, { recursive: true });
+    const run = { ts: new Date(Date.now() + 60_000).toISOString(), world: "default", session_id: "sess-cut", recorded: true, pattern: "some-lesson", _src: { machine: "laptop", row: 1 } };
+    writeFileSync(join(peerRuns, "00000001.jsonl"), `${JSON.stringify(run)}\n`);
+    writeEntry("pending", entry);
+
+    await runOnce(curator, { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(loadEntry("done", "sess-cut")!.result).toContain("recorded its reflect run");
+    expect(readRecords("reflect_runs", "tolerant").records.map((r) => r["session_id"])).toEqual(["sess-cut"]);
+  });
+
   // `claude --resume` keeps the session id and appends to the same transcript,
   // so the queue entry for the resumed work is new while the id is old. Skipping
   // on the id alone would drop every lesson a resumed session ever produces.
@@ -468,7 +496,21 @@ describe("runOnce usage events", () => {
 
     expect((openState().query("SELECT count(*) AS n FROM log_records WHERE stream = 'hook_runs'").get() as { n: number }).n).toBe(40000);
     const trim = workerLines().find((l) => l["action"] === "trim_streams");
-    expect(trim?.["result"]).toEqual({ hook_runs: 2, nudge_fires: 0, payload_samples: {} });
+    expect(trim?.["result"]).toEqual({ hook_runs: 2, nudge_fires: 0, payload_samples: {}, sync_state_errors: {} });
+  });
+
+  test("keeps nudge fires of a synced world that are not exported yet", async () => {
+    prepareEnv();
+    setTrimBoundsForTest({ nudge_fires: 5 });
+    try {
+      for (let i = 0; i < 10; i++) appendRecord("nudge_fires", { ts: new Date().toISOString(), world: "default", pattern: `p${i}` });
+      const config = cfg();
+      config.worlds = [{ ...world(), sync: { enabled: true, machine_id: "desktop", push_interval_minutes: 30, curator: false } }];
+      await runOnce(config, { reflect: false, curriculum: false, chat: goodChat });
+      expect((openState().query("SELECT count(*) AS n FROM log_records WHERE stream = 'nudge_fires'").get() as { n: number }).n).toBe(10);
+    } finally {
+      setTrimBoundsForTest(null);
+    }
   });
 
   test("a compaction that fails is logged and the run goes on", async () => {

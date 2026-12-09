@@ -7,7 +7,7 @@
 import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
-import { GitError } from "@sil/core";
+import { GitError, syncOn, type World } from "@sil/core";
 
 // A local git command that has not answered in a minute is stuck, not slow.
 export const DEFAULT_TIMEOUT_MS = 60_000;
@@ -49,7 +49,8 @@ export function gitRaw(repo: string, args: string[], timeout = DEFAULT_TIMEOUT_M
   let proc;
   const started = Date.now();
   try {
-    proc = Bun.spawnSync(["git", ...args], { cwd: repo, stdout: "pipe", stderr: "pipe", timeout });
+    // Explicit env: Bun hands a child the environment of process start, not the current one.
+    proc = Bun.spawnSync(["git", ...args], { cwd: repo, env: { ...process.env }, stdout: "pipe", stderr: "pipe", timeout });
   } catch (e) {
     // A missing cwd or a missing git binary. Shaped like a failed run so every
     // caller keeps one error path.
@@ -131,6 +132,81 @@ export function defaultBranch(repo: string): string {
   return currentBranch(repo) || "main";
 }
 
+/** The branch origin's HEAD names, recorded only once a pull has reached it
+ * (fetched and fast-forwarded or already level, with it checked out). */
+export const ORIGIN_HEAD_REF = "refs/sil/origin-head";
+/** A different branch origin's HEAD started naming, not yet reached. */
+export const ORIGIN_HEAD_PENDING_REF = "refs/sil/origin-head-pending";
+
+/** The branch `ref` (a sil symref) names, or null when it is not there. */
+export function readOriginHead(repo: string, ref: string = ORIGIN_HEAD_REF): string | null {
+  const res = gitRaw(repo, ["symbolic-ref", "-q", ref]);
+  const target = res.stdout.trim();
+  if (res.code === 1) return null;
+  if (res.code === 0 && target.startsWith("refs/heads/") && target.length > "refs/heads/".length) return target.slice("refs/heads/".length);
+  throw new GitError(`cannot read ${ref}: ${(res.stderr || target).trim() || `exited ${res.code}`}`, res.stderr);
+}
+
+/** Mark `branch` ready, dropping any pending one. */
+export function recordOriginHead(repo: string, branch: string): void {
+  git(repo, ["symbolic-ref", ORIGIN_HEAD_REF, `refs/heads/${branch}`]);
+  if (readOriginHead(repo, ORIGIN_HEAD_PENDING_REF) !== null) git(repo, ["symbolic-ref", "--delete", ORIGIN_HEAD_PENDING_REF]);
+}
+
+/** The commit links were last reconciled at. A sha, not a branch: the branch
+ * that was ready then may since have been deleted or moved. */
+export const READY_TIP_REF = "refs/sil/ready-tip";
+
+/** The commit READY_TIP_REF names, or null when it is not there. */
+export function readReadyTip(repo: string): string | null {
+  const res = gitRaw(repo, ["rev-parse", "--verify", "-q", `${READY_TIP_REF}^{commit}`]);
+  if (res.code === 0) return res.stdout.trim();
+  if (refExists(repo, READY_TIP_REF)) throw new GitError(`cannot read ${READY_TIP_REF}: ${res.stderr.trim() || `exited ${res.code}`}`, res.stderr);
+  return null;
+}
+
+export function recordReadyTip(repo: string, sha: string): void {
+  git(repo, ["update-ref", READY_TIP_REF, sha]);
+}
+
+/** Record `branch` as ready at `tip`: the ready tip, the ready branch and
+ * the removal of a pending branch in one `update-ref --stdin` transaction,
+ * so a failure leaves every one of them as it was. The ready branch stays a
+ * symref (`symref-update`, git 2.46 or later); an older git fails loud. */
+export function recordReady(repo: string, branch: string, tip: string): void {
+  const lines = ["start", `update ${READY_TIP_REF} ${tip}`, `symref-update ${ORIGIN_HEAD_REF} refs/heads/${branch}`];
+  if (readOriginHead(repo, ORIGIN_HEAD_PENDING_REF) !== null) lines.push(`symref-delete ${ORIGIN_HEAD_PENDING_REF}`);
+  lines.push("prepare", "commit");
+  // --no-deref: symref-delete refuses to run in deref mode.
+  const args = ["update-ref", "--no-deref", "--stdin"];
+  let proc;
+  try {
+    proc = Bun.spawnSync(["git", ...args], { cwd: repo, env: { ...process.env }, stdin: Buffer.from(`${lines.join("\n")}\n`), stdout: "pipe", stderr: "pipe", timeout: DEFAULT_TIMEOUT_MS });
+  } catch (e) {
+    throw new GitError(`git ${args.join(" ")} could not start: ${(e as Error).message}`);
+  }
+  if (proc.exitCode !== 0) {
+    const err = proc.stderr.toString();
+    throw new GitError(`git update-ref --stdin (ready refs): ${err.trim() || `exited ${proc.exitCode ?? proc.signalCode}`}`, err);
+  }
+}
+
+export function recordPendingOriginHead(repo: string, branch: string): void {
+  git(repo, ["symbolic-ref", ORIGIN_HEAD_PENDING_REF, `refs/heads/${branch}`]);
+}
+
+/** The branch a world stages on, previews, decides and publishes against.
+ *
+ * Sync-off: `defaultBranch`. Synced: the ready branch a pull recorded, so every
+ * step of one decision agrees with the pull and no read reaches the network.
+ * Not yet recorded is a refusal, not a guess. */
+export function worldDefaultBranch(world: World, repo: string): string {
+  if (!syncOn(world)) return defaultBranch(repo);
+  const ready = readOriginHead(repo);
+  if (ready !== null) return ready;
+  throw new GitError(`origin's default branch is not recorded for world ${JSON.stringify(world.name)} yet; a pull of the default branch records it`);
+}
+
 const LOOP_EMAIL = "loop@self-improvement-loop.local";
 const LOOP_NAME = "self-improvement-loop";
 
@@ -172,6 +248,19 @@ export function ensureRepo(path: string): string {
   git(path, ["config", "commit.gpgsign", "false"]);
   git(path, ["commit", "-q", "--allow-empty", "-m", "chore: initialise learned repo"]);
   return path;
+}
+
+/** Fast-forward the checked-out `branch` to `to` and nothing else. A global
+ * `branch.<b>.mergeOptions=--squash` otherwise stages the change without moving
+ * HEAD, and autostash would touch the operator's tree. `hooks: false` also
+ * skips the operator's hooks, as a synced world's pull does. */
+export function fastForward(repo: string, branch: string, to: string, hooks: boolean): void {
+  git(repo, [
+    ...(hooks ? [] : ["-c", "core.hooksPath=/dev/null"]),
+    "-c", `branch.${branch}.mergeOptions=`,
+    "-c", "merge.autoStash=false",
+    "merge", "-q", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", to,
+  ]);
 }
 
 /** `git -c` args pointing core.hooksPath at an empty directory.

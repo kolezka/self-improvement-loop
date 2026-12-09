@@ -323,3 +323,44 @@ describe("diff size cap and final newline", () => {
     expect(() => review.accept(world, cfg(), staged.pattern, d.reviewed_state)).toThrow("does not end with a newline");
   });
 });
+
+describe("the base branch a proposal is cut from", () => {
+  /** main, a ready-candidate trunk one commit ahead, and the operator on a feature branch. */
+  function branches(): { repo: string; trunk: string; feature: string } {
+    const repo = targetRoot(world);
+    git.git(repo, ["checkout", "-q", "-b", "trunk"]);
+    git.git(repo, ["commit", "-q", "--allow-empty", "-m", "chore: trunk only"]);
+    const trunk = head(repo);
+    git.git(repo, ["checkout", "-q", "-b", "feature", "main"]);
+    git.git(repo, ["commit", "-q", "--allow-empty", "-m", "chore: operator work"]);
+    return { repo, trunk, feature: head(repo) };
+  }
+  const synced = () => {
+    world = { ...world, remote: "push", sync: { enabled: true, machine_id: "desk", push_interval_minutes: 30, curator: true } } as World;
+  };
+
+  test("a synced curator stages from the ready default branch, not main or the checked-out branch", () => {
+    synced();
+    const { repo, trunk, feature } = branches();
+    git.recordOriginHead(repo, "trunk");
+    const staged = stage();
+    expect(git.isAncestor(repo, trunk, `refs/heads/${staged.branch}`)).toBe(true);
+    expect(git.isAncestor(repo, feature, `refs/heads/${staged.branch}`)).toBe(false);
+  });
+
+  test("a synced curator with no ready branch recorded refuses and stages nothing", () => {
+    synced();
+    const { repo } = branches();
+    expect(() => stage()).toThrow(`origin's default branch is not recorded for world "default" yet`);
+    expect(git.refExists(repo, "refs/heads/curriculum/default/patch-qa-bounce")).toBe(false);
+  });
+
+  test("a sync-off world stages from main while a feature branch is checked out", () => {
+    const { repo, trunk, feature } = branches();
+    const main = git.git(repo, ["rev-parse", "main"]);
+    const staged = stage();
+    expect(git.git(repo, ["rev-parse", `refs/heads/${staged.branch}~1`])).toBe(main);
+    expect(git.isAncestor(repo, trunk, `refs/heads/${staged.branch}`)).toBe(false);
+    expect(git.isAncestor(repo, feature, `refs/heads/${staged.branch}`)).toBe(false);
+  });
+});

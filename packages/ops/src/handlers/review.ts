@@ -1,4 +1,4 @@
-import type { AcceptArgs, DeleteArgs, PatternArgs, RehomeArgs, ReviseArgs, RetireArgs, RetireRequestArgs, WorldArgs } from "../args.ts";
+import type { AcceptArgs, DeleteArgs, PatternArgs, RehomeArgs, RejectArgs, ReviseArgs, RetireArgs, RetireRequestArgs, WorldArgs } from "../args.ts";
 import { submitRequest } from "./requests.ts";
 import { cfgWorld } from "../cfg-world.ts";
 import { deps } from "../deps.ts";
@@ -23,9 +23,9 @@ export function skillAccept(args: AcceptArgs) {
   return deps.review.accept(world, cfg, args.pattern, args.reviewed_state);
 }
 
-export function skillReject(args: PatternArgs) {
+export function skillReject(args: RejectArgs) {
   const [cfg, world] = cfgWorld(args.world);
-  return deps.review.reject(world, cfg, args.pattern);
+  return deps.review.reject(world, cfg, args.pattern, { reviewedState: args.reviewed_state });
 }
 
 export function routerRehome(args: RehomeArgs) {

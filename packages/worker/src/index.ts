@@ -15,6 +15,8 @@ import {
   QueueEntry as QueueEntrySchema,
   SKIPPED_BELOW_MIN_TOOL_USES,
   StateReadError,
+  isSyncCurator,
+  syncOn,
   worldForCwd,
   writeHookSnapshot,
   type Config,
@@ -32,6 +34,20 @@ import { run as curriculumRun } from "@sil/curriculum";
 import { pidAlive, withLock } from "@sil/core/worker-lock";
 export { Lock, withLock } from "@sil/core/worker-lock";
 import { exportNew } from "./outline.ts";
+import { syncPass, type SyncPassResult } from "./sync.ts";
+export {
+  type PeerReport,
+  type PullOutcome,
+  pullOutcome,
+  syncLine,
+  syncPass,
+  syncProblems,
+  syncReport,
+  type SyncPassOptions,
+  type SyncPassResult,
+  type SyncReport,
+  type SyncReportOptions,
+} from "./sync.ts";
 import { claimOperatorRequest, finishOperatorRequest, listOperatorRequests, relinquishRequestWake, type OperatorRequest } from "./requests.ts";
 export { cancelOperatorRequest, listOperatorRequests, LiveState, OperatorRequestId, submitOperatorRequest, wakeOperatorRequests, type OperatorRequest } from "./requests.ts";
 
@@ -41,7 +57,7 @@ export interface RunCounts { reflected: number; failed: number; skipped: number 
 /** `errors`: session id to the reason, for entries this pass moved to failed
  * because worker state of theirs could not be read (an unreadable
  * finalize-deferred.json). Absent when there were none. */
-export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string> }
+export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string>; sync?: Record<string, SyncPassResult> }
 export interface WorkerStatus { lock_held: boolean; lock_pid: number | null; pending: number; done: number; failed: number; last_run: string | null; last_summary: RunSummary | null; last_curriculum: Record<string, string>; world?: string }
 export interface RunOnceOptions { worldName?: string; reflect?: boolean; curriculum?: boolean; chat?: ChatFn; requestsOnly?: boolean }
 
@@ -338,13 +354,19 @@ async function runRequestsOnly(worlds: World[], cfg: Config, chat?: ChatFn): Pro
   }
 }
 
+/** Without `cfg`, the config is read under the lock, on every call: a
+ * long-running loop must see a sync disable or a curator change made since its
+ * last tick. */
 export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<RunSummary> {
-  const config = cfg ?? loadConfig();
   const started = Date.now();
   const summary: RunSummary = { reflected: [], failed: [], skipped: [], curriculum: {}, duration_s: 0 };
   const sessionWorlds = new Map<string, string>();
-  const worlds = config.worlds.filter((w) => opts.worldName === undefined || w.name === opts.worldName);
+  const select = (c: Config): World[] => c.worlds.filter((w) => opts.worldName === undefined || w.name === opts.worldName);
+  let config: Config;
+  let worlds: World[];
   if (opts.requestsOnly) {
+    config = cfg ?? loadConfig();
+    worlds = select(config);
     await runRequestsOnly(worlds, config, opts.chat);
     summary.duration_s = (Date.now() - started) / 1000;
     return summary;
@@ -360,10 +382,17 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
 
   try {
     await withLock(async () => {
+      config = cfg ?? loadConfig();
+      worlds = select(config);
       writeHookSnapshot(config);
       const now = new Date();
       const worldByName = new Map(config.worlds.map((w) => [w.name, w]));
       await drain();
+      for (const world of worlds.filter(syncOn)) {
+        const result = await syncPass(world, config, now);
+        summary.sync = { ...summary.sync, [world.name]: result };
+        logSync(world.name, result);
+      }
       if (opts.reflect ?? true) {
         await reflectPending(config, worldByName, opts.worldName, now, opts.chat, summary, sessionWorlds, drain);
       }
@@ -379,8 +408,9 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
         log({ action: "compact_usage_events", result: `failed: ${(e as Error).message}` });
       }
       try {
-        const trimmed = trimStreams();
-        if (trimmed.hook_runs + trimmed.nudge_fires + Object.values(trimmed.payload_samples).reduce((a, b) => a + b, 0) > 0) {
+        const trimmed = trimStreams(config.worlds.filter(syncOn).map((w) => w.name));
+        const deleted = trimmed.hook_runs + trimmed.nudge_fires + Object.values(trimmed.payload_samples).reduce((a, b) => a + b, 0);
+        if (deleted > 0 || Object.keys(trimmed.sync_state_errors).length > 0) {
           log({ action: "trim_streams", result: trimmed });
         }
       } catch (e) {
@@ -694,7 +724,24 @@ async function reflectPending(
   }
 }
 
+/** Every failed step, and a pull that moved nothing, with all it reported. */
+function logSync(world: string, result: SyncPassResult): void {
+  for (const [step, error] of Object.entries(result.errors)) log({ action: `sync_${step}`, world, result: `failed: ${error}` });
+  const p = result.pull;
+  if (p !== null && (!p.pulled || p.note !== null || p.ready_error !== null || p.kept.length > 0 || p.problems.length > 0)) {
+    log({ action: "sync_pull", world, result: p });
+  }
+}
+
 async function runCurriculumIfDue(world: World, cfg: Config, curriculumEnabled: boolean, now: Date, summary: RunSummary): Promise<void> {
+  // A non-curator of a synced world never stages; that is its role, not a failure.
+  if (syncOn(world) && !isSyncCurator(world)) return;
+  // Two curators would both stage and decide. No marker: the next pass checks again.
+  const conflict = summary.sync?.[world.name]?.curator_conflict ?? null;
+  if (curriculumEnabled && conflict !== null) {
+    summary.curriculum[world.name] = { skipped: conflict };
+    return;
+  }
   const marker = join(paths.stateDir(), `last-curriculum-${world.name}`);
   if (!curriculumEnabled || !curriculumDue(marker, cfg.worker.curriculum_interval_minutes, now)) return;
   try {
@@ -795,11 +842,12 @@ function byWorld(covered: string[], summary: RunSummary, sessionWorlds: Map<stri
   for (const name of covered) {
     const own = (ids: string[]) => ids.filter((id) => sessionWorlds.get(id) === name);
     const curriculum = Object.hasOwn(summary.curriculum, name) ? { [name]: summary.curriculum[name] } : {};
+    const sync = summary.sync !== undefined && Object.hasOwn(summary.sync, name) ? { sync: { [name]: summary.sync[name]! } } : {};
     out[name] = {
       last_run: lastRun,
       last_summary: sampleSummary({
         reflected: own(summary.reflected), failed: own(summary.failed), skipped: own(summary.skipped),
-        curriculum, duration_s: summary.duration_s,
+        curriculum, duration_s: summary.duration_s, ...sync,
       }),
     };
   }
@@ -866,9 +914,19 @@ export function status(world?: string): WorkerStatus {
   };
 }
 
-export async function loop(cfg: Config, intervalS: number): Promise<never> {
-  for (;;) {
-    await runOnce(cfg);
+export interface LoopOptions {
+  /** Stop after this many ticks. For tests; the CLI loop runs forever. */
+  maxTicks?: number;
+  /** Called after each tick with its summary. For tests. */
+  afterTick?: (summary: RunSummary, tick: number) => Promise<void> | void;
+}
+
+/** Runs a tick every `intervalS`. Without `cfg` each tick reads the config anew under the lock. */
+export async function loop(cfg: Config | undefined, intervalS: number, opts: LoopOptions = {}): Promise<void> {
+  for (let tick = 0; opts.maxTicks === undefined || tick < opts.maxTicks; tick++) {
+    const summary = await runOnce(cfg);
+    await opts.afterTick?.(summary, tick);
+    if (opts.maxTicks !== undefined && tick + 1 >= opts.maxTicks) return;
     await sleep(intervalS * 1000);
   }
 }

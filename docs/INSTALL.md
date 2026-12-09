@@ -8,7 +8,8 @@
   Claude Code started from the desktop app or an IDE finds it without the
   shell's `PATH`. With no bun at all, each hook prints an install hint and
   sessions are not recorded.
-- `git`.
+- `git`. Any recent version runs the loop. `sil sync` (one world on several
+  machines) needs git 2.46 or newer; check with `git version`.
 - A model endpoint: either a local LiteLLM/OpenAI-compatible proxy, or the
   `claude` CLI on `PATH`.
 

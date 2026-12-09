@@ -269,7 +269,8 @@ sil artifacts register --world <w> --type <rule|skill|agent|hook>
 ```
 
 It writes one local commit on the target repo's default branch, with the ledger
-row and, for a nudge, the copied JSON. It never pushes. Exit codes: 0 on
+row and, for a nudge, the copied JSON. Sync off, it never pushes; on a synced
+world it pulls first and publishes like a reject. Exit codes: 0 on
 success, 1 when register refuses, 2 on bad arguments. An unknown action, or a
 register flag (`--type`, `--pattern`, `--path`, `--note`, `--dry-run`) given to
 the bare listing or to `rebuild`, also exits 2, so a forgotten `register` does
@@ -554,6 +555,125 @@ Two things need a hand after an import:
 - **External targets.** A world whose `target` points at a repo of your own is
   recorded in the manifest and reported as a note, but never copied. Clone that
   repo on the new host and check the path still matches.
+
+## Running one world on several machines (`sil sync`)
+
+Sync makes several of your machines one loop for a world: every machine pulls
+accepted artifacts from the target's default branch, and the curator counts
+the reflections and feedback of all of them. Data travels on the `sil-data`
+branch of the world's target repo, pushed to its `origin` without review
+(it holds reflections as written; keep that remote private).
+
+Every synced machine needs git 2.46 or newer (`git version`): the pull records
+the ready branch with `git update-ref --stdin` and its `symref-update`
+command, which older gits do not have. `sil sync enable` and `sil sync now`
+check this first and refuse on an older git, before they touch the target,
+the sync tree or the config. Worlds with sync off need no particular version.
+
+### First machine
+
+The target needs an `origin` that has its default branch:
+
+```
+git -C <target> remote add origin <url>        # if it has none
+git -C <target> push -u origin <branch>
+sil sync enable --world <w> --curator
+```
+
+`--curator` needs `remote: push` or `pr` on the world. Enable fills
+`machine_id` from the host name (pass `--machine-id <slug>` to choose). An id
+already claimed in `sil-data` by another machine is refused; pass
+`--machine-id`. A machine is told apart by a random key in the state dir
+(`machine-key`), not by its host name, so a renamed host keeps syncing. Do
+not copy that file to another machine. Under
+the worker lock it checks origin's history, creates the sync tree, exports,
+and pulls the default branch. It writes the config only when that pull
+recorded the default branch as ready; otherwise (a dirty tree, another branch
+checked out, an unreachable origin) the config is left as it was and it exits
+1 with the reason. Fix that and run it again.
+
+A refused enable leaves the sync tree and a local, unpushed commit of this
+machine's `MACHINE.json` in place, with the config unchanged. That is
+expected: rerunning `sil sync enable` after fixing the reason reuses them.
+
+### Later machines
+
+Clone the repo into the target path, then enable without `--curator`:
+
+```
+git clone <url> <target>
+sil sync enable --world <w>
+```
+
+A target whose history is unrelated to origin's default branch is refused
+with a message to clone instead. Move it away and clone.
+
+### Day to day
+
+The worker syncs on every pass. To do it now: `sil sync now [--world <w>]`
+(takes the worker lock, pushes regardless of the interval, fetches, pulls).
+`sil sync status [--world <w>] [--json]` shows per world the machine id and
+role, the last export, push, fetch and pull, exported and row-without-world
+counts, the local export quarantine (local lines that never became rows), each
+step's last error, the last pull's outcome, and every peer seen in the sync
+tree with its `updated` time and, per stream, its readable and malformed
+event lines, plus peer reflections a read skips. `sil status` and the console
+Overview show one sync line per world.
+
+A pull ends `ok` (moved, or level and fully reconciled), `blocked` (nothing
+moved for a reason, the branch could not be recorded as ready, or git failed)
+or `incomplete` (links not fully reconciled, or a link kept). A note alone,
+such as a fallback reconciliation that finished cleanly, is information and
+the pull is `ok`.
+`sil sync now` exits 1 on `blocked` or `incomplete`, and both show as
+errors in the status line and the console.
+
+A running `sil worker --loop` reads the config again at every tick, so
+`sil sync disable` and a curator change take effect on its next pass.
+
+### Switching the curator
+
+Moving pending proposals between machines is not supported. On the old
+curator, accept or reject what is pending, then demote it and publish that:
+
+```
+sil sync enable --world <w>          # old curator: curator off
+sil sync now --world <w>             # publishes its claim with curator: false
+sil sync enable --world <w> --curator  # new curator
+```
+
+`--curator` refuses while any other machine's `MACHINE.json` says it is the
+curator, pending proposals or not, and while a claim cannot be read. Aliases
+stay on the old curator; the new one starts without them.
+
+A curator set by hand in `config.yaml` skips that check. Then the curator
+whose claim is older sees the newer one after its next fetch, records
+`curator: another curator: <id>; demote one` (in `sil sync status` and
+health) and skips curriculum until one of them is demoted.
+
+### When a pull does not move
+
+- **Ahead of origin** (`<branch> is ahead of origin's <branch>`): a local
+  commit on the default branch was never published, which blocks every later
+  accept. Check it with `git -C <target> fetch origin` and
+  `git -C <target> log origin/<branch>..<branch>`, then
+  `git -C <target> push origin <branch>`. On a world with `remote: pr`, merge
+  the open pull request that carries those commits instead, or close it and
+  `git -C <target> reset --keep origin/<branch>`.
+- **Default branch renamed** (`origin's default branch changed from <old> to
+  <new>`): reads keep using `<old>` until a pull reaches `<new>`. Run
+  `git -C <target> fetch origin` and `git -C <target> switch <new>`, then
+  `sil sync now --world <w>`.
+- **Dirty tree or another branch checked out**: commit or stash, switch back
+  to the default branch, then `sil sync now`.
+- **Old git** (`sil sync needs git 2.46 or newer (found X.Y.Z)`): see
+  Troubleshooting.
+- **Link problems** (kept links, `link_error` or `ready_tip_error` after an
+  accept): `sil artifacts relink --world <w>` relinks every live skill and
+  agent; the next pull reconciles from there.
+
+`sil sync disable --world <w>` stops syncing; the sync tree and the branch
+stay. Changing `machine_id` later orphans the old directory in `sil-data`.
 
 ## Rotating API keys
 
@@ -904,6 +1024,18 @@ endpoint needs its `base_url` reachable and `api_key_env` set.
 is registered only after the branch is merged and the merge check passes. Pull
 the default branch locally if you merged remotely, then ask the agent to run
 the pending register command.
+
+**`sil sync needs git 2.46 or newer (found X.Y.Z)`.** The git on this machine is
+too old for sync. `sil sync enable` and `sil sync now` print this and exit 1
+without changing anything. The worker records it as the world's blocked pull
+on every pass (`sil status`, `sil sync status`, `sil logs worker`) and runs no
+sync step: nothing is exported, pushed, fetched or pulled until git is
+upgraded. The rest of the pass still runs. Upgrade git (`brew install git`,
+or your distribution's package), make sure the new binary is first on the
+`PATH` the worker runs with (under launchd that is the plist's `PATH`, not
+your shell's; `/usr/bin/git` from the Xcode tools can be older), then restart
+the worker, which reads the version once per process. The next pass clears
+the error.
 
 **Curriculum keeps gating a pattern out.** `sil curriculum plan --world <w>`
 prints the reason per pattern with no model calls. `sil curriculum run --world <w>`

@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { acceptOutcome, actionTarget, escalationInstructionFor, escalationRows, instructionTitle, summariseSources } from "../src/lib/review.ts";
+import { acceptOutcome, actionTarget, rejectOutcome, escalationInstructionFor, escalationRows, instructionTitle, summariseSources } from "../src/lib/review.ts";
 
 const REVIEW_SRC = readFileSync(join(import.meta.dir, "../src/panes/Review.svelte"), "utf8");
 
@@ -160,6 +160,21 @@ describe("escalationInstructionFor", () => {
     const store = new Map<string, string>();
     store.set("constructor", "a real instruction");
     expect(escalationInstructionFor(store, "constructor")).toBe("a real instruction");
+  });
+});
+
+describe("rejectOutcome", () => {
+  test("a clean reject is an ok toast; a failed publish says the reject is local only", () => {
+    expect(rejectOutcome({})).toEqual({ verb: "rejected", kind: "ok" });
+    expect(rejectOutcome({ remote_error: "merged locally, not pushed: network down" })).toEqual({
+      verb: "rejected locally; publish failed: merged locally, not pushed: network down",
+      kind: "error",
+    });
+  });
+
+  test("the pane sends the reviewed digest with a reject and reports its outcome", () => {
+    expect(REVIEW_SRC).toContain('call("skill.reject", { world: appState.world, pattern, ...(digest ? { reviewed_state: digest } : {}) })');
+    expect(REVIEW_SRC).toContain("return rejectOutcome(res);");
   });
 });
 

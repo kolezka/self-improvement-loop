@@ -54,6 +54,8 @@ export function cmdArtifacts(opts: ArtifactsOptions, deps: Deps = defaultDeps): 
     if (opts.json) console.log(JSON.stringify(out, null, 2));
     else if (out.commit === null) console.log(`dry run: would register ${opts.type}:${opts.pattern}\n${JSON.stringify(out.row, null, 2)}`);
     else console.log(`registered ${opts.type}:${opts.pattern} in world ${world.name}, commit ${out.commit}`);
+    if (out.ready_tip_error) process.stderr.write(`warning: ${out.ready_tip_error}\n`);
+    if (out.remote_error) process.stderr.write(`warning: registered locally; publish failed: ${out.remote_error}\n`);
     return 0;
   }
   if (opts.action === "relink") {

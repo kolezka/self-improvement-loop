@@ -3,10 +3,10 @@
 
 import { existsSync, lstatSync, readFileSync, realpathSync, type Stats, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type Config, fsx, isSlug, type PromotionEntry, ReviewError, targetRoot, type World } from "@sil/core";
+import { type Config, fsx, isSlug, type PromotionEntry, requireCurator, ReviewError, targetRoot, type World } from "@sil/core";
 import { artifacts, branchName, git, lintHook, reflectionHeads } from "@sil/curriculum";
 import { loadLedger as loadLedgerFile, saveLedger } from "@sil/store";
-import { commitOnDefault, requireLiveReady, withWorkerLock } from "./index.ts";
+import { commitAndPublish, type LedgerPublish, pullBeforeDeciding, requireLiveReady, withWorkerLock } from "./index.ts";
 import { ledgerRel } from "./snapshot.ts";
 
 export const INLINE_TYPES = ["rule", "skill", "agent", "hook"] as const;
@@ -15,7 +15,7 @@ export interface RegisterOptions {
   dryRun?: boolean;
   extraDirs?: string[];
 }
-export interface RegisterResult {
+export type RegisterResult = LedgerPublish & {
   pattern: string;
   artifact_type: InlineType;
   /** The row committed, or that would be on a dry run. */
@@ -24,17 +24,18 @@ export interface RegisterResult {
   commit: string | null;
   /** Repo-relative nudge path for a hook, else null. */
   copied: string | null;
-}
+};
 
 export function register(
   world: World,
-  _cfg: Config,
+  cfg: Config,
   type: InlineType,
   pattern: string,
   path: string,
   note: string,
   opts: RegisterOptions = {},
 ): RegisterResult {
+  if (!opts.dryRun) requireCurator(world, "register");
   // A caller that is not TypeScript (the CLI, a script) can pass any string.
   if (!(INLINE_TYPES as readonly string[]).includes(type)) {
     throw new ReviewError(`unknown --type ${JSON.stringify(type)}; expected one of ${INLINE_TYPES.join(", ")}`);
@@ -53,11 +54,12 @@ export function register(
   return withWorkerLock(() => {
     const repo = targetRoot(world);
     if (!git.isRepo(repo)) throw new ReviewError(`${repo} is not a git repository`);
+    if (!opts.dryRun) pullBeforeDeciding(world, cfg, "register");
     // A nudge draft is copied into the repo, so only the other types are checked.
     if (type !== "hook" && isInside(resolved, canonical(repo))) {
       throw new ReviewError(`${path} is inside the target repo ${repo}; that is the loop's tree, register it there through the loop or pick a path outside`);
     }
-    const defaultRef = git.defaultBranch(repo);
+    const defaultRef = git.worldDefaultBranch(world, repo);
     // Checked here as well as inside commitOnDefault so a dry run reports it.
     requireLiveReady(world, repo, defaultRef);
     if (git.refExists(repo, `refs/heads/${branchName(world.name, pattern)}`)) {
@@ -74,7 +76,9 @@ export function register(
     }
 
     let row: PromotionEntry | null = null;
-    const commit = commitOnDefault(world, repo, defaultRef, `chore(ledger): register inline ${type} ${pattern}\n\n${note.trim()}`, (tree) => {
+    const message = `chore(ledger): register inline ${type} ${pattern}\n\n${note.trim()}`;
+    const body = `Registers the inline ${type} \`${pattern}\` in world \`${world.name}\`: ${note.trim()}`;
+    const { sha: commit, published } = commitAndPublish(world, repo, defaultRef, message, { slug: `register-${pattern}`, body }, (tree) => {
       const ledger = loadLedgerFile(join(tree, rel));
       row = build(ledger.entries[pattern]);
       ledger.entries[pattern] = row;
@@ -86,7 +90,7 @@ export function register(
       }
       return touched;
     });
-    return { pattern, artifact_type: type, row: row!, commit: commit.slice(0, 12), copied };
+    return { pattern, artifact_type: type, row: row!, commit: commit.slice(0, 12), copied, ...published };
   });
 }
 

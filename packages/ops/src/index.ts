@@ -52,7 +52,7 @@ register({ name: "review.queue", tier: "read", gate: "none", args: Args.WorldArg
 register({ name: "review.detail", tier: "read", gate: "none", args: Args.PatternArgs, fn: review.reviewDetail, doc: "Body and reviewed_state of one proposal." });
 register({ name: "review.diff", tier: "read", gate: "none", args: Args.PatternArgs, fn: review.reviewDiff, doc: "Diff of one staged proposal." });
 register({ name: "skill.accept", tier: "remote", gate: "reviewed_state", args: Args.AcceptArgs, fn: review.skillAccept, doc: "Accept a staged proposal; reviewed_state must match exactly what was reviewed." });
-register({ name: "skill.reject", tier: "local", gate: "none", args: Args.PatternArgs, fn: review.skillReject, doc: "Reject a staged proposal; delete its branch." });
+register({ name: "skill.reject", tier: "remote", gate: "reviewed_state", args: Args.RejectArgs, fn: review.skillReject, doc: "Reject a staged proposal; delete its branch. On a synced world it publishes the rejection and reviewed_state must match exactly what was reviewed." });
 register({ name: "router.rehome", tier: "local", gate: "confirm", args: Args.RehomeArgs, fn: review.routerRehome, doc: "Re-route a pattern to a different artifact type; artifact_type \"none\" removes it and requires confirm: true." });
 register({ name: "router.retire", tier: "local", gate: "confirm", args: Args.RetireArgs, fn: review.routerRetire, doc: "Retire an artifact; requires confirm: true." });
 register({ name: "router.delete", tier: "local", gate: "confirm", args: Args.DeleteArgs, fn: review.routerDelete, doc: "Delete a retired, rejected, inline or never-accepted pattern; keeps a hidden tombstone. Requires confirm: true." });

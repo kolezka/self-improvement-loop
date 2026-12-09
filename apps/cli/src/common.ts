@@ -15,6 +15,7 @@ import {
   worldForCwd,
   worldNamed,
 } from "@sil/core";
+import { SyncError } from "@sil/sync";
 
 /** `--world <name>` when given, else the world that owns the current cwd. */
 export function resolveWorld(cfg: Config, name: string | undefined): World {
@@ -64,7 +65,8 @@ export function mapKnownError(err: unknown): number | null {
     err instanceof ProviderError ||
     err instanceof ValidationError ||
     err instanceof StateReadError ||
-    err instanceof StateWriteError
+    err instanceof StateWriteError ||
+    err instanceof SyncError
   ) {
     console.error(`error: ${err.message}`);
     return 1;

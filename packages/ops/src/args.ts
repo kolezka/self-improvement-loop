@@ -44,6 +44,11 @@ export type PatternArgs = z.infer<typeof PatternArgs>;
 export const AcceptArgs = PatternArgs.extend({ reviewed_state: z.string().regex(REVIEWED_STATE_RE) });
 export type AcceptArgs = z.infer<typeof AcceptArgs>;
 
+// Optional here: only a synced world's reject publishes, and review.reject
+// requires the digest there.
+export const RejectArgs = PatternArgs.extend({ reviewed_state: z.string().regex(REVIEWED_STATE_RE).optional() });
+export type RejectArgs = z.infer<typeof RejectArgs>;
+
 // `none` is not a re-home, it is a retirement proposal: it drops the artifact
 // from the ledger's service. Same confirmation the retire op asks for, because
 // the two do the same thing to the operator's artifact.
@@ -109,7 +114,8 @@ export const AliasArgs = z.object({
 });
 export type AliasArgs = z.infer<typeof AliasArgs>;
 
-export const ReflectionArgs = WorldArgs.extend({ id: z.string().regex(SLUG_RE).max(128) });
+// A slug, or "<machine>/<id>" for a sync peer's reflection; reflectionsGet checks the shape.
+export const ReflectionArgs = WorldArgs.extend({ id: z.string().min(1).max(193) });
 export type ReflectionArgs = z.infer<typeof ReflectionArgs>;
 
 export const ReflectionListArgs = WorldArgs.extend({

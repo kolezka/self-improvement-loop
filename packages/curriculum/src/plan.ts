@@ -18,6 +18,7 @@ import {
   type Ledger,
   ledgerPath,
   servedType,
+  syncOn,
   type PlanAction,
   type PlanActionKind,
   type PlanReport,
@@ -31,7 +32,7 @@ import {
 } from "@sil/core";
 import * as feedback from "@sil/feedback";
 import { readRecords } from "@sil/statedb";
-import { listReflectionHeads, listReflectionHeadsStrict, listReflections, listReflectionsStrict, loadAliases, loadAliasesStrict, loadLedger as loadLedgerFile, parseLedger, type ReflectionHead } from "@sil/store";
+import { evidenceDirs, type ExtraDir, listReflectionHeads, listReflectionHeadsStrict, listReflections, listReflectionsStrict, loadAliases, loadAliasesStrict, loadLedger as loadLedgerFile, parseLedger, type ReflectionHead } from "@sil/store";
 import * as artifacts from "./artifacts.ts";
 import * as git from "./git.ts";
 
@@ -60,40 +61,41 @@ export interface Cluster {
 /** This world's reflections with operator-approved aliases already applied.
  *
  * World filtering happened in the store; alias resolution happens here, because
- * the alias map is a property of the world's own knowledge and one hop only. */
+ * the alias map is a property of the world's own knowledge and one hop only.
+ * On the world's sync curator every peer's reflections are read too. */
 /** As reflections(), for a value shown as complete (review sources, artifact
  * counts): an unreadable reflection or aliases file raises StateReadError.
  * The world filter runs before the alias map, as in reflections(). */
-export function reflectionsStrict(world: World, extraDirs: string[] = []): Reflection[] {
+export function reflectionsStrict(world: World, extraDirs: ExtraDir[] = []): Reflection[] {
   const aliases = loadAliasesStrict(world.name);
-  return listReflectionsStrict(world.name, extraDirs).map((r) => {
+  return listReflectionsStrict(world.name, evidenceDirs(world, extraDirs)).map((r) => {
     const canonical = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });
 }
 
-export function reflections(world: World, extraDirs: string[] = []): Reflection[] {
+export function reflections(world: World, extraDirs: ExtraDir[] = []): Reflection[] {
   const aliases = loadAliases(world.name);
-  return listReflections(world.name, extraDirs).map((r) => {
-    const canonical = aliases[r.pattern] ?? r.pattern;
+  return listReflections(world.name, evidenceDirs(world, extraDirs)).map((r) => {
+    const canonical = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });
 }
 
 /** As reflectionsStrict(), without bodies and lessons, served from the index. */
-export function reflectionHeadsStrict(world: World, extraDirs: string[] = []): ReflectionHead[] {
+export function reflectionHeadsStrict(world: World, extraDirs: ExtraDir[] = []): ReflectionHead[] {
   const aliases = loadAliasesStrict(world.name);
-  return listReflectionHeadsStrict(world.name, extraDirs).map((r) => {
+  return listReflectionHeadsStrict(world.name, evidenceDirs(world, extraDirs)).map((r) => {
     const canonical = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });
 }
 
 /** As reflections(), without bodies and lessons, served from the index. */
-export function reflectionHeads(world: World, extraDirs: string[] = []): ReflectionHead[] {
+export function reflectionHeads(world: World, extraDirs: ExtraDir[] = []): ReflectionHead[] {
   const aliases = loadAliases(world.name);
-  return listReflectionHeads(world.name, extraDirs).map((r) => {
-    const canonical = aliases[r.pattern] ?? r.pattern;
+  return listReflectionHeads(world.name, evidenceDirs(world, extraDirs)).map((r) => {
+    const canonical = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
     return canonical === r.pattern ? r : { ...r, pattern: canonical };
   });
 }
@@ -277,11 +279,17 @@ export function loadPayloadCorpus(world?: World | null): Record<string, unknown>
  * `now` is injectable so a caller pinning the plan's clock (tests) pins the
  * staleness and rate windows underneath it too, not just `redraftPolicy`. */
 export function scorecards(world: World, cfg: Config, opts: { now?: Date } = {}): Scorecard[] {
+  return liveScorecards(world, cfg, opts).cards;
+}
+
+/** As scorecards(), with the reason when there are none because the build
+ * failed, so a run can record it rather than read it as no signal. */
+export function liveScorecards(world: World, cfg: Config, opts: { now?: Date } = {}): { cards: Scorecard[]; error: string | null } {
   try {
-    return [...feedback.scorecards(world, cfg, opts)];
-  } catch {
+    return { cards: [...feedback.scorecards(world, cfg, opts)], error: null };
+  } catch (err) {
     // A missing scorecard is no proposal, not a crash.
-    return [];
+    return { cards: [], error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -338,10 +346,12 @@ function placeholderPatterns(world: World): Set<string> {
   const repo = targetRoot(world);
   if (!git.isRepo(repo)) return out;
   const prefix = `${git.branchName(world.name, "")}`;
+  // Sync off keeps the legacy reading: an unborn repo or a missing default
+  // branch fails the listing, and that is no placeholders. Synced, it throws.
   const listing = git.git(
     repo,
-    ["branch", "--list", `${prefix}*`, "--no-merged", git.defaultBranch(repo), "--format=%(refname:short)"],
-    { check: false },
+    ["branch", "--list", `${prefix}*`, "--no-merged", git.worldDefaultBranch(world, repo), "--format=%(refname:short)"],
+    { check: syncOn(world) },
   );
   for (const line of listing.split("\n")) {
     const branch = line.trim();

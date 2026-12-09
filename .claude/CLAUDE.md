@@ -41,7 +41,8 @@ fails the drift test with a diff that looks like a source problem.
   `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`).
 - `apps/cli`, `apps/server`, `apps/web`: `sil` CLI, `Bun.serve` API, Svelte console.
 - `packages/*` (`@sil/*`): core, store, transcript, providers, critic, worker,
-  curriculum, review, feedback, nudges, ops, openclaw.
+  curriculum, review, feedback, nudges, ops, openclaw, sync (the `sil-data`
+  branch of a synced world).
 - `hooks/hooks.json`, `commands/`, `skills/`, `.claude-plugin/`: plugin surface.
 
 ## Design rules (from ARCHITECTURE.md, do not break)

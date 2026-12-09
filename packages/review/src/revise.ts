@@ -8,11 +8,11 @@
 // but would also silently drop any earlier revision. The ledger is never
 // touched; only the artifact commit moves.
 
-import { type Config, ReviewError, type ReviewDetail, targetRoot, type World } from "@sil/core";
-import { artifacts, draftCaps, git, lint, prompts, sameArtifact } from "@sil/curriculum";
+import { type Config, requireCurator, ReviewError, type ReviewDetail, targetRoot, type World } from "@sil/core";
+import { artifacts, draftCaps, git, lint, prompts, reflections, sameArtifact } from "@sil/curriculum";
 import * as providers from "@sil/providers";
 import type { ChatFn } from "@sil/providers";
-import { listReflections, recordProposalEvent } from "@sil/store";
+import { recordProposalEvent } from "@sil/store";
 import { detail, diff, withTree, withWorkerLock } from "./index.ts";
 import { snapshot } from "./snapshot.ts";
 
@@ -47,8 +47,9 @@ export async function revise(
   instruction: string,
   opts: ReviseOptions = {},
 ): Promise<ReviseResult> {
+  requireCurator(world, "revise");
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (reviewedState !== snap.reviewed_state) {
     throw new ReviewError("proposal changed since you opened it; reload");
@@ -66,7 +67,8 @@ export async function revise(
   const artifactType = current.artifact_type;
   const existing = artifactType === "rule" ? artifacts.stripRuleTag(current.body, pattern) : current.body;
 
-  const lessons = listReflections(world.name)
+  // The curriculum wrapper: aliased, and on a sync curator every peer's lessons too.
+  const lessons = reflections(world)
     .filter((r) => r.pattern === pattern)
     .map((r) => r.lesson);
 

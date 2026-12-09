@@ -2,9 +2,95 @@
 // `reflectionPattern()` is the one definition of "this file is a reflection".
 
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import YAML from "yaml";
 import { fsx, paths, Reflection, StateReadError, type Reflection as ReflectionT } from "@sil/core";
+import { logStateLineOnce } from "@sil/statedb";
+
+/** A reflections dir read besides the world's own. One with a `machine` is a
+ * sync peer's: its reflections get ids and session ids qualified by it. */
+export type ExtraDir = string | { dir: string; machine: string };
+
+export const extraDirPath = (d: ExtraDir): string => (typeof d === "string" ? d : d.dir);
+export const extraDirMachine = (d: ExtraDir): string | null => (typeof d === "string" ? null : d.machine);
+
+/** One reflections dir to walk, with how its paths are named in problems. */
+export interface DirEntry {
+  dir: string;
+  machine: string | null;
+  label: (path: string) => string;
+}
+
+export function dirEntry(world: string, entry: ExtraDir): DirEntry {
+  const dir = extraDirPath(entry);
+  const machine = extraDirMachine(entry);
+  const label = (p: string): string => {
+    const rel = relative(dir, p);
+    if (machine === null) return rel === "" ? `the reflections dir of world ${JSON.stringify(world)}` : rel;
+    return rel === "" ? `the reflections dir of machine ${JSON.stringify(machine)}` : `${machine}/${rel}`;
+  };
+  return { dir, machine, label };
+}
+
+/** The files of one reflections dir. A local dir walks as before: strictly,
+ * problems to `unreadable`, when `strictLocal`, else tolerantly. A peer's dir
+ * (`<syncDir>/machines/<id>/reflections`) is always walked strictly with every
+ * symlink refused, at any of those four levels too, and every problem, an
+ * unlistable dir included, put in `unreadable` instead of thrown. */
+export function* walkEntry(e: DirEntry, seen: Set<string>, unreadable: string[], strictLocal: boolean): Generator<{ path: string; real: string }> {
+  if (e.machine !== null) {
+    const machineDir = dirname(e.dir);
+    const machinesDir = dirname(machineDir);
+    for (const p of [dirname(machinesDir), machinesDir, machineDir, e.dir]) {
+      let isLink: boolean;
+      try {
+        isLink = lstatSync(p).isSymbolicLink();
+      } catch (err) {
+        if (fsx.errnoCode(err) === "ENOENT") return;
+        unreadable.push(e.label(e.dir));
+        return;
+      }
+      if (isLink) {
+        unreadable.push(e.label(e.dir));
+        return;
+      }
+    }
+  }
+  const problems = e.machine !== null || strictLocal ? { unreadable, label: e.label, peer: e.machine !== null } : undefined;
+  for (const f of walkMarkdown(e.dir, seen, problems)) {
+    if (relative(e.dir, f.path).startsWith("..")) continue;
+    yield f;
+  }
+}
+
+/** One reflection read strictly, a failure named in `unreadable` instead of
+ * thrown. Tolerant readers use it for peers too: a peer file that fails is
+ * skipped and reported, never reinterpreted. A peer's CRLF is read as LF. */
+export function readReflectionInto(p: string, world: string, label: string, unreadable: string[], peer: boolean): ReflectionT | null {
+  try {
+    return readReflectionStrict(p, world, label, peer);
+  } catch (err) {
+    if (!(err instanceof StateReadError)) throw err;
+    unreadable.push(label);
+    return null;
+  }
+}
+
+/** Where a tolerant reader reports peer reflections it skipped. */
+export function logSkippedPeers(world: string, labels: string[]): void {
+  if (labels.length === 0) return;
+  const n = labels.length;
+  logStateLineOnce(
+    `peer_reflections\0${world}\0${labels.join("\0")}`,
+    `world ${JSON.stringify(world)}: ${n} peer ${n === 1 ? "reflection" : "reflections"} skipped, cannot be read or parsed: ${labels.map((l) => JSON.stringify(l)).join(", ")}`,
+  );
+}
+
+/** A peer's record keyed by `(machine, id)`: the id and session id qualified, the path kept. */
+export function qualifyReflection<T extends { id: string; session_id: string | null }>(r: T, machine: string | null): T {
+  if (machine === null) return r;
+  return { ...r, id: `${machine}/${r.id}`, session_id: r.session_id === null ? null : `${machine}/${r.session_id}` };
+}
 
 export const PATTERN_RE = /^Pattern:\s*([a-z0-9]+(?:-[a-z0-9]+)*)\s*$/m;
 
@@ -119,7 +205,19 @@ export function parseReflection(path: string, world: string): ReflectionT | null
  * is not a reflection (no `Pattern:` line). A file that cannot be read, or a
  * reflection that does not make a valid record, raises StateReadError named
  * by `label`. */
-export function readReflectionStrict(path: string, world: string, label: string): ReflectionT | null {
+export function readReflectionStrict(path: string, world: string, label: string, peer = false): ReflectionT | null {
+  if (!peer) return readReflectionText(path, world, label, false);
+  // A peer's file is untrusted input: whatever its metadata makes the parser
+  // throw (an `id` map whose toString is not callable) is that file's problem.
+  try {
+    return readReflectionText(path, world, label, true);
+  } catch (err) {
+    if (err instanceof StateReadError) throw err;
+    throw new StateReadError(`reflection ${label} is not a valid reflection record (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
+function readReflectionText(path: string, world: string, label: string, normalizeCrlf: boolean): ReflectionT | null {
   let text: string | null;
   try {
     text = fsx.readTextIfPresent(path);
@@ -127,6 +225,9 @@ export function readReflectionStrict(path: string, world: string, label: string)
     throw new StateReadError(`reflection ${label} cannot be read (${fsx.errnoCode(err)})`);
   }
   if (text === null) return null;
+  // A peer's file comes through a git checkout, where core.autocrlf may have
+  // turned its LF into CRLF; the header delimiters only match LF.
+  if (normalizeCrlf) text = text.replace(/\r\n/g, "\n");
   const mtimeMs = (): number => {
     try {
       return statSync(path).mtimeMs;
@@ -180,6 +281,10 @@ export function* walkMarkdown(dir: string, seen: Set<string>, strict?: WalkProbl
     // Tolerant callers see nothing. Strict: only a dir that is not there is
     // empty; one that cannot be listed stops the whole read.
     if (!strict || fsx.errnoCode(err) === "ENOENT") return;
+    if (strict.peer) {
+      strict.unreadable.push(strict.label(dir));
+      return;
+    }
     throw new StateReadError(`${strict.label(dir)} cannot be listed (${fsx.errnoCode(err)})`);
   }
   let dirReal: string | undefined;
@@ -192,6 +297,10 @@ export function* walkMarkdown(dir: string, seen: Set<string>, strict?: WalkProbl
     } catch (err) {
       // Gone since the listing: moved on. Anything else is named when strict.
       if (strict && fsx.errnoCode(err) !== "ENOENT") strict.unreadable.push(strict.label(p));
+      continue;
+    }
+    if (strict?.peer && st.isSymbolicLink()) {
+      strict.unreadable.push(strict.label(p));
       continue;
     }
     if (st.isDirectory()) {
@@ -220,6 +329,8 @@ export function* walkMarkdown(dir: string, seen: Set<string>, strict?: WalkProbl
 export interface WalkProblems {
   unreadable: string[];
   label: (path: string) => string;
+  /** A peer's tree: a symlink or an unlistable dir is a problem, never followed or thrown. */
+  peer?: boolean;
 }
 
 export interface ReflectionScan {
@@ -233,26 +344,15 @@ export interface ReflectionScan {
  * StateReadError. A file gone mid-read is skipped; one that cannot be read or
  * does not parse is named in `unreadable`. The walk's symlink and loop
  * exclusions are the same as listReflections'. */
-export function scanReflections(world: string, extraDirs: string[] = []): ReflectionScan {
+export function scanReflections(world: string, extraDirs: ExtraDir[] = []): ReflectionScan {
   const out: ReflectionT[] = [];
   const seen = new Set<string>();
   const unreadable: string[] = [];
-  for (const d of [paths.reflectionsDir(world), ...extraDirs]) {
-    const label = (p: string): string => {
-      const rel = relative(d, p);
-      return rel === "" ? `the reflections dir of world ${JSON.stringify(world)}` : rel;
-    };
-    for (const { path: p } of walkMarkdown(d, seen, { unreadable, label })) {
-      if (relative(d, p).startsWith("..")) continue;
-      let r: ReflectionT | null;
-      try {
-        r = readReflectionStrict(p, world, label(p));
-      } catch (err) {
-        if (!(err instanceof StateReadError)) throw err;
-        unreadable.push(label(p));
-        continue;
-      }
-      if (r && r.world === world) out.push(r);
+  for (const entry of [paths.reflectionsDir(world), ...extraDirs]) {
+    const e = dirEntry(world, entry);
+    for (const { path: p } of walkEntry(e, seen, unreadable, true)) {
+      const r = readReflectionInto(p, world, e.label(p), unreadable, e.machine !== null);
+      if (r && r.world === world) out.push(qualifyReflection(r, e.machine));
     }
   }
   sortNewestFirst(out);
@@ -261,7 +361,7 @@ export function scanReflections(world: string, extraDirs: string[] = []): Reflec
 
 /** Every reflection of the world, or StateReadError naming the ones that
  * cannot be read. For counts and lists the consoles show as complete. */
-export function listReflectionsStrict(world: string, extraDirs: string[] = []): ReflectionT[] {
+export function listReflectionsStrict(world: string, extraDirs: ExtraDir[] = []): ReflectionT[] {
   const scan = scanReflections(world, extraDirs);
   if (scan.unreadable.length > 0) {
     const n = scan.unreadable.length;
@@ -272,16 +372,18 @@ export function listReflectionsStrict(world: string, extraDirs: string[] = []): 
 
 /** All reflections of a world, newest first. `extraDirs` lets a world read a
  * V1 mirror tree read-only (import without copying). */
-export function listReflections(world: string, extraDirs: string[] = []): ReflectionT[] {
+export function listReflections(world: string, extraDirs: ExtraDir[] = []): ReflectionT[] {
   const out: ReflectionT[] = [];
   const seen = new Set<string>();
-  for (const d of [paths.reflectionsDir(world), ...extraDirs]) {
-    for (const { path: p } of walkMarkdown(d, seen)) {
-      if (relative(d, p).startsWith("..")) continue;
-      const r = parseReflection(p, world);
-      if (r && r.world === world) out.push(r);
+  const skipped: string[] = [];
+  for (const entry of [paths.reflectionsDir(world), ...extraDirs]) {
+    const e = dirEntry(world, entry);
+    for (const { path: p } of walkEntry(e, seen, skipped, false)) {
+      const r = e.machine === null ? parseReflection(p, world) : readReflectionInto(p, world, e.label(p), skipped, true);
+      if (r && r.world === world) out.push(qualifyReflection(r, e.machine));
     }
   }
+  logSkippedPeers(world, skipped);
   sortNewestFirst(out);
   return out;
 }

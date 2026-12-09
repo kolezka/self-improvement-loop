@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { fsx, loadConfig, paths, StateReadError } from "@sil/core";
+import { fsx, loadConfig, paths, StateReadError, syncOn } from "@sil/core";
 import type { NoArgs } from "../args.ts";
 import { deps } from "../deps.ts";
 
@@ -63,6 +63,18 @@ export async function healthReport(_args: NoArgs): Promise<Record<string, unknow
     workerStatus = { error: `${err.name}: ${err.message}` };
   }
 
+  // Synced worlds only: the same line `sil status` prints, and its failures.
+  const sync: Record<string, { line: string; problems: string[] }> = {};
+  for (const w of cfg.worlds.filter(syncOn)) {
+    try {
+      const report = deps.worker.syncReport(w);
+      sync[w.name] = { line: deps.worker.syncLine(report), problems: deps.worker.syncProblems(report) };
+    } catch (e) {
+      const msg = `cannot read the sync state: ${(e as Error).message}`;
+      sync[w.name] = { line: msg, problems: [msg] };
+    }
+  }
+
   return {
     worlds: cfg.worlds.map((w) => w.name),
     config_file: paths.configFile(),
@@ -72,6 +84,7 @@ export async function healthReport(_args: NoArgs): Promise<Record<string, unknow
     plugin_root: paths.pluginRoot(),
     providers: providersStatus,
     worker: workerStatus,
+    sync,
     versions: { sil: SIL_VERSION },
   };
 }

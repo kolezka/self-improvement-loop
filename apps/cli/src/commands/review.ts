@@ -79,17 +79,27 @@ export function cmdReviewAccept(pattern: string, opts: ReviewAcceptOptions, deps
   console.log(`${what} ${pattern} in world ${world.name}`);
   // The local merge stands; the remote half did not, and the human must see why.
   if (out.remote_error) process.stderr.write(`warning: ${out.remote_error}\n`);
+  if (out.link_error) process.stderr.write(`warning: link: ${out.link_error}\n`);
+  if (out.ready_tip_error) process.stderr.write(`warning: ${out.ready_tip_error}\n`);
   return 0;
 }
 
 export interface ReviewRejectOptions {
   world: string;
+  reviewedState?: string;
 }
 
 export function cmdReviewReject(pattern: string, opts: ReviewRejectOptions, deps: Deps = defaultDeps): number {
   const cfg = loadConfig();
   const world = worldNamed(cfg, opts.world);
-  deps.review.reject(world, cfg, pattern);
+  const out = deps.review.reject(world, cfg, pattern, { reviewedState: opts.reviewedState });
+  // Exit 0 either way, as accept does: the rejection stands locally. Only
+  // origin lacks it, and that is the line the human must read.
+  if (out.ready_tip_error) process.stderr.write(`warning: ${out.ready_tip_error}\n`);
+  if (out.remote_error) {
+    process.stderr.write(`rejected ${pattern} locally in world ${world.name}; publish failed: ${out.remote_error}\n`);
+    return 0;
+  }
   console.log(`rejected ${pattern} in world ${world.name}`);
   return 0;
 }
@@ -154,6 +164,8 @@ export function cmdReviewDelete(pattern: string, opts: ReviewDeleteOptions, deps
   if (out.branch_deleted) console.log(`discarded the staged branch ${out.branch_deleted}`);
   if (out.removed) console.log(`removed ${out.removed}`);
   if (out.kept) console.log(`left the inline file in place: ${out.kept}`);
+  if (out.ready_tip_error) process.stderr.write(`warning: ${out.ready_tip_error}\n`);
+  if (out.remote_error) process.stderr.write(`warning: deleted locally; publish failed: ${out.remote_error}\n`);
   return 0;
 }
 

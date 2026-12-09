@@ -57,7 +57,7 @@ describe("config docs cover the schema", () => {
     const bare = World.parse({ name: "w" });
     // Optional and nullable sub-objects are absent on a bare world; their own
     // fields' defaults show only once the object is there.
-    const filled = World.parse({ name: "w", lessons: {}, outline: { base_url: "u", collection_id: "c" }, patch_repo: { path: "/r", label: "l" } });
+    const filled = World.parse({ name: "w", lessons: {}, sync: {}, outline: { base_url: "u", collection_id: "c" }, patch_repo: { path: "/r", label: "l" } });
     for (const doc of FIELD_DOCS) {
       if (!("defaultValue" in doc)) continue;
       const rel = doc.path.slice("worlds[].".length);
@@ -108,7 +108,7 @@ describe("cursor to field", () => {
 
   test("a jump lands where the caret reads back the same field, for every field", () => {
     const full = JSON.stringify(
-      Config.parse({ worlds: [{ name: "a", lessons: {}, closed_patterns: [], outline: { base_url: "u", collection_id: "c" }, patch_repo: { path: "/r", label: "l" } }] }),
+      Config.parse({ worlds: [{ name: "a", lessons: {}, sync: {}, closed_patterns: [], outline: { base_url: "u", collection_id: "c" }, patch_repo: { path: "/r", label: "l" } }] }),
       null,
       2,
     );

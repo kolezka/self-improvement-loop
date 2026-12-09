@@ -82,7 +82,7 @@ const EXPECTED: Record<string, [Tier, GateKind]> = {
   "review.detail": ["read", "none"],
   "review.diff": ["read", "none"],
   "skill.accept": ["remote", "reviewed_state"],
-  "skill.reject": ["local", "none"],
+  "skill.reject": ["remote", "reviewed_state"],
   "router.rehome": ["local", "confirm"],
   "requests.list": ["read", "none"],
   "requests.cancel": ["local", "none"],

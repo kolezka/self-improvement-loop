@@ -1,6 +1,6 @@
 // sil curriculum plan|run|repair-promoted-at.
 
-import { loadConfig } from "@sil/core";
+import { loadConfig, requireCurator } from "@sil/core";
 import { resolveWorld } from "../common.ts";
 import { defaultDeps, type Deps } from "../deps.ts";
 
@@ -51,6 +51,8 @@ export function cmdCurriculumPlan(opts: CurriculumPlanOptions, deps: Deps = defa
 export async function cmdCurriculumRun(opts: CurriculumRunOptions, deps: Deps = defaultDeps): Promise<number> {
   const cfg = loadConfig();
   const world = resolveWorld(cfg, opts.world);
+  // Before the lock, so a non-curator is told why rather than waiting on it.
+  if (opts.apply) requireCurator(world, "curriculum apply");
   const report = opts.apply
     ? await deps.worker.withLock(() => deps.curriculum.run(world, cfg, { apply: true }))
     : await deps.curriculum.run(world, cfg, { apply: false });
@@ -87,7 +89,7 @@ export async function cmdCurriculumRun(opts: CurriculumRunOptions, deps: Deps = 
 
 /** Dry run by default, reporting what history says every pattern's
  * promoted_at/revised_at/revisions should be. `--apply` takes the worker
- * lock and writes and commits the repair; it never pushes. */
+ * lock and writes and commits the repair; only a synced world publishes it. */
 export function cmdCurriculumRepairPromotedAt(opts: CurriculumRepairOptions, deps: Deps = defaultDeps): number {
   const cfg = loadConfig();
   const world = resolveWorld(cfg, opts.world);
@@ -113,6 +115,8 @@ export function cmdCurriculumRepairPromotedAt(opts: CurriculumRepairOptions, dep
     console.log("dry run: nothing written. Re-run with --apply to write and commit.");
   } else if (result.applied) {
     console.log(`committed ${result.commit}`);
+    if (result.ready_tip_error) process.stderr.write(`warning: ${result.ready_tip_error}\n`);
+    if (result.remote_error) process.stderr.write(`warning: committed locally; publish failed: ${result.remote_error}\n`);
   } else {
     console.log("nothing committed");
   }

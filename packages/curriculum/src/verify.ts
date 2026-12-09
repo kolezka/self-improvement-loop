@@ -292,7 +292,7 @@ function matchesDefaultBranch(
   if (externalPath) return true;
   const repo = targetRoot(world);
   if (!git.isRepo(repo)) return true;
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const shown = git.show(repo, defaultRef, rel);
   if (!shown.found) return liveBody === "";
   if (artifactType === "rule") {

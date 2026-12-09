@@ -35,6 +35,8 @@
     worlds: string[];
     providers: Record<string, ProviderStatus | { error: string }>;
     worker: WorkerHealth;
+    /** Synced worlds only. */
+    sync?: Record<string, { line: string; problems: string[] }>;
   }
 
   interface PlanAction {
@@ -410,6 +412,10 @@
                 <span class="badge">{row.endpoint}</span>
               </div>
               <p class="meta"><span class={`dot ${row.dot}`}></span>{row.text}</p>
+              {#if health.sync && Object.hasOwn(health.sync, row.world)}
+                {@const sync = health.sync[row.world]!}
+                <p class="meta"><span class={`dot ${sync.problems.length > 0 ? "err" : "ok"}`}></span>Sync: {sync.line}</p>
+              {/if}
             </li>
           {/each}
         </ul>

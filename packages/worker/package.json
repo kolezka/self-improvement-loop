@@ -17,6 +17,7 @@
     "@sil/providers": "workspace:*",
     "@sil/review": "workspace:*",
     "@sil/statedb": "workspace:*",
+    "@sil/sync": "workspace:*",
     "zod": "^4.6.5"
   }
 }

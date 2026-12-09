@@ -852,6 +852,26 @@ describe("a re-homed pattern", () => {
   });
 });
 
+describe("an unborn target", () => {
+  test("sync off: plan() lists no placeholders and does not throw", () => {
+    const repo = targetRoot(world);
+    mkdirSync(repo, { recursive: true });
+    git.git(repo, ["init", "-q", "-b", "main"]);
+    addReflections(world, PATTERN, 3);
+    expect(() => plan(world, makeCfg({ threshold: 3 }))).not.toThrow();
+  });
+
+  test("synced: the failed listing still throws", () => {
+    const synced = makeWorld({ remote: "push", sync: { enabled: true, machine_id: "desk", push_interval_minutes: 30, curator: true } });
+    const repo = targetRoot(synced);
+    mkdirSync(repo, { recursive: true });
+    git.git(repo, ["init", "-q", "-b", "main"]);
+    git.recordOriginHead(repo, "main");
+    addReflections(synced, PATTERN, 3);
+    expect(() => plan(synced, makeCfg({ threshold: 3, worlds: [synced] }))).toThrow("malformed object name main");
+  });
+});
+
 describe("the ledger", () => {
   test("a corrupt ledger names the file it could not read", () => {
     // Several call sites read several ledger paths. A raw parse error names an

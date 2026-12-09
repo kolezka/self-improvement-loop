@@ -24,8 +24,11 @@ import {
   ESCALATION_OPTIONS,
   fsx,
   GitError,
+  isSyncCurator,
   paths,
   type PlanAction,
+  requireCurator,
+  syncOn,
   type PromotionEntry,
   type Reflection,
   type RouteSignals,
@@ -41,6 +44,7 @@ import { readDoc, saveDoc } from "@sil/statedb";
 import {
   loadLedger as loadLedgerFile,
   parseLedger,
+  peerReflectionProblems,
   type ProposalEvent,
   readProposalEvents,
   recordProposalEvent,
@@ -63,7 +67,7 @@ import {
   plan,
   reflections,
   scorecardByPattern,
-  scorecards,
+  liveScorecards,
   sourcesText,
   workedSections,
 } from "./plan.ts";
@@ -211,6 +215,7 @@ function humanSetType(
  * A dry run mutates nothing at all: no repo is created, no provider is called,
  * no branch is written. It reports what a real run would attempt. */
 export async function run(world: World, cfg: Config, opts: RunOptions): Promise<RunReport> {
+  if (opts.apply) requireCurator(world, "curriculum apply");
   const report: RunReport = {
     world: world.name,
     dry_run: !opts.apply,
@@ -220,18 +225,30 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
     gated_out: {},
     dropped: {},
     escalations: [],
+    peer_problems: [],
+    scorecard_error: null,
     started: fsx.nowIso(),
     finished: null,
     error: null,
   };
   const target = targetRoot(world);
   const items = reflections(world, opts.extraDirs ?? []);
+  if (isSyncCurator(world)) {
+    const self = world.sync?.machine_id;
+    if (!self) throw new Error(`world ${JSON.stringify(world.name)} is a sync curator without a machine_id`);
+    report.peer_problems = peerReflectionProblems(world.name, self);
+  }
   const groups = new Map(cluster(items).map((c) => [c.pattern, c.items]));
   // enforceCap: false, because the cap bounds artifacts actually staged, not
   // attempts. Spending it while planning would burn slots on patterns that later
   // gate out (a lint or judge refusal), stranding viable ones at over-cap and
   // staging nothing. The cap is enforced below, on successes.
-  const cards = opts.cards ?? scorecards(world, cfg);
+  let cards = opts.cards;
+  if (cards === undefined) {
+    const live = liveScorecards(world, cfg);
+    cards = live.cards;
+    report.scorecard_error = live.error;
+  }
   const planned = opts.actions ? { actions: opts.actions } : plan(world, cfg, { extraDirs: opts.extraDirs ?? [], cards, items, enforceCap: false });
   const cap = cfg.promotion.per_run_cap;
 
@@ -280,7 +297,7 @@ export async function run(world: World, cfg: Config, opts: RunOptions): Promise<
   // model, which is also what an unreadable llm.yaml looks like here; the chat
   // path then raises the real config error.
   const judgeEndpoint = providers.systemOneEndpoint("judge", world);
-  const defaultRef = git.defaultBranch(target);
+  const defaultRef = git.worldDefaultBranch(world, target);
   const payloads = loadPayloadCorpus(world);
   const ledger = loadLedger(world);
   const ledgerRel = world.layout.ledger.replace(/^\/+|\/+$/g, "");
@@ -877,7 +894,9 @@ async function stageOne(
   // ledger row's own `status` (and the promoted_at/revised_at/revisions that
   // follow from it) consistent with "staged" instead of recording a merge
   // that never happened.
-  const autoMerge = cfg.promotion.auto_merge && world.llm !== "local" && rerouteFrom === null && !escalating;
+  // A synced curator stages for review only: its target is published to peers,
+  // and every change reaching them goes through accept.
+  const autoMerge = cfg.promotion.auto_merge && world.llm !== "local" && !syncOn(world) && rerouteFrom === null && !escalating;
   const now = fsx.nowIso();
   // Only an auto-merge promotes here: it lands directly on the default branch
   // with no separate accept, so it is the other single write point (besides
@@ -979,7 +998,7 @@ async function stageOne(
   // never blocks this pattern's own future re-routes.
   if (rerouteFrom !== null) recordProposalEvent(world.name, pattern, "rerouted");
 
-  if (autoMerge) autoMergeBranch(report, ctx.target, ctx.defaultRef, branch, pattern);
+  if (autoMerge) autoMergeBranch(world, report, ctx.target, ctx.defaultRef, branch, pattern);
 }
 
 async function judgeArtifact(
@@ -1086,7 +1105,7 @@ function saveAttempts(world: World, attempts: Attempts): void {
  * accepted 3 of 4 adversarial-but-lint-clean drafts, including one advising that
  * unverified incident numbers be published, for which it fabricated a supporting
  * source quote. */
-function autoMergeBranch(report: RunReport, target: string, defaultRef: string, branch: string, pattern: string): void {
+function autoMergeBranch(world: World, report: RunReport, target: string, defaultRef: string, branch: string, pattern: string): void {
   const current = git.currentBranch(target);
   if (current !== defaultRef) {
     report.gated_out[pattern] =
@@ -1094,7 +1113,7 @@ function autoMergeBranch(report: RunReport, target: string, defaultRef: string, 
     return;
   }
   try {
-    git.git(target, ["merge", "-q", "--ff-only", branch]);
+    git.fastForward(target, defaultRef, branch, !syncOn(world));
   } catch (e) {
     if (!(e instanceof GitError)) throw e;
     report.gated_out[pattern] = `staged on ${branch}; auto-merge failed: ${e.message}`;

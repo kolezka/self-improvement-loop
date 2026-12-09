@@ -4,7 +4,7 @@
 // reviewed_state refuses before the drafter is ever called).
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths, ReviewError, targetRoot, type World } from "@sil/core";
 import { branchName, git, run, type RunOptions } from "@sil/curriculum";
@@ -17,9 +17,11 @@ import {
   FakeChat,
   holdLoopStateWriteLock,
   initTarget,
+  syncedTarget,
   installFakeNudge,
   makeCfg,
   makeWorld,
+  reflectionBody,
   skillDraft,
   silEnv,
   type TestEnv,
@@ -261,5 +263,33 @@ describe("revise", () => {
     expect(fake.calls).toHaveLength(0);
     const after = review.detail(world, cfg(), PATTERN);
     expect(after.commit).toBe(before.commit);
+  });
+});
+
+describe("revise on a sync curator", () => {
+  test("a peer's lesson reaches the drafter and is what grounds the revision's lint", async () => {
+    const world = makeWorld({ sync: { enabled: true, machine_id: "desktop", push_interval_minutes: 30, curator: true } });
+    addReflections(world, PATTERN, 1);
+    const peerLesson = "Replay the flamegraph capture against the staging profiler snapshot; a regressed allocation histogram is the whole bug.";
+    for (const [machine, day] of [["laptop", "2026-09-05"], ["tablet", "2026-09-06"]] as const) {
+      const dir = join(paths.syncDir(world.name), "machines", machine, "reflections");
+      mkdirSync(dir, { recursive: true });
+      const id = `${day}-${PATTERN}-peer`;
+      writeFileSync(join(dir, `${id}.md`), `---\nid: ${id}\nworld: ${world.name}\ncreated: ${day}\n---\n${reflectionBody(PATTERN, day, peerLesson)}`);
+    }
+    syncedTarget(world);
+    await stage(world);
+    const before = review.detail(world, cfg(), PATTERN);
+    // Every distinctive term is the peer lesson's: the local lesson and the
+    // instruction share none of them, so only peer evidence grounds this body.
+    const body =
+      `---\nname: ${PATTERN}\ndescription: Use when a profiler snapshot from staging is about to be trusted.\n---\n\n` +
+      "## Replay the capture\n\nReplay the flamegraph capture against the staging profiler snapshot and diff the allocation histogram; a regressed histogram is the bug.\n";
+    const fake = new FakeChat({ draft: { ...skillDraft(PATTERN, ""), artifact: body, capability_evidence: null } });
+
+    const result = await review.revise(world, cfg(), PATTERN, before.reviewed_state, "Rewrite it.", { chat: fake.fn });
+
+    expect(fake.calls[0]!.messages.some((m) => m.content.includes(peerLesson))).toBe(true);
+    expect(result.detail.body).toContain("allocation histogram");
   });
 });

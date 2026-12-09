@@ -17,12 +17,14 @@ export async function cmdWorker(opts: WorkerOptions, deps: Deps = defaultDeps): 
   if (opts.once && opts.loop) throw new ValidationError("sil worker takes only one of --once or --loop");
   if (opts.requestsOnly && !opts.once) throw new ValidationError("--requests-only requires --once");
 
-  const cfg = loadConfig();
+  // Read once here so a broken config fails before any work; each tick reads
+  // it again under the worker lock, so a loop sees sync and curator changes.
+  loadConfig();
   if (opts.loop) {
-    await deps.worker.loop(cfg, opts.intervalS ?? 300);
+    await deps.worker.loop(undefined, opts.intervalS ?? 300);
     return 0;
   }
-  const result = await deps.worker.runOnce(cfg, {
+  const result = await deps.worker.runOnce(undefined, {
     worldName: opts.world,
     reflect: true,
     curriculum: !opts.noCurriculum,

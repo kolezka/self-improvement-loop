@@ -1,6 +1,8 @@
 // Domain schemas. zod is the single source of truth; types are inferred.
 
+import { resolve } from "node:path";
 import { z } from "zod";
+import { targetRoot } from "./config.ts";
 import { duplicateWorldRepo, duplicateWorldRepoProblem } from "./hook-snapshot.ts";
 import { DEFAULT_MAX_RULE_CHARS, DEFAULT_MAX_TOTAL_RULE_CHARS, ROLES, SLUG_RE, WORLD_NAME_RE } from "./consts.ts";
 
@@ -49,7 +51,16 @@ export const PatchRepo = z.object({
 });
 export type PatchRepo = z.infer<typeof PatchRepo>;
 
+export const Sync = z.object({
+  enabled: z.boolean().default(false),
+  machine_id: z.string().nullable().default(null),
+  push_interval_minutes: z.number().int().positive().default(30),
+  curator: z.boolean().default(false),
+});
+export type Sync = z.infer<typeof Sync>;
+
 export const World = z.object({
+  sync: Sync.optional(),
   name: z.string().regex(WORLD_NAME_RE),
   llm: z.enum(["local", "cloud"]).default("cloud"),
   repos: z.array(z.string()).default([]),
@@ -182,6 +193,21 @@ export const Config = z.object({
       return;
     }
     seen.add(w.name);
+  }
+  const targets = new Set<string>();
+  for (const [index, world] of cfg.worlds.entries()) {
+    if (!world.sync?.enabled) continue;
+    if (!slug.safeParse(world.sync.machine_id).success) {
+      ctx.addIssue({ code: "custom", path: ["worlds", index, "sync", "machine_id"], message: "enabled sync requires a slug machine_id" });
+    }
+    if (world.sync.curator && world.remote === "none") {
+      ctx.addIssue({ code: "custom", path: ["worlds", index, "sync", "curator"], message: "sync curator requires remote push or pr" });
+    }
+    const target = resolve(targetRoot(world));
+    if (targets.has(target)) {
+      ctx.addIssue({ code: "custom", path: ["worlds", index, "target"], message: "synced worlds may not share a target" });
+    }
+    targets.add(target);
   }
   // One repo in two worlds would go to whichever is listed first.
   const dupRepo = duplicateWorldRepo(cfg.worlds);
@@ -579,6 +605,10 @@ export const RunReport = z.object({
   dropped: z.record(z.string(), z.number().int()).default({}),
   // Patterns the planner escalated, with a review link if a proposal exists.
   escalations: z.array(Escalation).default([]),
+  // On a sync curator: peer reflections this run could not read and so did not count.
+  peer_problems: z.array(z.string()).default([]),
+  // Why the run planned with no scorecards, when building them failed.
+  scorecard_error: z.string().nullable().default(null),
   started: isoTs,
   finished: isoTs.nullable().default(null),
   error: z.string().nullable().default(null),

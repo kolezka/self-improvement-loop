@@ -14,22 +14,28 @@
 import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   type ArtifactType,
   type Config,
+  declaredType,
   fsx,
   GitError,
+  isSlug,
   type Ledger,
   LockHeld,
+  paths,
   type PromotionEntry,
+  requireCurator,
   type ReviewDetail,
   type ReviewDiff,
   type ReviewItem,
   ReviewError,
+  redactRemote,
   type RouterRow,
   ruleTag,
   StateReadError,
+  syncOn,
   targetRoot,
   type World,
   worldClaudeConfigDir,
@@ -40,7 +46,7 @@ import { artifacts, branchName, git, loadLedger, readLiveBody, reflectionHeads, 
 import { loadLedger as loadLedgerFile, parseLedger, recordProposalEvent, saveLedger } from "@sil/store";
 import * as feedback from "@sil/feedback";
 import { Lock } from "@sil/core/worker-lock";
-import { publish, type RemoteOps, setRemoteOps } from "./remote.ts";
+import { publish, type PublishResult, type RemoteOps, setRemoteOps } from "./remote.ts";
 import { readRecord, SKILL_PATCH, type SkillPatchView, validatePatch } from "./skill-patch.ts";
 import {
   artifactBody,
@@ -181,6 +187,8 @@ export type AcceptResult = {
   commit: string | null;
   link: string | null;
   link_error?: string;
+  /** Why the reconciled-tip ref could not follow this commit. The next pull reconciles from the older tip. */
+  ready_tip_error?: string;
   branch_deleted: boolean;
   branch_error?: string;
   pushed?: boolean;
@@ -198,7 +206,9 @@ export interface ReviewOptions {
   extraDirs?: string[];
 }
 
-export type RejectResult = {
+export type RejectResult = PublishResult & {
+  /** Why the reconciled-tip ref could not follow this commit. The next pull reconciles from the older tip. */
+  ready_tip_error?: string;
   pattern: string;
   deleted: string;
   sha: string;
@@ -219,7 +229,7 @@ export type RetireResult = {
   removed: string;
 };
 
-export type RemoveResult = {
+export type RemoveResult = LedgerPublish & {
   pattern: string;
   /** The staged branch this delete discarded, if there was one. */
   branch_deleted: string | null;
@@ -266,7 +276,7 @@ function reviewRepo(world: World): string | null {
 export function queue(world: World, _cfg: Config): ReviewItem[] {
   const repo = reviewRepo(world);
   if (repo === null) return [];
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const prefix = `curriculum/${world.name.toLowerCase()}/`;
   const listing = readGit(world, repo, ["branch", "--list", `${prefix}*`, "--no-merged", defaultRef, "--format=%(refname:short)"]);
   const rows: ReviewItem[] = [];
@@ -343,7 +353,7 @@ function alreadyMergedProblem(repo: string, snap: Snapshot): string | null {
 /** The body on the branch, its evidence, and whether accept is blocked. */
 export function detail(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): ReviewDetail {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to review`);
 
@@ -413,7 +423,7 @@ function patchProblem(world: World, patch: Parameters<typeof validatePatch>[1]):
  * is checked again here: a tool must never apply a patch sil would refuse. */
 export function skillPatchView(world: World, _cfg: Config, pattern: string): SkillPatchView {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to show`);
   const entry = branchEntry(world, repo, snap.branch_sha, pattern, { strict: true });
@@ -457,7 +467,7 @@ function liveOnDefault(world: World, pattern: string): boolean {
 /** What accepting this exact commit would change on the default branch. */
 export function diff(world: World, _cfg: Config, pattern: string): ReviewDiff {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha || !snap.base_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; no diff`);
   // A skill-patch's diff is the proposed change to the other repo, not this
@@ -543,13 +553,52 @@ export function requireLiveReady(world: World, repo: string, defaultRef: string)
  * between the preview and the click is refused. Every guard runs before the
  * first write, so a refusal leaves nothing to unwind. */
 export function accept(world: World, cfg: Config, pattern: string, reviewedState: string): AcceptResult {
-  return withWorkerLock(() => acceptInner(world, cfg, pattern, reviewedState));
+  requireCurator(world, "accept");
+  return withWorkerLock(() => {
+    pullBeforeDeciding(world, cfg, "accept");
+    return acceptInner(world, cfg, pattern, reviewedState);
+  });
+}
+
+/** On a synced world, bring the default branch up to origin's before a decision
+ * is built on it. A base that cannot be brought up to date refuses: publishing
+ * onto a stale or diverged base is what the pull exists to prevent. A base that
+ * moved fails the digest check after this, and the operator reviews again. */
+export function pullBeforeDeciding(world: World, cfg: Config, action: string): void {
+  if (!syncOn(world)) return;
+  let out: PullResult;
+  try {
+    out = pullDefault(world, cfg);
+  } catch (e) {
+    throw new ReviewError(`could not pull origin before ${action}: ${(e as Error).message}. The ${action} was not applied.`);
+  }
+  if (out.ready_error) {
+    throw new ReviewError(`${action} needs the default branch recorded as ready: ${out.ready_error}. Pull again and retry. The ${action} was not applied.`);
+  }
+  if (out.pulled || out.reason === null) return;
+  const repo = targetRoot(world);
+  if (out.to !== out.from && git.isAncestor(repo, out.to, out.from)) {
+    const branch = git.currentBranch(repo);
+    if (world.remote === "pr") {
+      // pr mode publishes through a pull request; a direct push is what the operator chose not to do.
+      throw new ReviewError(
+        `${action} needs the default branch level with origin: ${out.reason}. The unpublished commits ` +
+          `(git -C ${repo} log ${out.to.slice(0, 12)}..${branch}): this world publishes through pull requests, so merge the open pull request ` +
+          `that carries them on origin, or close it and drop them with \`git -C ${repo} reset --keep ${out.to.slice(0, 12)}\`, then retry. The ${action} was not applied.`,
+      );
+    }
+    throw new ReviewError(
+      `${action} needs the default branch level with origin: ${out.reason}. Check the unpublished commits ` +
+        `(git -C ${repo} log ${out.to.slice(0, 12)}..${branch}), then run \`git -C ${repo} push origin ${branch}\` and retry. The ${action} was not applied.`,
+    );
+  }
+  throw new ReviewError(`${action} needs the default branch level with origin: ${out.reason}. Reconcile it and retry. The ${action} was not applied.`);
 }
 
 function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: string): AcceptResult {
   const repo = targetRoot(world);
   if (!git.isRepo(repo)) throw new ReviewError(`${repo} is not a git repository`);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to accept`);
   const merged = alreadyMergedProblem(repo, snap);
@@ -661,7 +710,7 @@ function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: 
   // second time and publish whatever it points at by then; `prepared` is the one
   // commit this function built out of the reviewed one.
   try {
-    git.git(repo, ["merge", "-q", "--ff-only", prepared]);
+    git.fastForward(repo, defaultRef, prepared, !syncOn(world));
   } catch (e) {
     throw new ReviewError(
       `${defaultRef} could not fast-forward to ${prepared.slice(0, 12)}: ${(e as Error).message}. ` +
@@ -704,8 +753,13 @@ function acceptInner(world: World, cfg: Config, pattern: string, reviewedState: 
         out.link_error = (e as Error).message;
       }
     }
-    Object.assign(out, publish(world, snap, prepared, atype, retiring));
   }
+  // With a link problem the tip stays, so the next pull reconciles this commit.
+  if (!out.link_error) {
+    const tipError = advanceReadyTip(world, repo, snap.base_sha, prepared);
+    if (tipError) out.ready_tip_error = tipError;
+  }
+  if (!isPatch) Object.assign(out, publish(world, snap, prepared, atype, retiring));
 
   git.git(repo, ["branch", "-q", "-D", snap.branch], { check: false });
   out.branch_deleted = !git.refExists(repo, `refs/heads/${snap.branch}`);
@@ -827,15 +881,33 @@ function ledgerAt(world: World, repo: string, ref: string): Ledger {
  * The watermark costs the same as a promotion: `threshold` new reflections
  * before the pattern can be proposed again, never a permanent veto. A lesson can
  * genuinely improve on a second attempt. */
-export function reject(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): RejectResult {
-  return withWorkerLock(() => rejectInner(world, cfg, pattern, opts));
+export interface RejectOptions extends ReviewOptions {
+  /** The digest of the snapshot the human saw. Required on a synced world,
+   * where a reject publishes; ignored on a sync-off one. */
+  reviewedState?: string;
 }
 
-function rejectInner(world: World, cfg: Config, pattern: string, opts: ReviewOptions): RejectResult {
+export function reject(world: World, cfg: Config, pattern: string, opts: RejectOptions = {}): RejectResult {
+  requireCurator(world, "reject");
+  return withWorkerLock(() => {
+    pullBeforeDeciding(world, cfg, "reject");
+    return rejectInner(world, cfg, pattern, opts);
+  });
+}
+
+function rejectInner(world: World, cfg: Config, pattern: string, opts: RejectOptions): RejectResult {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to reject`);
+  if (syncOn(world)) {
+    if (!opts.reviewedState) {
+      throw new ReviewError("a synced reject needs the reviewed_state of the proposal you saw; reload the review and reject again");
+    }
+    if (opts.reviewedState !== snap.reviewed_state) {
+      throw new ReviewError("reviewed state changed since preview; reload the review and reject again");
+    }
+  }
   requireLiveReady(world, repo, defaultRef);
 
   const branchRow = branchEntry(world, repo, snap.branch_sha, pattern);
@@ -883,6 +955,12 @@ function rejectInner(world: World, cfg: Config, pattern: string, opts: ReviewOpt
     return [rel];
   });
 
+  // Synced worlds only, before the branch goes: pr mode pushes the watermark
+  // commit under the branch's name. Unpublished, origin lacks it, and the next
+  // accept's publish refuses it as a commit outside the reviewed range.
+  // A refusal changes no link, so its commit is as reconciled as the one before it.
+  const tipError = snap.base_sha ? advanceReadyTip(world, repo, snap.base_sha, sha) : null;
+  const published = syncOn(world) ? publish(world, snap, sha, "curriculum", false, true) : {};
   git.git(repo, ["branch", "-q", "-D", snap.branch], { check: false });
   recordProposalEvent(world.name, pattern, "rejected");
   return {
@@ -891,6 +969,8 @@ function rejectInner(world: World, cfg: Config, pattern: string, opts: ReviewOpt
     sha: snap.branch_sha,
     rejected_at_count: recorded,
     commit: sha.slice(0, 12),
+    ...(tipError ? { ready_tip_error: tipError } : {}),
+    ...published,
   };
 }
 
@@ -919,11 +999,42 @@ export function commitOnDefault(
       git.git(tree, ["commit", "-q", "-m", message]);
       return git.git(tree, ["rev-parse", "HEAD"]);
     });
-    git.git(repo, ["merge", "-q", "--ff-only", scratch]);
+    git.fastForward(repo, defaultRef, scratch, !syncOn(world));
     return sha;
   } finally {
     git.git(repo, ["branch", "-q", "-D", scratch], { check: false });
   }
+}
+
+/** What a ledger commit outside any proposal reports on a synced world. */
+export type LedgerPublish = PublishResult & {
+  /** Why the reconciled-tip ref could not follow this commit. The next pull reconciles from the older tip. */
+  ready_tip_error?: string;
+};
+
+/** commitOnDefault for delete, register and repair, which have no proposal
+ * of their own. On a synced world the commit then goes where a reject's does:
+ * the ready tip follows it (it changes no link) and it is published, so origin
+ * has it and the next decision's pull is not left behind it. The caller pulls
+ * first (pullBeforeDeciding) under the same lock. Sync off: commit only. */
+export function commitAndPublish(
+  world: World,
+  repo: string,
+  defaultRef: string,
+  message: string,
+  pr: { slug: string; body: string },
+  mutate: (tree: string) => string[],
+): { sha: string; published: LedgerPublish } {
+  const base = git.git(repo, ["rev-parse", "--verify", `${defaultRef}^{commit}`]);
+  const sha = commitOnDefault(world, repo, defaultRef, message, mutate);
+  if (!syncOn(world)) return { sha, published: {} };
+  const tipError = advanceReadyTip(world, repo, base, sha);
+  const title = message.split("\n")[0]!;
+  // Its own branch name per commit: an earlier merged pull request's branch may still be on origin.
+  const branch = `sil-ledger/${world.name.toLowerCase()}/${pr.slug}-${sha.slice(0, 12)}`;
+  const target = { repo, base_ref: defaultRef, base_sha: base, branch, pattern: pr.slug };
+  const published = publish(world, target, sha, "ledger", false, false, { title, body: pr.body });
+  return { sha, published: { ...(tipError ? { ready_tip_error: tipError } : {}), ...published } };
 }
 
 /** One commit onto `curriculum/<world>/<pattern>`, never merged.
@@ -948,7 +1059,7 @@ function stageOnBranch(
   mutate: (tree: string) => [string[], string],
   newProposal = false,
 ): string {
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   const branch = branchName(world.name, pattern);
   const stage = newProposal ? git.withNewProposal : withTree;
   stage(repo, branch, defaultRef, (tree) => {
@@ -979,6 +1090,7 @@ export function rehome(
   artifactType: ArtifactType,
   opts: ReviewOptions = {},
 ): RehomeResult {
+  requireCurator(world, "rehome");
   return withWorkerLock(() => {
     // Re-homing to "none" says nothing should serve this pattern any more,
     // which is a retirement with another name. Run as one: "none" writes no
@@ -1045,6 +1157,7 @@ function rehomeInner(world: World, _cfg: Config, pattern: string, artifactType: 
  * still appears in the available-skills list and still costs attention on every
  * session, which is the entire cost being removed. Git is the trail. */
 export function retire(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): RetireResult {
+  requireCurator(world, "retire");
   return withWorkerLock(() => retireInner(world, cfg, pattern, opts));
 }
 
@@ -1097,12 +1210,16 @@ export function retireInner(world: World, _cfg: Config, pattern: string, opts: R
  * human reviews. An inline file outside the repo is left in place; a human
  * wrote it and nothing else holds a copy. */
 export function remove(world: World, cfg: Config, pattern: string, opts: ReviewOptions = {}): RemoveResult {
-  return withWorkerLock(() => removeInner(world, cfg, pattern, opts));
+  requireCurator(world, "remove");
+  return withWorkerLock(() => {
+    pullBeforeDeciding(world, cfg, "delete");
+    return removeInner(world, cfg, pattern, opts);
+  });
 }
 
 function removeInner(world: World, _cfg: Config, pattern: string, opts: ReviewOptions): RemoveResult {
   const repo = targetRoot(world);
-  const defaultRef = git.defaultBranch(repo);
+  const defaultRef = git.worldDefaultBranch(world, repo);
   requireLiveReady(world, repo, defaultRef);
   const rel = ledgerRel(world);
   const branch = branchName(world.name, pattern);
@@ -1121,7 +1238,8 @@ function removeInner(world: World, _cfg: Config, pattern: string, opts: ReviewOp
   let removed = "";
   let row: PromotionEntry | null = null;
 
-  const sha = commitOnDefault(world, repo, defaultRef, `chore(ledger): delete ${pattern}`, (tree) => {
+  const body = `Records the deletion of \`${pattern}\` in world \`${world.name}\`: the row stays as a tombstone that holds the watermark.`;
+  const { sha, published } = commitAndPublish(world, repo, defaultRef, `chore(ledger): delete ${pattern}`, { slug: `delete-${pattern}`, body }, (tree) => {
     const ledger = loadLedgerFile(join(tree, rel));
     const prior = ledger.entries[pattern];
     const touched = [rel];
@@ -1159,6 +1277,7 @@ function removeInner(world: World, _cfg: Config, pattern: string, opts: ReviewOp
     removed,
     kept: row!.origin === "inline" ? (row!.external_path ?? null) : null,
     commit: sha.slice(0, 12),
+    ...published,
   };
 }
 
@@ -1195,16 +1314,21 @@ export function relink(world: World, pattern: string, artifactType: ArtifactType
   if (isLink) {
     const current = resolve(dirname(link), readlinkSync(link));
     if (current === resolve(source) && live) return link;
+    // Retired: the one guarded unlink pull also uses. A link it cannot prove
+    // is this world's stays, as another world's link always has.
+    if (!live) {
+      const out = reapLink(link, dirname(source));
+      if (out.kind === "kept" && out.owned) throw new LinkReapError(`${link}: ${out.reason}`);
+      return null;
+    }
     // Worlds may share a link dir. A link that resolves to something real
     // outside this world's skill or agent dir belongs to another world: never
     // reap it on retire, never take it over on accept.
     if (existsSync(current) && !isWithin(realOr(current), realOr(dirname(source)))) {
-      if (!live) return null;
       throw new ReviewError(`${link} points to ${current}, outside this world's ${dirname(source)} (another world's link?); refusing to replace it. Remove it by hand and relink.`);
     }
-    // Ours (or dangling): reap it when the artifact is retired, else replace it.
+    // Ours (or dangling): replace it.
     unlinkSync(link);
-    if (!live) return null;
   } else if (existsSync(link)) {
     throw new ReviewError(refuseReplace(link));
   }
@@ -1212,6 +1336,10 @@ export function relink(world: World, pattern: string, artifactType: ArtifactType
   symlinkSync(source, link, artifactType === "skill" ? "dir" : "file");
   return link;
 }
+
+/** This world's own link could not be removed. Unlike a hand-written file at
+ * another type's path, this is never silent. */
+class LinkReapError extends ReviewError {}
 
 function refuseReplace(link: string): string {
   return `${link} already exists and is not a symlink; refusing to replace it. Move it aside and relink.`;
@@ -1226,15 +1354,19 @@ function refuseReplace(link: string): string {
  * live one alone. */
 function relinkAll(world: World, pattern: string, artifactType: ArtifactType): string | null {
   const link = relink(world, pattern, artifactType);
+  const failed: string[] = [];
   for (const other of ["skill", "agent"] as const) {
     if (other === artifactType) continue;
     try {
       relink(world, pattern, other);
-    } catch {
+    } catch (e) {
       // A hand-written directory at the other type's link path is not this
-      // pattern's link and is never replaced. Nothing to reap, nothing to say.
+      // pattern's link and is never replaced: nothing to say. Our own link
+      // that would not go is.
+      if (e instanceof LinkReapError) failed.push(e.message);
     }
   }
+  if (failed.length > 0) throw new ReviewError(failed.join("; "));
   return link;
 }
 
@@ -1289,6 +1421,139 @@ function realOr(p: string): string {
   }
 }
 
+export type ReapOutcome = { kind: "absent" } | { kind: "removed" } | { kind: "kept"; reason: string; owned: boolean; unknown?: boolean };
+
+class OwnershipUnknown extends Error {}
+
+/** `at`, an existing path free of symlinks, as the filesystem spells it:
+ * the walk keeps a plain component as the caller wrote it. */
+function onDisk(at: string): string {
+  try {
+    return realpathSync(at);
+  } catch (err) {
+    throw new OwnershipUnknown(`${at}: ${fsx.errnoCode(err)}`);
+  }
+}
+
+/** Where absolute path `p` physically leads, walked one component at a time
+ * so `..` applies to where the walk has got to, never lexically before it.
+ * A missing plain component ends the walk with the rest appended. The part
+ * that exists comes back in its on-disk spelling, so two letter cases of one
+ * directory on a case-insensitive filesystem compare equal. Any step
+ * through an existing non-directory (`file/..`, `file/.`, `file/`), a
+ * symlink that dangles or loops, a `.` or `..` past a missing component or
+ * out of a directory that cannot be searched, or any other error throws
+ * OwnershipUnknown. */
+function physicalPath(p: string): string {
+  const parts = p.split("/").filter((c) => c !== "");
+  const trailingSlash = p.endsWith("/") && parts.length > 0;
+  let at = "/";
+  let atIsDir = true;
+  for (let i = 0; i < parts.length; i++) {
+    const c = parts[i]!;
+    if (!atIsDir) throw new OwnershipUnknown(`${at} is not a directory`);
+    if (c === "." || c === "..") {
+      // Asked of the kernel, not computed: a directory without search
+      // permission refuses `.` and `..` (EACCES) where dirname() would not.
+      const step = `${at === "/" ? "" : at}/${c}`;
+      try {
+        lstatSync(step);
+      } catch (err) {
+        throw new OwnershipUnknown(`${step}: ${fsx.errnoCode(err)}`);
+      }
+      if (c === "..") at = dirname(at);
+      continue;
+    }
+    const next = join(at, c);
+    let st;
+    try {
+      st = lstatSync(next);
+    } catch (err) {
+      if (fsx.errnoCode(err) !== "ENOENT") throw new OwnershipUnknown(`${next}: ${fsx.errnoCode(err)}`);
+      const rest = parts.slice(i + 1);
+      if (rest.includes("..") || rest.includes(".")) throw new OwnershipUnknown(`${next} is missing and the path steps through it`);
+      return join(onDisk(at), c, ...rest);
+    }
+    if (!st.isSymbolicLink()) {
+      at = next;
+      atIsDir = st.isDirectory();
+      continue;
+    }
+    try {
+      at = realpathSync(next);
+      atIsDir = statSync(at).isDirectory();
+    } catch (err) {
+      const code = fsx.errnoCode(err);
+      throw new OwnershipUnknown(code === "ENOENT" ? `${next} is a dangling symlink` : `${next}: ${code}`);
+    }
+  }
+  if (trailingSlash && !atIsDir) throw new OwnershipUnknown(`${at} is not a directory`);
+  return onDisk(at);
+}
+
+/** An absolute form of `p` with every `..` left for the physical walk:
+ * resolve() and join() would collapse it lexically, across any symlink. */
+const unresolved = (p: string): string => (p.startsWith("/") ? p : `${process.cwd()}/${p}`);
+
+/** A world's target as configured, `~` expanded and nothing collapsed. */
+function configuredTarget(world: World): string {
+  const raw = world.target;
+  if (raw === null) return targetRoot(world);
+  return raw.startsWith("~/") ? `${paths.expandHome("~")}/${raw.slice(2)}` : paths.expandHome(raw);
+}
+
+/** Remove `link` only when it is a symlink whose target physically lies
+ * inside `owner` and inside no target of `others` (the other configured
+ * worlds' targets) nested there: the longest target holding it owns it.
+ * Anything else stays and says why; `owned` marks a link proven ours that
+ * still could not be removed, `unknown` one inside `owner` whose owner
+ * cannot be told because another target does not resolve. Only a missing
+ * link is absent. Never throws. */
+export function reapLink(link: string, owner: string, others: string[] = []): ReapOutcome {
+  let raw: string;
+  try {
+    if (!lstatSync(link).isSymbolicLink()) return { kind: "kept", reason: "not a symlink; never removed", owned: false };
+    raw = readlinkSync(link);
+  } catch (err) {
+    if (fsx.errnoCode(err) === "ENOENT") return { kind: "absent" };
+    return { kind: "kept", reason: `cannot read the link: ${fsx.errnoCode(err)}`, owned: false };
+  }
+  // Joined, not resolved: resolve() would collapse `..` before the walk.
+  const target = raw.startsWith("/") ? raw : `${dirname(link)}/${raw}`;
+  let where: string;
+  let ownerRoot: string;
+  try {
+    where = physicalPath(target);
+    // The owner walks the same way: retiring a world's only skill can remove
+    // the skills dir itself.
+    ownerRoot = physicalPath(unresolved(owner));
+  } catch (err) {
+    const why = err instanceof OwnershipUnknown ? err.message : fsx.errnoCode(err);
+    return { kind: "kept", reason: `cannot tell where ${raw} leads (${why}); ownership unknown`, owned: false };
+  }
+  if (!isWithin(where, ownerRoot)) return { kind: "kept", reason: `points to ${raw}, outside ${owner}`, owned: false };
+  for (const other of others) {
+    let otherRoot: string;
+    try {
+      otherRoot = physicalPath(unresolved(other));
+    } catch (err) {
+      // That target could lie anywhere, this link's target included.
+      const why = err instanceof OwnershipUnknown ? err.message : fsx.errnoCode(err);
+      return { kind: "kept", reason: `cannot tell where the target ${other} leads (${why}); ownership unknown`, owned: false, unknown: true };
+    }
+    if (otherRoot !== ownerRoot && isWithin(otherRoot, ownerRoot) && isWithin(where, otherRoot)) {
+      return { kind: "kept", reason: `points into ${other}, another world's target`, owned: false };
+    }
+  }
+  try {
+    unlinkSync(link);
+  } catch (err) {
+    if (fsx.errnoCode(err) === "ENOENT") return { kind: "absent" };
+    return { kind: "kept", reason: `cannot remove the link: ${fsx.errnoCode(err)}`, owned: true };
+  }
+  return { kind: "removed" };
+}
+
 /** Symlinks in other worlds' skill link dirs and agent dirs that resolve
  * into this world's target repo. Read-only: an operator decides what to
  * remove. */
@@ -1334,17 +1599,39 @@ function strayLinks(world: World, cfg: Config, ownDirs: string[]): StrayLink[] {
  * made by hand. Strays are reported, never deleted. A real file or directory at
  * a link path is refused per item, so one hand-written skill does not stop the
  * rest of the repair. */
-export function relinkWorld(world: World, cfg: Config, opts: { dryRun?: boolean } = {}): RelinkWorldResult {
+/** The link type a ledger row is served by: a promoted, loop-owned row whose
+ * served type is a skill or an agent. Removal on pull and repair both ask
+ * this, so one never recreates what the other removed. */
+function servedLinkType(entry: PromotionEntry | undefined): "skill" | "agent" | null {
+  if (!entry || entry.status !== "promoted" || entry.external_path) return null;
+  // declaredType, not servedType: a re-home to "none" serves no link.
+  const atype = declaredType(entry);
+  return atype === "skill" || atype === "agent" ? atype : null;
+}
+
+export interface RelinkWorldOptions {
+  dryRun?: boolean;
+  /** "disk" (default): the artifact file is on disk. "head": also committed
+   * in HEAD, which pull reconciliation uses so an untracked copy of a dropped
+   * artifact is not relinked. */
+  liveness?: "disk" | "head";
+}
+
+export function relinkWorld(world: World, cfg: Config, opts: RelinkWorldOptions = {}): RelinkWorldResult {
   const ownDir = resolve(worldClaudeConfigDir(world));
   const ownDirs = [resolve(worldSkillsLinkDir(world)), join(ownDir, "agents")].map(realOr);
   const ledger = loadLedger(world);
+  const repo = targetRoot(world);
+  let headSha: string | null = null;
+  const committed = (rel: string): boolean => pullInTree(repo, (headSha ??= pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"])), rel);
   const items: RelinkItem[] = [];
   for (const pattern of Object.keys(ledger.entries).sort()) {
-    const entry = ledger.entries[pattern]!;
-    const atype = entry.artifact_type;
-    if ((atype !== "skill" && atype !== "agent") || entry.external_path) continue;
+    const atype = servedLinkType(ledger.entries[pattern]);
+    if (!atype) continue;
     const info = artifacts.linkInfo(world, atype, pattern);
+    // Live means committed: an untracked copy is not what the ledger serves.
     if (!info || !existsSync(info.full)) continue;
+    if (opts.liveness === "head" && !committed(artifacts.artifactRel(world, atype, pattern))) continue;
     const planned = plannedLink(info.link, info.source);
     const item: RelinkItem = { pattern, artifact_type: atype, link: info.link, ...planned };
     if (!opts.dryRun && planned.action !== "unchanged" && planned.action !== "refused") {
@@ -1360,4 +1647,410 @@ export function relinkWorld(world: World, cfg: Config, opts: { dryRun?: boolean 
   return { world: world.name, config_dir: ownDir, dry_run: Boolean(opts.dryRun), items, strays: strayLinks(world, cfg, ownDirs) };
 }
 
+// --- pulling the default branch on a synced machine ---------------------------
+
+export interface KeptLink {
+  pattern: string;
+  link: string;
+  reason: string;
+}
+
+export interface PullResult {
+  pulled: boolean;
+  from: string;
+  to: string;
+  /** Why nothing moved. Null when it moved or was already up to date. */
+  reason: string | null;
+  links: RelinkWorldResult | null;
+  /** Links of retired, re-homed or missing patterns that were removed. */
+  removed: string[];
+  /** Links of such patterns left in place, with why. Never deleted. */
+  kept: KeptLink[];
+  /** Why the branch could not be recorded as ready after links were reconciled, or null. */
+  ready_error: string | null;
+  /** Something the operator should know that blocked nothing, or null. */
+  note: string | null;
+  /** Why links were not fully reconciled; neither ready ref was written then. */
+  problems: string[];
+}
+
+const PULL_LOCAL_TIMEOUT_MS = 60_000;
+const PULL_NET_TIMEOUT_MS = 120_000;
+
+/** git in the operator's own checkout: their hooks never fire, no prompt can
+ * hang a background worker, and a read never refreshes their index. */
+function pullGit(repo: string, args: string[], network = false, url = ""): git.GitResult {
+  const timeout = network ? PULL_NET_TIMEOUT_MS : PULL_LOCAL_TIMEOUT_MS;
+  const full = ["--no-optional-locks", "-c", "core.hooksPath=/dev/null", ...args];
+  const started = Date.now();
+  let proc;
+  try {
+    proc = Bun.spawnSync(["git", ...full], {
+      cwd: repo,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout,
+    });
+  } catch (e) {
+    throw new GitError(`git ${shownArgs(args, url).join(" ")} could not start: ${(e as Error).message}`);
+  }
+  const elapsedMs = Date.now() - started;
+  const signal = proc.exitCode === null ? (proc.signalCode ?? null) : null;
+  if (signal !== null) throw new GitError(git.signalMessage(shownArgs(args, url), signal, elapsedMs, timeout), redactRemote(proc.stderr.toString(), url));
+  return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString(), signal, elapsedMs, timedOut: false };
+}
+
+/** The command as shown in an error: the URL argument, the one after `--`,
+ * is named `origin`. The rest is written here and left alone, so a user
+ * called `git` cannot mask `git` and a URL spelled `HEAD` cannot rename HEAD. */
+function shownArgs(args: string[], url: string): string[] {
+  const at = args.indexOf("--") + 1;
+  if (!url || at === 0 || args[at] !== url) return args;
+  return args.map((a, i) => (i === at ? "origin" : a));
+}
+
+function pullFailure(args: string[], res: git.GitResult, url = ""): GitError {
+  // Masked before trimming: a secret ending in whitespace no longer matches once trimmed.
+  const detail = redactRemote(res.stderr || res.stdout, url).trim() || `exited ${res.code}`;
+  return new GitError(`git ${shownArgs(args, url).join(" ")}: ${detail}`, redactRemote(res.stderr, url));
+}
+
+function pullGitOk(repo: string, args: string[], network = false): string {
+  const res = pullGit(repo, args, network);
+  if (res.code !== 0) throw pullFailure(args, res);
+  return res.stdout.trim();
+}
+
+/** A network call naming the remote by URL. Every failure, including a
+ * timeout, is reported with the URL and its credentials redacted. */
+function pullRemoteOk(repo: string, url: string, args: string[]): string {
+  const res = pullGit(repo, args, true, url);
+  if (res.code !== 0) throw pullFailure(args, res, url);
+  return res.stdout.trim();
+}
+
+/** Exit 1 is "not an ancestor". Any other failure (a missing object, a bad
+ * repo) is an error, never read as divergence. */
+function pullIsAncestor(repo: string, ancestor: string, descendant: string): boolean {
+  const args = ["merge-base", "--is-ancestor", ancestor, descendant];
+  const res = pullGit(repo, args);
+  if (res.code === 0) return true;
+  if (res.code === 1) return false;
+  throw pullFailure(args, res);
+}
+
+/** Whether `rel` is in the tree of commit `sha`. */
+function pullInTree(repo: string, sha: string, rel: string): boolean {
+  const path = git.treePath(rel);
+  if (path === null) throw new ReviewError(`${JSON.stringify(rel)} is outside the repository`);
+  return pullGitOk(repo, ["--literal-pathspecs", "ls-tree", "-z", "--name-only", sha, "--", path]).split("\0").includes(path);
+}
+
+/** Move the reconciled tip from `from` to `to` after this machine's own commit
+ * on a synced world, once the caller has placed that commit's links. A tip that
+ * is not at `from` stays: links there are not known reconciled, and the next
+ * pull works from it. Returns why the ref could not be written, or null. */
+function advanceReadyTip(world: World, repo: string, from: string, to: string): string | null {
+  if (!syncOn(world)) return null;
+  try {
+    if (git.readReadyTip(repo) === from) git.recordReadyTip(repo, to);
+    return null;
+  } catch (e) {
+    return `${git.READY_TIP_REF} could not be moved to ${to.slice(0, 12)}: ${(e as Error).message}`;
+  }
+}
+
+class LedgerUnreadable extends ReviewError {
+  constructor(readonly what: string, consequence: string, readonly cause_text: string) {
+    super(`${what}; ${consequence}: ${cause_text}`);
+  }
+}
+
+/** The ledger at a commit. Absent is an empty ledger; unreadable throws, so a
+ * parse failure never reads as "every row is gone" and reaps every link. */
+function pullLedgerAt(world: World, repo: string, sha: string): Ledger {
+  const rel = ledgerRel(world);
+  if (!pullInTree(repo, sha, rel)) return parseLedger("{}");
+  const path = git.treePath(rel)!;
+  const text = pullGitOk(repo, ["cat-file", "blob", `${sha}:${path}`]);
+  try {
+    return parseLedger(text, `${sha}:${path}`);
+  } catch (e) {
+    throw new LedgerUnreadable(`the ledger at ${sha.slice(0, 12)}:${path} is unreadable`, "not reconciling links", (e as Error).message);
+  }
+}
+
+/** The branch the remote's HEAD names, or null when it reports no symref. */
+function remoteDefault(repo: string, url: string): string | null {
+  const out = pullRemoteOk(repo, url, ["ls-remote", "--symref", "--", url, "HEAD"]);
+  for (const line of out.split("\n")) {
+    const m = /^ref: refs\/heads\/(\S+)\tHEAD$/.exec(line);
+    if (m) return m[1]!;
+  }
+  return null;
+}
+
+/** The checked-out branch ref, or null on a detached HEAD. */
+function symbolicHead(repo: string): string | null {
+  const args = ["symbolic-ref", "-q", "HEAD"];
+  const res = pullGit(repo, args);
+  if (res.code === 0) return res.stdout.trim();
+  if (res.code === 1) return null;
+  throw pullFailure(args, res);
+}
+
+/** Tracked or staged changes. Untracked files are not counted: a
+ * fast-forward that would overwrite one refuses on its own. */
+function trackedChanges(repo: string): string[] {
+  const args = ["status", "--porcelain", "-z", "--untracked-files=no"];
+  const res = pullGit(repo, args);
+  if (res.code !== 0) throw pullFailure(args, res);
+  const recs = res.stdout.split("\0");
+  const out: string[] = [];
+  for (let i = 0; i < recs.length; i++) {
+    const rec = recs[i]!;
+    if (rec.length <= 3) continue;
+    out.push(rec.slice(3));
+    // With -z a rename or copy is followed by its source path as a record of its own.
+    if (rec[0] === "R" || rec[0] === "C" || rec[1] === "R" || rec[1] === "C") i++;
+  }
+  return out;
+}
+
+function dirtyReason(paths: string[]): string {
+  return `uncommitted changes in ${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}`;
+}
+
+type PullPhase = "fetched" | "reaped";
+let pullProbe: ((repo: string, phase: PullPhase) => void) | null = null;
+
+/** Test seam: runs after the fetch and before the ancestry check and the
+ * pre-merge recheck, so a test can change the checkout mid-pull. */
+export function setPullProbe(fn: ((repo: string, phase: PullPhase) => void) | null): void {
+  pullProbe = fn;
+}
+
+/** A row that served a linkable artifact at the old commit and does not serve
+ * the same one at the new commit, by the ledger and the new commit's tree,
+ * never by what is on disk. Returns the old type, or null. */
+function droppedLinkType(world: World, repo: string, to: string, before: PromotionEntry, after: PromotionEntry | undefined): "skill" | "agent" | null {
+  const oldType = servedLinkType(before);
+  if (!oldType) return null;
+  return servedAt(world, repo, to, oldType, before.pattern, after) ? null : oldType;
+}
+
+/** Whether commit `to` serves `pattern` as `atype`: its ledger row says so and
+ * its tree has the artifact. */
+function servedAt(world: World, repo: string, to: string, atype: "skill" | "agent", pattern: string, after: PromotionEntry | undefined): boolean {
+  return servedLinkType(after) === atype && pullInTree(repo, to, artifacts.artifactRel(world, atype, pattern));
+}
+
+interface LinkCandidate {
+  pattern: string;
+  link: string;
+  /** Found by listing the link dirs, not named by a ledger. */
+  scanned: boolean;
+}
+
+/** Every entry in this world's link dirs that commit `to` does not serve, for
+ * a pull with no earlier ledger to diff against. `reapLink` still decides
+ * ownership, so an entry that is not ours stays. Never throws: a dir or an
+ * entry that cannot be checked is a problem line and the rest still runs. */
+function unservedLinks(world: World, repo: string, to: string, after: Ledger): { candidates: LinkCandidate[]; problems: string[] } {
+  const out: LinkCandidate[] = [];
+  const problems: string[] = [];
+  const dirs: { atype: "skill" | "agent"; dir: string; suffix: string }[] = [
+    { atype: "skill", dir: worldSkillsLinkDir(world), suffix: "" },
+    { atype: "agent", dir: join(worldClaudeConfigDir(world), "agents"), suffix: ".md" },
+  ];
+  for (const { atype, dir, suffix } of dirs) {
+    let names: string[];
+    try {
+      names = readdirSync(dir).sort();
+    } catch (err) {
+      if (fsx.errnoCode(err) === "ENOENT") continue;
+      problems.push(`cannot list ${dir}: ${fsx.errnoCode(err) ?? (err as Error).message}`);
+      continue;
+    }
+    for (const name of names) {
+      if (!name.endsWith(suffix)) continue;
+      const pattern = name.slice(0, name.length - suffix.length);
+      // Not a slug: nothing the loop could have linked.
+      if (!isSlug(pattern)) continue;
+      const row = Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined;
+      try {
+        if (!servedAt(world, repo, to, atype, pattern, row)) out.push({ pattern, link: join(dir, name), scanned: true });
+      } catch (err) {
+        problems.push(`cannot check ${join(dir, name)}: ${(err as Error).message}`);
+      }
+    }
+  }
+  return { candidates: out, problems };
+}
+
+/** Fast-forward the target's default branch to the remote's and reconcile links.
+ *
+ * The caller holds the worker lock. The default branch is the one the remote's
+ * HEAD names, never a guess. Nothing moves unless that branch is checked out,
+ * the tree has no tracked or staged change, and the fetched commit descends
+ * from the current one. The fetch writes only a private ref and the only write
+ * to the checkout is a fast-forward to the exact fetched commit, with the
+ * operator's merge options, autostash and ignored-file overwrite all off. */
+export function pullDefault(world: World, cfg: Config): PullResult {
+  const repo = targetRoot(world);
+  const from = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  const still = (reason: string | null, to = from): PullResult => ({ pulled: false, from, to, reason, links: null, removed: [], kept: [], ready_error: null, note: null, problems: [] });
+
+  // By URL: a fetch from the named remote applies its configured refspecs and
+  // pruning to refs/remotes/origin/*, which are the operator's.
+  const url = pullGitOk(repo, ["remote", "get-url", "origin"]);
+  const branch = remoteDefault(repo, url);
+  if (branch === null) return still("origin reports no HEAD branch; not guessing the default branch");
+  const want = `refs/heads/${branch}`;
+  const symref = symbolicHead(repo);
+  // Reads keep the ready branch until a pull reaches the new one; recording it
+  // here would point every read at a branch this checkout may not have.
+  const ready = git.readOriginHead(repo);
+  if (ready !== null && ready !== branch && symref !== want) {
+    git.recordPendingOriginHead(repo, branch);
+    return still(`origin's default branch changed from ${ready} to ${branch}; check out ${branch} in ${repo}`);
+  }
+  if (symref !== want) {
+    const what = symref === null ? "a detached HEAD is checked out" : `branch ${symref.replace(/^refs\/heads\//, "")} is checked out`;
+    return still(`${what}, not the default branch ${branch}`);
+  }
+  const dirty = trackedChanges(repo);
+  if (dirty.length > 0) return still(dirtyReason(dirty));
+
+  /** Mark `branch` ready at `tip`, whose links were fully reconciled: the
+   * ready tip and the ready branch, together, only if `branch` is still what
+   * is checked out at `tip`. Returns why not, or null once recorded. */
+  const markReady = (tip: string): string | null => {
+    const symrefNow = symbolicHead(repo);
+    if (symrefNow !== want) return `checkout changed while pulling: branch is now ${symrefNow ?? "a detached HEAD"}, not ${branch}`;
+    const headNow = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    if (headNow !== tip) return `checkout changed while pulling: HEAD moved from ${tip} to ${headNow}`;
+    try {
+      git.recordReady(repo, branch, tip);
+    } catch (e) {
+      return `could not record ${branch} as origin's default branch: ${(e as Error).message}`;
+    }
+    return null;
+  };
+
+  const pullRef = `refs/sil/pull/${branch}`;
+  // --refmap= keeps only the explicit destination, even when the URL string
+  // also names a configured remote with its own fetch mappings.
+  pullRemoteOk(repo, url, ["fetch", "--refmap=", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", url, `+${want}:${pullRef}`]);
+  const to = pullGitOk(repo, ["rev-parse", "--verify", `${pullRef}^{commit}`]);
+  pullProbe?.(repo, "fetched");
+  // Links follow the ready branch, and a checkout alone moves none of them.
+  const switching = ready !== null && ready !== branch;
+  const level = to === from;
+  // Where links were last reconciled. Not HEAD after the operator's own
+  // fast-forward, or after an accept whose link step failed.
+  const tip = git.readReadyTip(repo);
+  // No recorded tip (a fresh clone, or a checkout from before the tip was
+  // recorded) is never level with anything: it gets the full pass below.
+  if (level && !switching && tip === to) return still(markReady(to));
+  if (!level && !pullIsAncestor(repo, from, to)) {
+    const ahead = pullIsAncestor(repo, to, from);
+    return still(ahead ? `${branch} is ahead of origin's ${branch}; nothing to pull` : `${branch} and origin's ${branch} have diverged`, to);
+  }
+  const after = pullLedgerAt(world, repo, to);
+  // Without a tip there is nothing reconciled to diff from, and a switch
+  // moves to a branch whose history may never have served what the links
+  // point at: both get the scan below, which checks every link against what
+  // HEAD serves. Only a pull on the same ready branch diffs from its tip.
+  const base = switching ? null : tip;
+  /** Why the recorded tip's ledger could not be diffed from, when it could not. */
+  let fallback: string | null = null;
+  let before: Ledger | null = null;
+  if (base !== null) {
+    try {
+      before = pullLedgerAt(world, repo, base);
+    } catch (e) {
+      if (!(e instanceof LedgerUnreadable)) throw e;
+      // No rows to diff is not "every row is gone": the pass below asks only what the new HEAD serves.
+      fallback = `${e.what}: ${e.cause_text}`;
+    }
+  }
+  const candidates: LinkCandidate[] = [];
+  const problems: string[] = [];
+  if (before === null) {
+    const scan = unservedLinks(world, repo, to, after);
+    candidates.push(...scan.candidates);
+    problems.push(...scan.problems);
+  } else {
+    for (const pattern of Object.keys(before.entries).sort()) {
+      const atype = droppedLinkType(world, repo, to, before.entries[pattern]!, Object.hasOwn(after.entries, pattern) ? after.entries[pattern] : undefined);
+      if (!atype) continue;
+      const info = artifacts.linkInfo(world, atype, pattern);
+      if (info) candidates.push({ pattern, link: info.link, scanned: false });
+    }
+  }
+
+  // Bound to what was checked. An operator git command between this recheck
+  // and the merge is a residual race, accepted: the worker lock cannot cover it.
+  const symrefNow = symbolicHead(repo);
+  if (symrefNow !== want) return still(`checkout changed while pulling: branch is now ${symrefNow ?? "a detached HEAD"}, not ${branch}`, to);
+  const headNow = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (headNow !== from) return still(`checkout changed while pulling: HEAD moved from ${from} to ${headNow}`, to);
+  const dirtyNow = trackedChanges(repo);
+  if (dirtyNow.length > 0) return still(`checkout changed while pulling: ${dirtyReason(dirtyNow)}`, to);
+
+  if (!level) {
+    const merge = pullGit(repo, [
+      "-c", `branch.${branch}.mergeOptions=`,
+      "-c", "merge.autoStash=false",
+      "merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", "--no-stat", to,
+    ]);
+    if (merge.code !== 0) return still(`fast-forward refused: ${(merge.stderr || merge.stdout).trim() || `exited ${merge.code}`}`, to);
+    const now = pullGitOk(repo, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    if (now !== to) throw new GitError(`after merge --ff-only ${to}, HEAD is ${now}`);
+  }
+
+  // A world nested inside this target shares link dirs: reapLink weighs every
+  // other configured target, as configured, so no path is collapsed lexically.
+  const root = configuredTarget(world);
+  const others = cfg.worlds.filter((w) => w.name !== world.name).map(configuredTarget);
+  const reaped: { pattern: string; link: string }[] = [];
+  const kept: KeptLink[] = [];
+  for (const { pattern, link, scanned } of candidates) {
+    const out = reapLink(link, root, others);
+    if (out.kind === "removed") reaped.push({ pattern, link });
+    // A scanned entry that is not ours was never a candidate: not worth a
+    // line. One that may be ours, were another target readable, is.
+    else if (out.kind === "kept" && (out.owned || out.unknown || !scanned)) kept.push({ pattern, link, reason: out.reason });
+    // Unknown too: not reconciled, so readiness waits and the next pull scans again.
+    if (out.kind === "kept" && (out.owned || out.unknown)) problems.push(`${link}: ${out.reason}`);
+  }
+  pullProbe?.(repo, "reaped");
+  const links = relinkWorld(world, cfg, { liveness: "head" });
+  const gone: string[] = [];
+  for (const { pattern, link } of reaped) {
+    try {
+      lstatSync(link);
+      kept.push({ pattern, link, reason: "relinked by the repair pass" });
+    } catch (err) {
+      if (fsx.errnoCode(err) !== "ENOENT") throw err;
+      gone.push(link);
+    }
+  }
+  for (const item of links.items) {
+    if (item.action === "refused") problems.push(`${item.link}: ${item.detail ?? "not linked"}`);
+  }
+  const note = fallback === null ? null : `fallback reconciliation (${fallback}): removed ${gone.length}, kept ${kept.length}`;
+  // Readiness is both refs or neither, and only after a full reconciliation:
+  // with problems the next pull, level or not, runs it again. After
+  // reconciliation, so a bookkeeping failure cannot skip it.
+  return { pulled: !level, from, to, reason: null, links, removed: gone, kept, ready_error: problems.length === 0 ? markReady(to) : null, note, problems };
+}
+
+export { requireCurator } from "@sil/core";
 export { INLINE_TYPES, type InlineType, register, type RegisterOptions, type RegisterResult } from "./register.ts";
+
+// Kept on this module's surface for its existing callers; the code lives in core.
+export { redactRemote };

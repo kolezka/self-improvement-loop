@@ -1,6 +1,6 @@
 import { join } from "node:path";
-import { paths, ValidationError } from "@sil/core";
-import { listReflectionHeadsStrict, listReflectionsStrict, parseReflectionStrict } from "@sil/store";
+import { paths, SLUG_RE, StateReadError, ValidationError } from "@sil/core";
+import { dirEntry, evidenceDirs, listReflectionHeadsStrict, listReflectionsStrict, parseReflectionStrict, qualifyReflection, readReflectionStrict, walkEntry } from "@sil/store";
 import type { ReflectionArgs, ReflectionListArgs, WorldArgs } from "../args.ts";
 import { cfgWorld } from "../cfg-world.ts";
 
@@ -29,8 +29,32 @@ export function reflectionsCount(args: WorldArgs): { total: number } {
 
 export function reflectionsGet(args: ReflectionArgs) {
   const [, world] = cfgWorld(args.world);
-  const path = join(paths.reflectionsDir(world.name), `${args.id}.md`);
-  const r = parseReflectionStrict(path, world.name);
-  if (r === null) throw new ValidationError(`no reflection ${JSON.stringify(args.id)} in world ${JSON.stringify(args.world)}`);
-  return r;
+  const parts = args.id.split("/");
+  if (parts.length > 2 || !parts.every((p) => SLUG_RE.test(p) && p.length <= 128)) {
+    throw new ValidationError(`reflection id ${JSON.stringify(args.id)} is not a slug or <machine>/<slug>`);
+  }
+  const missing = () => new ValidationError(`no reflection ${JSON.stringify(args.id)} in world ${JSON.stringify(args.world)}`);
+  if (parts.length === 1) {
+    const r = parseReflectionStrict(join(paths.reflectionsDir(world.name), `${args.id}.md`), world.name);
+    if (r === null) throw missing();
+    return r;
+  }
+  const [machine, id] = parts as [string, string];
+  // Only a dir the curator reads as evidence, so a non-curator or an unknown machine has no peer reflections.
+  const entry = evidenceDirs(world).find((d) => typeof d !== "string" && d.machine === machine);
+  if (entry === undefined) throw missing();
+  // The walk applies the peer tree's symlink rules; a file it does not yield is not served.
+  const e = dirEntry(world.name, entry);
+  const target = join(e.dir, `${id}.md`);
+  const problems: string[] = [];
+  for (const { path } of walkEntry(e, new Set(), problems, true)) {
+    if (path !== target) continue;
+    const r = readReflectionStrict(path, world.name, e.label(path), true);
+    if (r === null || r.world !== world.name) throw missing();
+    return qualifyReflection(r, machine);
+  }
+  if (problems.includes(e.label(target)) || problems.includes(e.label(e.dir))) {
+    throw new StateReadError(`reflection ${JSON.stringify(args.id)} in world ${JSON.stringify(args.world)} cannot be read`);
+  }
+  throw missing();
 }

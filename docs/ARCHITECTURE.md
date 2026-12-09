@@ -44,6 +44,10 @@ session ──hooks──▶ usage events + reflection queue        (fast, one b
 4. **Nothing reaches a shared remote without a human.** Curriculum stages branches in
    a scratch worktree of the target repo. Accept happens in the web UI (or CLI) and
    is bound to a `reviewed_state` digest of exactly what the human saw.
+   One recorded exception: on a synced world the worker pushes the `sil-data`
+   branch of the target (reflections and feedback events, unredacted) to its
+   `origin` without asking. The operator owns every machine and the repo and
+   chose this; the default branch keeps the human gate. See Multi-machine sync.
 5. **Feedback is data the planner reads.** Usage, fires, helpful/misfire votes and
    human `/feedback` entries become per-artifact scorecards. The planner proposes
    `refine` and `retire-candidate`; a human decides.
@@ -399,10 +403,65 @@ otherwise a nonzero code is reported as a process observation.
 
 Full contract, limits and commands: `docs/OPENCLAW.md`.
 
+## Multi-machine sync (`@sil/sync`)
+
+Opt-in per world (`sync:` in config.yaml). Several machines of one operator
+share a world through its target repo:
+
+- **Default branch.** Every machine pulls it (`pullDefault` in `@sil/review`):
+  fetch, then `merge --ff-only` only when the default branch is checked out
+  with a clean tree, then links are reconciled from the old and new ledger.
+  The default branch name comes from origin's HEAD and is recorded in
+  `refs/sil/origin-head` only after a pull reaches it; synced reads that need
+  it refuse until then.
+- **`sil-data`.** An orphan branch, checked out in a second worktree at
+  `<data dir>/worlds/<world>/sync/`, never in the operator's checkout. Each
+  machine writes only `machines/<id>/`: `MACHINE.json` (id, machine key,
+  hostname, curator, pending proposals, updated), byte copies of its reflections and
+  immutable event batches. Only rows whose `world` is the synced world are
+  exported. Pushes are batched on `push_interval_minutes`.
+- **Curator.** Exactly one machine per world has `curator: true`. It stages,
+  accepts and rejects, and reads peer evidence from the sync tree beside its
+  own store (foreign evidence never enters the local store). Every other
+  machine refuses those actions with the curator's `machine_id`.
+
+Sync state (last export, push, fetch, pull, the per-step errors and the last
+pull result) is the `sync_state` document in loop state. Each failure is
+recorded and shown in `sil status`, `sil sync status` and the console; it
+never stops reflection or curriculum on the data already present.
+
+Commands: `sil sync enable --world <w> [--curator] [--machine-id <id>]`,
+`sil sync disable --world <w>`, `sil sync now [--world <w>]`,
+`sil sync status [--world <w>] [--json]`. Design record:
+`docs/superpowers/specs/2026-12-08-multi-machine-sync-design.md`.
+
 ## Worker (`sil worker --once | --loop`)
 
 Under `worker.lock`:
 
+0. **Sync.** The config is read again under the lock at every tick, so a
+   loop sees a disable or a curator change. For each synced world, in order: `ensureDataTree`, `exportNew`,
+   `pushIfDue`, `fetchData` (curator only), `pullDefault`. A failed step is
+   recorded in the sync state and the run summary (`sync.<world>`), and the
+   steps after it still run. The pull ends ok, blocked or incomplete; a pull
+   that is not ok is logged with its reason, note, kept links and ready error.
+   Ready means both `refs/sil/ready-tip` and `refs/sil/origin-head`,
+   written in one `update-ref --stdin` transaction (origin-head stays a
+   symref, so git 2.46 or later) and only after links were fully reconciled.
+   On an older git the pass runs no step and records a blocked pull naming
+   the version found; `sil sync enable` and `sil sync now` refuse up front.
+   A checkout with no ready tip (a fresh clone) and every branch switch get a
+   full scan of the link dirs first; a link counts as this world's only when
+   this world's target is the longest configured target holding what it
+   points at, so a world nested inside keeps its links. Every configured
+   target is walked one component at a time (symlinks followed, `..` applied
+   to where the walk has got to, missing trailing components appended to the
+   deepest existing directory), never collapsed lexically; the part that exists is compared in its on-disk
+   spelling. A configured
+   target that cannot be walked (a dangling or looping symlink, an
+   unsearchable directory) leaves every link under this world's target in
+   place, listed as kept with the reason, and counts as a reconciliation
+   problem: neither ready ref is written, so the next pull scans again.
 1. **Reflect.** For each pending queue entry that is `ended` or idle for
    `idle_minutes` and has at least `min_tool_uses`: build an evidence pack
    (`evidencePack` in `@sil/transcript`), list existing pattern slugs for the world,
@@ -423,7 +482,8 @@ Under `worker.lock`:
    waits on one chunk at most. Then `trimStreams` keeps `hook_runs` at 40000
    rows, `nudge_fires` at 5000 and `payload_samples` at 2000 per world, oldest
    rows first.
-3. **Curriculum.** If the interval elapsed: `run(world, cfg, { apply: true })` in `@sil/curriculum`, the V1
+3. **Curriculum.** Skipped on a synced world where this machine is not the
+   curator. If the interval elapsed: `run(world, cfg, { apply: true })` in `@sil/curriculum`, the V1
    gate stack (route, rule-writability, lint, integrity, judge) against a scratch
    worktree; stages branches, never pushes.
 4. **Export.** If the world configures Outline, push new reflections (best effort).
@@ -596,7 +656,8 @@ from the live ledger (`liveRow`, loaded at the branch's base sha) instead.
 stays the first promotion, `revised_at` moves on every accepted redraft, and
 `revisions` counts them. `sil curriculum repair-promoted-at` recomputes all
 three from the ledger file's own git history for rows the bug already
-corrupted (dry run by default, `--apply` writes and commits, never pushes).
+corrupted (dry run by default, `--apply` writes and commits; on a synced world it
+pulls first and publishes like a reject).
 
 The repair's version identity is the pattern's own artifact content read from
 git at each promoted snapshot (a rule's own tagged bullet only), never the
@@ -840,7 +901,8 @@ row on the next save and rewrite the whole ledger file.
 
 Write path: `register()` in `@sil/review` is the single write point. It takes
 the worker lock and writes one local commit on the target repo's default branch
-through `commitOnDefault`. It never pushes. A nudge (`--type hook`) is read from a
+through `commitAndPublish`. Sync off, it never pushes; on a synced world it
+pulls first, moves the ready tip and publishes like a reject. A nudge (`--type hook`) is read from a
 scratch JSON file, linted, and copied into `nudges_dir` in the same commit as its
 ledger row, so its `served_by.path` is the repo path and it has no
 `external_path`. A dry run runs every check and returns the row without writing,

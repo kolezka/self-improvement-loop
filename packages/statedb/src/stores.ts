@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { paths, WORLD_NAME_RE } from "@sil/core";
 import { needWorld, type Stream, STREAMS } from "./streams.ts";
 
-export type DocName = "queue_cleared" | "worker_status" | "refine_attempts";
+export type DocName = "queue_cleared" | "worker_status" | "refine_attempts" | "sync_state";
 export type StoreName = Stream | DocName | "aliases";
-export type PerWorldStore = "refine_attempts" | "aliases" | "payload_samples";
+export type PerWorldStore = "refine_attempts" | "aliases" | "payload_samples" | "sync_state";
 export type StoreKind = "stream" | "doc" | "aliases";
 
 /** `world` is already NFC; null for global stores. */
@@ -62,6 +62,13 @@ export const STORES: Readonly<Record<StoreName, StoreSpec>> = {
     legacyPath: (world) => paths.refineAttemptsFile(needWorld(world)),
     label: (world) => `the refine attempts of world ${JSON.stringify(needWorld(world))}`,
   },
+  sync_state: {
+    kind: "doc",
+    perWorld: true,
+    // Never written by any release: the path only gives the pending check a place to look.
+    legacyPath: (world) => join(paths.stateDir(), "sync", `${paths.safeComponent(needWorld(world))}.json`),
+    label: (world) => `the sync state of world ${JSON.stringify(needWorld(world))}`,
+  },
   aliases: {
     kind: "aliases",
     perWorld: true,
@@ -114,9 +121,13 @@ interface NamedEntry {
 }
 
 /** Per-world stores whose legacy files sit in one directory, one entry per world. */
-const NAMED_ENTRIES: Readonly<Record<"refine_attempts" | "payload_samples", { dir(): string; entries: readonly NamedEntry[] }>> = {
+const NAMED_ENTRIES: Readonly<Record<Exclude<PerWorldStore, "aliases">, { dir(): string; entries: readonly NamedEntry[] }>> = {
   refine_attempts: {
     dir: () => join(paths.stateDir(), "curriculum", "refine-attempts"),
+    entries: [{ pattern: /^(.+)\.json$/ }, { pattern: /^(.+)\.json\.importing$/ }],
+  },
+  sync_state: {
+    dir: () => join(paths.stateDir(), "sync"),
     entries: [{ pattern: /^(.+)\.json$/ }, { pattern: /^(.+)\.json\.importing$/ }],
   },
   payload_samples: {

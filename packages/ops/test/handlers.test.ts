@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LlmConfig, loadLlm, paths, QueueEntry, saveLlm, type World } from "@sil/core";
+import { Config, LlmConfig, loadLlm, paths, QueueEntry, saveConfig, saveLlm, type World } from "@sil/core";
+import { closeState, emptySyncState, type PullRecord, saveDoc, writeSyncState } from "@sil/statedb";
 import { setQueueCleared, writeEntry, type Bucket } from "@sil/store";
 import { deps, invoke, setDeps, type Deps } from "../src/index.ts";
 
@@ -108,6 +109,20 @@ describe("curriculum.run", () => {
       restore();
     }
   });
+
+  test("a sync non-curator is refused before anything is spawned", async () => {
+    saveConfig(Config.parse({ worlds: [{ name: "default", remote: "push", sync: { enabled: true, machine_id: "laptop", curator: false } }] }));
+    const captured: { cmd: string; args: string[]; opts: unknown }[] = [];
+    const restore = setDeps({ spawn: fakeSpawn(captured) as unknown as Deps["spawn"] });
+    try {
+      await expect(invoke("curriculum.run", { world: "default" })).rejects.toThrow(
+        "curriculum apply runs on the sync curator unknown; this machine is laptop",
+      );
+      expect(captured).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
 });
 
 describe("skill.accept", () => {
@@ -133,6 +148,30 @@ describe("skill.accept", () => {
       expect((call.world as World).layout).toBeDefined();
       expect(call.pattern).toBe("foo-bar");
       expect(call.reviewedState).toBe(digest);
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("skill.reject", () => {
+  test("passes the reviewed digest through to review.reject, and none when the caller sent none", async () => {
+    const seen: (string | undefined)[] = [];
+    const restore = setDeps({
+      review: {
+        ...deps.review,
+        reject: (_world: World, _cfg, pattern: string, opts?: { reviewedState?: string }) => {
+          seen.push(opts?.reviewedState);
+          return { pattern, deleted: "b", sha: "s", rejected_at_count: 1, commit: "c" } as never;
+        },
+      },
+    });
+    try {
+      const digest = "b".repeat(64);
+      await invoke("skill.reject", { world: "default", pattern: "foo-bar", reviewed_state: digest });
+      await invoke("skill.reject", { world: "default", pattern: "foo-bar" });
+      expect(seen).toEqual([digest, undefined]);
+      await expect(invoke("skill.reject", { world: "default", pattern: "foo-bar", reviewed_state: "nope" })).rejects.toThrow();
     } finally {
       restore();
     }
@@ -404,6 +443,65 @@ describe("health.report", () => {
       expect(report.providers["default"]!.error).toContain("boom");
     } finally {
       restore();
+    }
+  });
+
+  test("carries the sync line of synced worlds only, and a read failure as a problem", async () => {
+    saveConfig(
+      Config.parse({
+        worlds: [
+          { name: "default", target: join(tmp, "t1"), remote: "push", sync: { enabled: true, machine_id: "laptop" } },
+          { name: "other", target: join(tmp, "t2"), repos: [join(tmp, "repo")] },
+        ],
+      }),
+    );
+    const report = (await invoke("health.report", {})) as { sync: Record<string, { line: string; problems: string[] }> };
+    expect(Object.keys(report.sync)).toEqual(["default"]);
+    expect(report.sync["default"]!.line).toContain("machine=laptop push=never pull=never never peers=0");
+    expect(report.sync["default"]!.problems).toEqual([]);
+
+    const restore = setDeps({
+      worker: {
+        ...deps.worker,
+        syncReport: () => {
+          throw new Error("state unreadable");
+        },
+      },
+    });
+    try {
+      const broken = (await invoke("health.report", {})) as { sync: Record<string, { line: string; problems: string[] }> };
+      expect(broken.sync["default"]!.problems).toEqual(["cannot read the sync state: state unreadable"]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("a blocked or incomplete pull is a problem with its reason; an ok one is not", async () => {
+    saveConfig(Config.parse({ worlds: [{ name: "default", target: join(tmp, "t1"), remote: "push", sync: { enabled: true, machine_id: "laptop" } }] }));
+    const base: PullRecord = { pulled: false, from: "a", to: "a", reason: null, note: null, ready_error: null, removed: [], kept: [], problems: [] };
+    const sync = async (pull: PullRecord, pullError: string | null = null) => {
+      writeSyncState("default", { ...emptySyncState(), last_pull: "2026-12-08T10:00:00.000Z", pull_error: pullError, last_pull_result: pull });
+      return ((await invoke("health.report", {})) as { sync: Record<string, { line: string; problems: string[] }> }).sync["default"]!;
+    };
+    try {
+      expect((await sync(base)).problems).toEqual([]);
+      const blocked = await sync({ ...base, reason: "uncommitted changes in RULES.md" });
+      expect(blocked.problems).toEqual(["pull blocked: uncommitted changes in RULES.md"]);
+      expect(blocked.line).toContain("blocked");
+      expect((await sync({ ...base, ready_error: "ref locked" })).problems).toEqual(["pull blocked: not recorded as ready: ref locked"]);
+      expect((await sync(base, "git fetch: denied")).problems).toEqual(["pull blocked: git fetch: denied"]);
+      // A note is information: a clean fallback is ok. Problems make it incomplete.
+      expect((await sync({ ...base, pulled: true, note: "fallback reconciliation (ledger unreadable): removed 1, kept 0" })).problems).toEqual([]);
+      expect((await sync({ ...base, pulled: true, problems: ["cannot list /x: EACCES"] })).problems).toEqual(["pull incomplete: cannot list /x: EACCES"]);
+      // A legacy record without problems: its failure note is the problem.
+      const { problems: _p, ...legacy } = base;
+      saveDoc("sync_state", "default", { ...emptySyncState(), last_pull_result: { ...legacy, pulled: true, note: "links not fully reconciled (cannot list /x: EACCES)" } });
+      const legacyReport = ((await invoke("health.report", {})) as { sync: Record<string, { problems: string[] }> }).sync["default"]!;
+      expect(legacyReport.problems).toEqual(["pull incomplete: links not fully reconciled (cannot list /x: EACCES)"]);
+      const kept = await sync({ ...base, pulled: true, kept: [{ pattern: "p", link: "/l", reason: "not a symlink" }] });
+      expect(kept.problems).toEqual(["pull incomplete: kept 1 link(s): /l (not a symlink)"]);
+    } finally {
+      closeState();
     }
   });
 });

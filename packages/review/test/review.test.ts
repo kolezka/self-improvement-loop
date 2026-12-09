@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   type Ledger,
   ledgerPath,
@@ -1553,6 +1553,27 @@ describe("relink", () => {
     expect(existsSync(link)).toBe(false);
   });
 
+  test("accepting a retirement whose link cannot be removed reports link_error", async () => {
+    const world = makeWorld();
+    await accepted(world);
+    const link = join(paths.claudeConfigDir(), "skills", PATTERN);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    review.retire(world, cfg(), PATTERN);
+    const detail = review.detail(world, cfg(), PATTERN);
+    chmodSync(dirname(link), 0o555);
+    let out: review.AcceptResult;
+    try {
+      out = review.accept(world, cfg(), PATTERN, detail.reviewed_state);
+    } finally {
+      chmodSync(dirname(link), 0o755);
+    }
+
+    expect(out.status).toBe("retired");
+    expect(out.link_error).toContain("EACCES");
+    expect(out.link_error).toContain(link);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+  });
+
   test("a retirement reaps the link even when the skill directory survives", async () => {
     // Retiring deletes SKILL.md and reaps the directory only when it is empty.
     // One other committed file keeps the directory alive, and liveness was read
@@ -2065,5 +2086,34 @@ describe("a world's skills_link_dir", () => {
     const other = makeWorld({ name: "inkitt", repos: ["/nonexistent/inkitt"], skills_link_dir: alias });
     const out = review.relinkWorld(world, makeCfg({ worlds: [world, other] }), { dryRun: true });
     expect(out.strays).toEqual([]);
+  });
+});
+
+describe("relinkWorld outside a pull", () => {
+  test("links a live skill that is on disk but not committed", () => {
+    const world = makeWorld();
+    const repo = initTarget(world);
+    const row: PromotionEntry = {
+      pattern: PATTERN,
+      promoted_at_count: 3,
+      rejected_at_count: 0,
+      status: "promoted",
+      artifact_type: "skill",
+      served_by: { type: "skill", path: `skills/${PATTERN}/SKILL.md` },
+      last_updated: "2026-09-01T00:00:00Z",
+      promoted_at: "2026-09-01T00:00:00Z",
+      revised_at: null,
+      revisions: 0,
+      commit: null,
+      feedback: null,
+    };
+    saveLedger(join(repo, "promotions.json"), { version: 1, entries: { [PATTERN]: row } });
+    mkdirSync(join(repo, "skills", PATTERN), { recursive: true });
+    writeFileSync(join(repo, "skills", PATTERN, "SKILL.md"), agentBody(PATTERN), "utf8");
+
+    const out = review.relinkWorld(world, cfg());
+
+    expect(out.items.map((i) => i.action)).toEqual(["linked"]);
+    expect(realpathSync(join(paths.claudeConfigDir(), "skills", PATTERN))).toBe(realpathSync(join(repo, "skills", PATTERN)));
   });
 });

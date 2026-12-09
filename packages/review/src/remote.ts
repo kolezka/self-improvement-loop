@@ -70,13 +70,21 @@ export interface PublishResult {
   remote_error?: string;
 }
 
-/** Push or open a pull request, per the world's `remote` setting. */
+/** What publish reads of a snapshot: a ledger commit outside any proposal
+ * names its own branch and pattern. */
+export type PublishTarget = Pick<Snapshot, "repo" | "base_ref" | "base_sha" | "branch" | "pattern">;
+
+/** Push or open a pull request, per the world's `remote` setting. `prepared`
+ * is an accept's merge commit, or with `rejecting` a reject's watermark commit.
+ * `text` replaces the pull request's title and body. */
 export function publish(
   world: World,
-  snap: Snapshot,
+  snap: PublishTarget,
   prepared: string,
   artifactType: string,
   retiring = false,
+  rejecting = false,
+  text?: { title: string; body: string },
 ): PublishResult {
   const out: PublishResult = {};
   if (world.remote === "none") return out;
@@ -111,8 +119,13 @@ export function publish(
     io.push(repo, ["-q", "origin", `${prepared}:refs/heads/${branch}`]);
     // A retirement deletes the artifact. Read by a team, a pull request that
     // announces a promotion for it is the same wrong record the ledger kept.
-    const title = retiring ? `feat(${artifactType}): retire ${pattern} (reviewed)` : `feat(${artifactType}): ${pattern} (reviewed)`;
-    const body = retiring
+    const title = text ? text.title : rejecting
+      ? `chore(curriculum): reject ${pattern}`
+      : retiring ? `feat(${artifactType}): retire ${pattern} (reviewed)` : `feat(${artifactType}): ${pattern} (reviewed)`;
+    const body = text ? text.body : rejecting
+      ? `Records the rejection of \`${pattern}\` in world \`${world.name}\`: the proposal is discarded and the ledger ` +
+        "watermark moves, so the pattern needs new evidence before it is proposed again."
+      : retiring
       ? `Retires \`${pattern}\` in world \`${world.name}\`: the artifact is deleted and nothing serves the pattern. ` +
         "Reviewed in the loop UI: the artifact being removed, its source reflections and the full diff."
       : `Promotes \`${pattern}\` from the curriculum loop in world \`${world.name}\`. ` +
@@ -166,7 +179,7 @@ function onlyEmptyMerges(repo: string, remoteBase: string, prepared: string): bo
   return true;
 }
 
-function checkedRemoteBase(io: RemoteOps, snap: Snapshot, prepared: string, prMode: boolean): string {
+function checkedRemoteBase(io: RemoteOps, snap: PublishTarget, prepared: string, prMode: boolean): string {
   const { repo, base_ref: defaultRef, base_sha: reviewedBase } = snap;
   const remoteBase = io.lsRemote(repo, defaultRef);
   if (!remoteBase) throw new ReviewError(`cannot read origin/${defaultRef}`);

@@ -4,11 +4,10 @@
 // costs speed.
 
 import { statSync } from "node:fs";
-import { relative } from "node:path";
 import { fsx, paths, Reflection, StateReadError, type Reflection as ReflectionT } from "@sil/core";
 import { logStateLineOnce, reasonOf, readReflectionIndex, type ReflectionIndexRow, type ReflectionIndexUpsert, updateReflectionIndex, worldKey } from "@sil/statedb";
 import { loadAliases } from "./aliases.ts";
-import { readReflectionStrict, reflectionFromText, sortNewestFirst, walkMarkdown } from "./reflections.ts";
+import { dirEntry, type ExtraDir, logSkippedPeers, qualifyReflection, readReflectionInto, readReflectionStrict, reflectionFromText, sortNewestFirst, walkEntry } from "./reflections.ts";
 
 /** A reflection without its body and lesson, plus the file's mtime from the same stat. */
 export type ReflectionHead = Omit<ReflectionT, "body" | "lesson"> & { mtime_ms: number };
@@ -72,7 +71,7 @@ function parseChanged(p: string, world: string, label: string, mode: Mode, mtime
   return { r: mode === "strict" ? strict : tolerant, store };
 }
 
-function headsPass(world: string, extraDirs: string[], mode: Mode): ReflectionHeadScan {
+function headsPass(world: string, extraDirs: ExtraDir[], mode: Mode): ReflectionHeadScan {
   let rows: Map<string, ReflectionIndexRow> | null = null;
   // A header without a world takes the caller's spelling, so only the NFC
   // spelling, the one the rows are keyed by, may read or fill them.
@@ -89,19 +88,24 @@ function headsPass(world: string, extraDirs: string[], mode: Mode): ReflectionHe
   const kept = new Set<string>();
   const seen = new Set<string>();
   const strictWalk = mode === "strict";
-  for (const d of [paths.reflectionsDir(world), ...extraDirs]) {
-    const label = (p: string): string => {
-      const rel = relative(d, p);
-      return rel === "" ? `the reflections dir of world ${JSON.stringify(world)}` : rel;
-    };
-    for (const { path: p, real } of walkMarkdown(d, seen, strictWalk ? { unreadable, label } : undefined)) {
-      if (relative(d, p).startsWith("..")) continue;
+  for (const entry of [paths.reflectionsDir(world), ...extraDirs]) {
+    const e = dirEntry(world, entry);
+    const peer = e.machine !== null;
+    for (const { path: p, real } of walkEntry(e, seen, unreadable, strictWalk)) {
       let st;
       try {
         st = statSync(real);
       } catch (err) {
-        // Gone since the listing: moved on. Anything else is named when strict.
-        if (strictWalk && fsx.errnoCode(err) !== "ENOENT") unreadable.push(label(p));
+        // Gone since the listing: moved on. Anything else is named when strict, or for a peer.
+        if ((strictWalk || peer) && fsx.errnoCode(err) !== "ENOENT") unreadable.push(e.label(p));
+        continue;
+      }
+      if (peer) {
+        // Peer evidence never enters the local index: read strictly, qualified, not stored.
+        const r = readReflectionInto(p, world, e.label(p), unreadable, true);
+        if (!r) continue;
+        const { body: _body, lesson: _lesson, ...head } = r;
+        heads.push(qualifyReflection({ ...head, mtime_ms: st.mtimeMs }, e.machine));
         continue;
       }
       const row = rows?.get(real);
@@ -115,7 +119,7 @@ function headsPass(world: string, extraDirs: string[], mode: Mode): ReflectionHe
           continue;
         }
       }
-      const { r, store } = parseChanged(p, world, label(p), mode, st.mtimeMs, unreadable);
+      const { r, store } = parseChanged(p, world, e.label(p), mode, st.mtimeMs, unreadable);
       if (!r) continue;
       const { body: _body, lesson: _lesson, ...head } = r;
       heads.push({ ...head, mtime_ms: st.mtimeMs });
@@ -145,6 +149,8 @@ function headsPass(world: string, extraDirs: string[], mode: Mode): ReflectionHe
       logIndexUnused(world, error);
     }
   }
+  // Tolerant: only a peer's problems were collected, and they are reported, not thrown.
+  if (mode === "tolerant") logSkippedPeers(world, unreadable);
   const out = heads.filter((h) => h.world === world);
   sortNewestFirst(out);
   return { heads: out, unreadable };
@@ -152,13 +158,13 @@ function headsPass(world: string, extraDirs: string[], mode: Mode): ReflectionHe
 
 /** Every reflection head of a world, read strictly, newest first: the same
  * walk, filter and `unreadable` labels as scanReflections. */
-export function scanReflectionHeads(world: string, extraDirs: string[] = []): ReflectionHeadScan {
+export function scanReflectionHeads(world: string, extraDirs: ExtraDir[] = []): ReflectionHeadScan {
   return headsPass(world, extraDirs, "strict");
 }
 
 /** Every reflection head of the world, or StateReadError naming the ones that
  * cannot be read, with listReflectionsStrict's message. */
-export function listReflectionHeadsStrict(world: string, extraDirs: string[] = []): ReflectionHead[] {
+export function listReflectionHeadsStrict(world: string, extraDirs: ExtraDir[] = []): ReflectionHead[] {
   const scan = scanReflectionHeads(world, extraDirs);
   if (scan.unreadable.length > 0) {
     const n = scan.unreadable.length;
@@ -168,7 +174,7 @@ export function listReflectionHeadsStrict(world: string, extraDirs: string[] = [
 }
 
 /** Tolerant, like listReflections: a file that cannot be read is skipped. */
-export function listReflectionHeads(world: string, extraDirs: string[] = []): ReflectionHead[] {
+export function listReflectionHeads(world: string, extraDirs: ExtraDir[] = []): ReflectionHead[] {
   return headsPass(world, extraDirs, "tolerant").heads;
 }
 
@@ -182,7 +188,7 @@ export function listReflectionHeads(world: string, extraDirs: string[] = []): Re
  * new work, so "already reflected" alone would throw that work away for ever; a
  * caller compares against the queue entry's own first stop. The time is the
  * mtime from the head's own stat. */
-export function reflectedSessions(world: string, extraDirs: string[] = []): Map<string, number> {
+export function reflectedSessions(world: string, extraDirs: ExtraDir[] = []): Map<string, number> {
   const out = new Map<string, number>();
   for (const r of listReflectionHeads(world, extraDirs)) {
     if (!r.session_id) continue;
@@ -193,12 +199,12 @@ export function reflectedSessions(world: string, extraDirs: string[] = []): Map<
   return out;
 }
 
-export function patternCounts(world: string, extraDirs: string[] = []): Record<string, number> {
-  const counts: Record<string, number> = {};
+export function patternCounts(world: string, extraDirs: ExtraDir[] = []): Record<string, number> {
+  const counts = new Map<string, number>();
   const aliases = loadAliases(world);
   for (const r of listReflectionHeads(world, extraDirs)) {
-    const p = aliases[r.pattern] ?? r.pattern;
-    counts[p] = (counts[p] ?? 0) + 1;
+    const p = Object.hasOwn(aliases, r.pattern) ? aliases[r.pattern]! : r.pattern;
+    counts.set(p, (counts.get(p) ?? 0) + 1);
   }
-  return counts;
+  return Object.fromEntries(counts);
 }

@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cmdReviewAccept, cmdReviewReject } from "../src/commands/review.ts";
+import { Config, saveConfig } from "@sil/core";
+import type { Deps } from "../src/deps.ts";
 import { run } from "../src/main.ts";
 
 let tmp: string;
@@ -101,6 +104,62 @@ describe("sil review accept remote warning", () => {
       expect(code).toBe(0);
       expect(logs.join("\n")).toContain("accepted p in world default");
       expect(stderr).toContain("abc1234 feat: unreviewed");
+    } finally {
+      console.log = origLog;
+    }
+  });
+});
+
+describe("sil review reject", () => {
+  test("passes --reviewed-state through and prints a failed publish as a warning", async () => {
+    expect(await run(["init"])).toBe(0);
+    const seen: (string | undefined)[] = [];
+    const deps = {
+      review: {
+        reject: (_w: unknown, _c: unknown, pattern: string, opts?: { reviewedState?: string }) => {
+          seen.push(opts?.reviewedState);
+          return { pattern, deleted: "b", sha: "s", rejected_at_count: 1, commit: "c", remote_error: "merged locally, not pushed: network down" };
+        },
+      },
+    } as unknown as Deps;
+    const digest = "c".repeat(64);
+    const out: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => out.push(args.map(String).join(" "));
+    let r: { code: number; stderr: string };
+    try {
+      r = await captureStderr(async () => cmdReviewReject("some-pattern", { world: "default", reviewedState: digest }, deps));
+    } finally {
+      console.log = origLog;
+    }
+    // Same convention as accept: the local decision stands, so exit 0, and the
+    // publish failure is the one line the operator reads.
+    expect(r.code).toBe(0);
+    expect(seen).toEqual([digest]);
+    expect(r.stderr).toBe("rejected some-pattern locally in world default; publish failed: merged locally, not pushed: network down\n");
+    expect(out).toEqual([]);
+  });
+});
+
+describe("link and ready-tip failures after a decision", () => {
+  test("accept prints link_error and ready_tip_error, reject prints ready_tip_error", async () => {
+    // The config alone: the review calls are stubs, so init's side effects add only noise.
+    saveConfig(Config.parse({ worlds: [{ name: "default" }] }));
+    const deps = {
+      review: {
+        accept: () => ({ status: "promoted", artifact_type: "skill", link_error: "skills dir not writable", ready_tip_error: "could not move refs/sil/ready-tip" }),
+        reject: (_w: unknown, _c: unknown, pattern: string) => ({ pattern, deleted: "b", sha: "s", rejected_at_count: 1, commit: "c", ready_tip_error: "could not move refs/sil/ready-tip" }),
+      },
+    } as unknown as Deps;
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      const accepted = await captureStderr(async () => cmdReviewAccept("p", { world: "default", reviewedState: "d" }, deps));
+      expect(accepted.code).toBe(0);
+      expect(accepted.stderr).toBe("warning: link: skills dir not writable\nwarning: could not move refs/sil/ready-tip\n");
+      const rejected = await captureStderr(async () => cmdReviewReject("p", { world: "default", reviewedState: "d" }, deps));
+      expect(rejected.code).toBe(0);
+      expect(rejected.stderr).toBe("warning: could not move refs/sil/ready-tip\n");
     } finally {
       console.log = origLog;
     }

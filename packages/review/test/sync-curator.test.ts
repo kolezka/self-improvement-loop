@@ -352,6 +352,27 @@ describe("scoped to synced worlds", () => {
     expect(git.head(repo)).toBe(head);
   });
 
+  test("in pr mode the ahead-of-origin refusal points at the open pull request, not a push", async () => {
+    const { world, repo } = curatorFixture("pr");
+    await stage(world);
+    writeFileSync(join(repo, "local.txt"), "local only\n", "utf8");
+    g(repo, ["add", "--", "local.txt"]);
+    g(repo, ["commit", "-q", "-m", "chore: local only"]);
+    const head = git.head(repo);
+    const err = (() => {
+      try {
+        review.reject(world, cfg(), P, seen(world, P));
+      } catch (e) {
+        return (e as Error).message;
+      }
+      return "";
+    })();
+    expect(err).toContain("merge the open pull request that carries them on origin");
+    expect(err).toContain(`git -C ${repo} reset --keep`);
+    expect(err).not.toContain("push origin");
+    expect(git.head(repo)).toBe(head);
+  });
+
   function postMergeHook(repo: string): string {
     const marker = join(env.tmp, "post-merge-ran");
     const hook = join(repo, ".git", "hooks", "post-merge");

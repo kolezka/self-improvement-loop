@@ -579,6 +579,14 @@ export function pullBeforeDeciding(world: World, cfg: Config, action: string): v
   const repo = targetRoot(world);
   if (out.to !== out.from && git.isAncestor(repo, out.to, out.from)) {
     const branch = git.currentBranch(repo);
+    if (world.remote === "pr") {
+      // pr mode publishes through a pull request; a direct push is what the operator chose not to do.
+      throw new ReviewError(
+        `${action} needs the default branch level with origin: ${out.reason}. The unpublished commits ` +
+          `(git -C ${repo} log ${out.to.slice(0, 12)}..${branch}): this world publishes through pull requests, so merge the open pull request ` +
+          `that carries them on origin, or close it and drop them with \`git -C ${repo} reset --keep ${out.to.slice(0, 12)}\`, then retry. The ${action} was not applied.`,
+      );
+    }
     throw new ReviewError(
       `${action} needs the default branch level with origin: ${out.reason}. Check the unpublished commits ` +
         `(git -C ${repo} log ${out.to.slice(0, 12)}..${branch}), then run \`git -C ${repo} push origin ${branch}\` and retry. The ${action} was not applied.`,

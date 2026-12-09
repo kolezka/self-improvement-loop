@@ -646,13 +646,20 @@ sil sync enable --world <w> --curator  # new curator
 curator, pending proposals or not, and while a claim cannot be read. Aliases
 stay on the old curator; the new one starts without them.
 
+A curator set by hand in `config.yaml` skips that check. Then the curator
+whose claim is older sees the newer one after its next fetch, records
+`curator: another curator: <id>; demote one` (in `sil sync status` and
+health) and skips curriculum until one of them is demoted.
+
 ### When a pull does not move
 
 - **Ahead of origin** (`<branch> is ahead of origin's <branch>`): a local
   commit on the default branch was never published, which blocks every later
   accept. Check it with `git -C <target> fetch origin` and
   `git -C <target> log origin/<branch>..<branch>`, then
-  `git -C <target> push origin <branch>`.
+  `git -C <target> push origin <branch>`. On a world with `remote: pr`, merge
+  the open pull request that carries those commits instead, or close it and
+  `git -C <target> reset --keep origin/<branch>`.
 - **Default branch renamed** (`origin's default branch changed from <old> to
   <new>`): reads keep using `<old>` until a pull reaches `<new>`. Run
   `git -C <target> fetch origin` and `git -C <target> switch <new>`, then

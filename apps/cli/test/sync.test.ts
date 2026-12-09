@@ -235,7 +235,7 @@ describe("sil sync round trip", () => {
     expect(parsed.worlds).toHaveLength(1);
     expect(Object.keys(parsed.worlds[0]!).sort()).toEqual(
       [
-        "curator", "enabled", "errors", "exported", "last_export", "last_fetch", "last_pull", "last_pull_result", "last_push",
+        "curator", "curator_conflict", "enabled", "errors", "exported", "last_export", "last_fetch", "last_pull", "last_pull_result", "last_push",
         "local_export_quarantined", "machine_id", "peer_reflection_problems", "peers", "pull_detail", "pull_error", "pull_outcome",
         "world", "worldless",
       ].sort(),
@@ -251,6 +251,7 @@ describe("sil sync round trip", () => {
         pull_outcome: "ok",
         pull_detail: null,
         peers: [],
+        curator_conflict: null,
       }),
     );
     expect(parsed.worlds[0]!["last_pull_result"]).toEqual(expect.objectContaining({ pulled: false, reason: null, ready_error: null, kept: [] }));
@@ -286,6 +287,32 @@ describe("worker pass on a synced world", () => {
     expect(status.last_run).not.toBeNull();
     expect(status.last_summary?.sync?.[W]?.errors).toEqual({ pull: "probe broke the pull" });
     expect((await sil(["sync", "status", "--json"])).out).toContain('"pull_error": "probe broke the pull"');
+  });
+});
+
+describe("a second curator set by hand", () => {
+  test("the older curator records the problem, shows it in status, and skips curriculum for the pass; the newer one sees none", async () => {
+    machine("a");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "a", "--curator"])).code).toBe(0);
+    expect((await sil(["sync", "now"])).code).toBe(0);
+
+    machine("b");
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "b"])).code).toBe(0);
+    // The operator edits config.yaml instead of demoting a first.
+    const cfg = loadConfig();
+    saveConfig(Config.parse({ ...cfg, worlds: cfg.worlds.map((w) => ({ ...w, sync: { ...w.sync!, curator: true } })) }));
+    await new Promise((r) => setTimeout(r, 5));
+    expect((await sil(["sync", "now"])).code).toBe(0);
+    expect((await sil(["sync", "status", "--json"])).out).not.toContain("another curator");
+
+    use({ id: "a", root: join(tmp, "a"), target: join(tmp, "a", "target") });
+    const summary = await worker.runOnce(loadConfig(), { reflect: false });
+    const problem = "another curator: b; demote one";
+    expect(summary.sync?.[W]?.errors).toEqual({ curator: problem });
+    expect(summary.curriculum).toEqual({ [W]: { skipped: problem } });
+    const r = await sil(["sync", "status"]);
+    expect(r.out).toContain(`error: curator: ${problem}`);
+    expect((await sil(["status"])).out).toContain(`errors: curator: ${problem}`);
   });
 });
 
@@ -572,7 +599,7 @@ describe("fix round 4: git older than 2.46", () => {
     const head = git.git(m.target, ["rev-parse", "HEAD"]);
     setGitVersionProbe(() => OLD);
     const summary = await worker.runOnce(loadConfig(), { reflect: false });
-    expect(summary.sync?.[W]).toEqual({ done: {}, errors: { pull: NEEDS }, pull: null, pull_outcome: "blocked", pull_detail: NEEDS });
+    expect(summary.sync?.[W]).toEqual({ done: {}, errors: { pull: NEEDS }, pull: null, pull_outcome: "blocked", pull_detail: NEEDS, curator_conflict: null });
     expect(readSyncState(W)).toEqual({ ...before, pull_error: NEEDS });
     expect(git.git(paths.syncDir(W), ["rev-parse", "HEAD"])).toBe(dataTip);
     expect(git.git(m.target, ["rev-parse", "HEAD"])).toBe(head);

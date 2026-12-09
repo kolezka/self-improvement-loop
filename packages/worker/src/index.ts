@@ -736,6 +736,12 @@ function logSync(world: string, result: SyncPassResult): void {
 async function runCurriculumIfDue(world: World, cfg: Config, curriculumEnabled: boolean, now: Date, summary: RunSummary): Promise<void> {
   // A non-curator of a synced world never stages; that is its role, not a failure.
   if (syncOn(world) && !isSyncCurator(world)) return;
+  // Two curators would both stage and decide. No marker: the next pass checks again.
+  const conflict = summary.sync?.[world.name]?.curator_conflict ?? null;
+  if (curriculumEnabled && conflict !== null) {
+    summary.curriculum[world.name] = { skipped: conflict };
+    return;
+  }
   const marker = join(paths.stateDir(), `last-curriculum-${world.name}`);
   if (!curriculumEnabled || !curriculumDue(marker, cfg.worker.curriculum_interval_minutes, now)) return;
   try {

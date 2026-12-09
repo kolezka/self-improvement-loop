@@ -18,7 +18,7 @@ import {
   writeSyncState,
 } from "@sil/sync";
 
-export type SyncPassStep = "tree" | "export" | "push" | "fetch" | "pull";
+export type SyncPassStep = "tree" | "export" | "push" | "fetch" | "curator" | "pull";
 
 export interface SyncPassOptions {
   /** Push even when the interval has not passed. */
@@ -39,6 +39,22 @@ export interface SyncPassResult {
   pull_outcome: PullOutcome | null;
   /** Why the pull is blocked or incomplete, else null. */
   pull_detail: string | null;
+  /** Set on a curator that sees a newer curator claim: curriculum skips this pass. */
+  curator_conflict: string | null;
+}
+
+/** On a curator, another machine's claim that also says curator and was
+ * updated later: both would stage and decide. The older claim stands down
+ * until one is demoted. Null otherwise. An unreadable claim is not counted
+ * here; the curator gate reports it. */
+export function curatorConflict(world: World, claims: PeerClaim[]): string | null {
+  if (!isSyncCurator(world)) return null;
+  const self = world.sync!.machine_id;
+  const own = claims.find((c) => c.id === self)?.updated ?? null;
+  const newer = claims
+    .filter((c) => c.id !== self && c.problem === null && c.curator === true && c.updated !== null && (own === null || c.updated > own))
+    .map((c) => c.id);
+  return newer.length === 0 ? null : `another curator: ${newer.join(", ")}; demote one`;
 }
 
 /** ok: moved, or level with origin, and fully reconciled; a note alone is
@@ -64,7 +80,7 @@ const message = (e: unknown): string => (e instanceof Error ? e.message : String
  * `fetch`), then the default-branch pull. Each step's failure is recorded (sync state
  * errors, `pull_error`) and returned; it never stops the steps after it. */
 export async function syncPass(world: World, cfg: Config, now: Date, opts: SyncPassOptions = {}): Promise<SyncPassResult> {
-  const out: SyncPassResult = { done: {}, errors: {}, pull: null, pull_outcome: null, pull_detail: null };
+  const out: SyncPassResult = { done: {}, errors: {}, pull: null, pull_outcome: null, pull_detail: null, curator_conflict: null };
   const step = (name: SyncPassStep, fn: () => string): void => {
     try {
       out.done[name] = fn();
@@ -102,6 +118,17 @@ export async function syncPass(world: World, cfg: Config, now: Date, opts: SyncP
       fetchData(world);
       return "ok";
     });
+  }
+
+  if (isSyncCurator(world)) {
+    try {
+      out.curator_conflict = curatorConflict(world, readMachineClaims(world));
+      if (out.curator_conflict !== null) out.errors.curator = out.curator_conflict;
+    } catch (e) {
+      // Fail safe: a tree that cannot be read cannot rule a second curator out.
+      out.curator_conflict = `the machine claims cannot be read (${message(e)})`;
+      out.errors.curator = out.curator_conflict;
+    }
   }
 
   const { pullDefault } = await import("@sil/review");
@@ -163,6 +190,8 @@ export interface SyncReport {
   pull_detail: string | null;
   /** Every other machine in the sync tree as last fetched. */
   peers: PeerReport[];
+  /** See curatorConflict, from the sync tree as last fetched. */
+  curator_conflict: string | null;
   /** Peer reflections a read of this world skips; only with `evidence`. */
   peer_reflection_problems?: string[];
 }
@@ -183,7 +212,8 @@ export function syncReport(world: World, opts: SyncReportOptions = {}): SyncRepo
   const s = readSyncState(world.name);
   const self = world.sync?.machine_id ?? null;
   const outcome = pullOutcome(s.last_pull_result, s.pull_error);
-  const peers: PeerReport[] = readMachineClaims(world).filter((p) => p.id !== self);
+  const claims = readMachineClaims(world);
+  const peers: PeerReport[] = claims.filter((p) => p.id !== self);
   const report: SyncReport = {
     world: world.name,
     machine_id: self,
@@ -201,6 +231,7 @@ export function syncReport(world: World, opts: SyncReportOptions = {}): SyncRepo
     pull_outcome: outcome?.outcome ?? null,
     pull_detail: outcome?.detail ?? null,
     peers,
+    curator_conflict: curatorConflict(world, claims),
   };
   if (opts.evidence && self !== null) {
     for (const peer of peers) peer.events = {};
@@ -221,6 +252,7 @@ const total = (m: Record<string, number>): number => Object.values(m).reduce((a,
 /** The failures a report carries, as "step: message" strings. */
 export function syncProblems(r: SyncReport): string[] {
   const out = Object.entries(r.errors).flatMap(([step, err]) => (err ? [`${step}: ${err}`] : []));
+  if (r.curator_conflict !== null) out.push(`curator: ${r.curator_conflict}`);
   if (r.pull_outcome === "blocked" || r.pull_outcome === "incomplete") out.push(`pull ${r.pull_outcome}: ${r.pull_detail}`);
   return out;
 }

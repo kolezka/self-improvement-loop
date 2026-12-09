@@ -4,7 +4,7 @@
 
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fsx, isSyncCurator, paths, syncOn, targetRoot, type World } from "@sil/core";
 import { ensureIdentity, g, isAncestor, isRepo, refExists, remoteFailure, run, type RunResult, SyncError } from "./run.ts";
 import { readSyncState, type SyncStep, writeSyncState } from "./state.ts";
@@ -123,8 +123,29 @@ export interface TreeOptions {
   interrupt?: (point: "branch") => void;
 }
 
+/** Whether `target` still registers a worktree at `dir`, which is missing:
+ * a sync dir deleted by hand. `worktree add` refuses that path, and the
+ * branch reads as checked out there. */
+function staleEntryAt(target: string, dir: string): boolean {
+  let parent: string;
+  try {
+    parent = join(real(dirname(dir)), basename(dir));
+  } catch (err) {
+    if (fsx.errnoCode(err) === "ENOENT") return false;
+    throw err;
+  }
+  for (const line of g(target, ["worktree", "list", "--porcelain", "-z"]).split("\0")) {
+    if (!line.startsWith("worktree ")) continue;
+    const path = line.slice("worktree ".length);
+    if (path === dir || path === parent) return true;
+  }
+  return false;
+}
+
 function createDataTree(world: World, target: string, dir: string, opts: TreeOptions): void {
-  g(target, ["worktree", "prune"]);
+  // Only the sync dir's own entry: a prune would also drop the operator's
+  // worktrees whose directories are merely unmounted or moved.
+  if (staleEntryAt(target, dir)) g(target, ["worktree", "remove", "--force", dir]);
   const local = `refs/heads/${BRANCH}`;
   const existing = refExists(target, local);
   const head = existing ? null : remoteHead(target);

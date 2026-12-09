@@ -216,6 +216,25 @@ describe("ensureDataTree", () => {
     expect(headFiles(dir)).toEqual(["machines/laptop/MACHINE.json"]);
   });
 
+  test("an unrelated worktree whose directory is missing survives data tree creation, and a lost sync dir is checked out again", () => {
+    const a = machine("laptop");
+    use(a);
+    const other = join(tmp, "laptop-feature");
+    git.git(a.target, ["worktree", "add", "-q", "-b", "feature", other]);
+    rmSync(other, { recursive: true, force: true });
+    const registered = (): string[] =>
+      git.git(a.target, ["worktree", "list", "--porcelain"]).split("\n").filter((l) => l.startsWith("worktree ")).map((l) => l.slice("worktree ".length));
+    const isOther = (p: string): boolean => p.endsWith("/laptop-feature");
+
+    const dir = ensureDataTree(world(a));
+    expect(registered().some(isOther)).toBe(true);
+
+    rmSync(dir, { recursive: true, force: true });
+    expect(ensureDataTree(world(a))).toBe(dir);
+    expect(git.git(dir, ["symbolic-ref", "--short", "HEAD"])).toBe("sil-data");
+    expect(registered().some(isOther)).toBe(true);
+  });
+
   test("a claimed machine_id with another hostname throws SyncError", () => {
     const a = machine("laptop");
     use(a);

@@ -18,6 +18,7 @@ import {
   type Ledger,
   ledgerPath,
   servedType,
+  syncOn,
   type PlanAction,
   type PlanActionKind,
   type PlanReport,
@@ -345,9 +346,12 @@ function placeholderPatterns(world: World): Set<string> {
   const repo = targetRoot(world);
   if (!git.isRepo(repo)) return out;
   const prefix = `${git.branchName(world.name, "")}`;
+  // Sync off keeps the legacy reading: an unborn repo or a missing default
+  // branch fails the listing, and that is no placeholders. Synced, it throws.
   const listing = git.git(
     repo,
     ["branch", "--list", `${prefix}*`, "--no-merged", git.worldDefaultBranch(world, repo), "--format=%(refname:short)"],
+    { check: syncOn(world) },
   );
   for (const line of listing.split("\n")) {
     const branch = line.trim();

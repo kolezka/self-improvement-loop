@@ -92,14 +92,18 @@ hostname slug and runs the bootstrap below.
   (`git ls-remote`). A machine that loses the race to create it fetches the
   winner's branch and re-commits its own batches on top. Its own directory is
   disjoint, so this is always clean.
-- A `machines/<id>/MACHINE.json` already claimed by a different hostname
-  refuses export until the operator changes `machine_id`.
+- A `machines/<id>/MACHINE.json` already claimed by a different machine key
+  refuses enable, export and push until the operator changes `machine_id`.
+  The key is random, made once per machine and kept in the state dir
+  (`machine-key`), never in `config.yaml`. The hostname in the claim is only
+  informational and follows a renamed host. A claim from before keys is
+  adopted when its hostname matches.
 
 ### Repo layout
 
 - Default branch: unchanged (artifacts, `RULES.md`, ledger).
 - `sil-data`:
-  - `machines/<id>/MACHINE.json`: id, hostname, created time.
+  - `machines/<id>/MACHINE.json`: id, machine key, hostname, created time.
   - `machines/<id>/reflections/<reflection-id>.md`: a byte copy.
   - `machines/<id>/events/<stream>/<seq>.jsonl`: immutable batches.
     `<seq>` is a zero-padded counter per machine and stream. Each line carries

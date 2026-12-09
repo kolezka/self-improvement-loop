@@ -9,7 +9,7 @@ import { paths, redactRemote, StateReadError, World } from "@sil/core";
 import { git } from "@sil/curriculum";
 import { appendRecord, closeState, openState, saveDoc } from "@sil/statedb";
 import { readPeerEvents, writeReflection } from "@sil/store";
-import { emptySyncState, ensureDataTree, exportNew, fetchData, pushIfDue, readSyncState, requireSyncGit, setGitVersionProbe, SyncError, writeSyncState } from "../src/index.ts";
+import { emptySyncState, ensureDataTree, exportNew, fetchData, machineKey, pushIfDue, readSyncState, requireSyncGit, setGitVersionProbe, setHostnameProbe, SyncError, writeSyncState } from "../src/index.ts";
 import { remoteFailure, type RunResult } from "../src/run.ts";
 
 const W = "default";
@@ -56,6 +56,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setHostnameProbe(null);
   closeState();
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
@@ -235,25 +236,108 @@ describe("ensureDataTree", () => {
     expect(registered().some(isOther)).toBe(true);
   });
 
-  test("a claimed machine_id with another hostname throws SyncError", () => {
+  test("a machine_id claimed by another machine key throws SyncError, even on the same hostname", () => {
     const a = machine("laptop");
     use(a);
-    const dirA = ensureDataTree(world(a));
-    const claim = join(dirA, "machines", "laptop", "MACHINE.json");
-    const body = JSON.parse(readFileSync(claim, "utf8")) as Record<string, unknown>;
-    writeFileSync(claim, `${JSON.stringify({ ...body, hostname: "elsewhere.example" })}\n`);
-    git.git(dirA, ["commit", "-q", "-am", "other host"]);
-    git.git(dirA, ["push", "-q", "origin", "HEAD:refs/heads/sil-data"]);
+    ensureDataTree(world(a));
+    expect(pushIfDue(world(a), new Date(), true)).toBe("pushed");
 
+    // Same hostname (both run here), its own state dir and so its own key.
     const b = machine("laptop-two");
     use(b);
     const err = thrown(() => ensureDataTree(world(b, { machine_id: "laptop" })));
     expect(err).toBeInstanceOf(SyncError);
-    expect(err?.message).toContain("elsewhere.example");
+    expect(err?.message).toContain(`machine_id "laptop" of world "default" is claimed in sil-data by another machine (host ${JSON.stringify(hostname())})`);
+    expect(err?.message).toContain("--machine-id");
     // Export refuses through the same check and records why.
     expect(thrown(() => exportNew(world(b, { machine_id: "laptop" })))).toBeInstanceOf(SyncError);
-    expect(readSyncState(W).errors.tree).toContain("elsewhere.example");
-    expect(readSyncState(W).errors.export).toContain("elsewhere.example");
+    expect(readSyncState(W).errors.tree).toContain("claimed in sil-data by another machine");
+    expect(readSyncState(W).errors.export).toContain("claimed in sil-data by another machine");
+  });
+
+  test("two machines that claimed one id before either pushed: the later push names the claim, not a merge failure", () => {
+    const a = machine("laptop");
+    const b = machine("laptop-two");
+    use(a);
+    ensureDataTree(world(a));
+    use(b);
+    ensureDataTree(world(b, { machine_id: "laptop" }));
+    use(a);
+    expect(pushIfDue(world(a), new Date(), true)).toBe("pushed");
+
+    use(b);
+    const err = thrown(() => pushIfDue(world(b, { machine_id: "laptop" }), new Date(), true));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("is claimed in sil-data by another machine");
+    expect(err?.message).toContain("--machine-id <slug>");
+  });
+
+  test("the claim records this machine's key, which stays the same across runs", () => {
+    const a = machine("laptop");
+    use(a);
+    const dir = ensureDataTree(world(a));
+    const key = machineKey();
+    expect(key).toMatch(/^[0-9a-f]{32}$/);
+    expect(machineKey()).toBe(key);
+    const claim = JSON.parse(git.git(dir, ["show", "HEAD:machines/laptop/MACHINE.json"])) as Record<string, unknown>;
+    expect(claim["machine_key"]).toBe(key);
+  });
+
+  test("a hostname change keeps syncing and refreshes the claim's hostname", () => {
+    const a = machine("laptop");
+    use(a);
+    setHostnameProbe(() => "laptop.local");
+    ensureDataTree(world(a));
+    expect(pushIfDue(world(a), new Date(), true)).toBe("pushed");
+
+    setHostnameProbe(() => "laptop-2.local");
+    const dir = ensureDataTree(world(a));
+    expect(pushIfDue(world(a), new Date(), true)).toBe("pushed");
+    appendRecord("usage_events", usage("s-1"));
+    exportNew(world(a));
+    expect(readSyncState(W).errors).toEqual({ tree: null, export: null, push: null, fetch: null });
+    const claim = JSON.parse(git.git(origin, ["show", "sil-data:machines/laptop/MACHINE.json"])) as Record<string, unknown>;
+    expect(claim["hostname"]).toBe("laptop-2.local");
+    expect(claim["machine_key"]).toBe(machineKey());
+    expect(git.git(dir, ["status", "--porcelain"])).toBe("");
+  });
+
+  test("a claim without machine_key is adopted on its own hostname and gains the key; on another hostname it is refused", () => {
+    const a = machine("laptop");
+    use(a);
+    setHostnameProbe(() => "laptop.local");
+    const dir = ensureDataTree(world(a));
+    const rel = join("machines", "laptop", "MACHINE.json");
+    const body = JSON.parse(readFileSync(join(dir, rel), "utf8")) as Record<string, unknown>;
+    delete body["machine_key"];
+    writeFileSync(join(dir, rel), `${JSON.stringify(body)}\n`);
+    git.git(dir, ["commit", "-q", "-am", "a claim from before machine keys"]);
+    expect(pushIfDue(world(a), new Date(), true)).toBe("pushed");
+
+    const b = machine("desk");
+    use(b);
+    setHostnameProbe(() => "desk.local");
+    const err = thrown(() => ensureDataTree(world(b, { machine_id: "laptop" })));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain('(host "laptop.local")');
+
+    use(a);
+    setHostnameProbe(() => "laptop.local");
+    ensureDataTree(world(a));
+    const adopted = JSON.parse(git.git(dir, ["show", "HEAD:machines/laptop/MACHINE.json"])) as Record<string, unknown>;
+    expect(adopted["machine_key"]).toBe(machineKey());
+    expect(adopted["created"]).toBe(body["created"]);
+  });
+
+  test("a machine key file that is not a key throws and is left as it is", () => {
+    const a = machine("laptop");
+    use(a);
+    mkdirSync(a.state, { recursive: true });
+    writeFileSync(join(a.state, "machine-key"), "not a key\n");
+    const err = thrown(() => ensureDataTree(world(a)));
+    expect(err).toBeInstanceOf(SyncError);
+    expect(err?.message).toContain("is not 32 hex digits");
+    expect(readFileSync(join(a.state, "machine-key"), "utf8")).toBe("not a key\n");
   });
 });
 

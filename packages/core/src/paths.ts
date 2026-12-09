@@ -111,6 +111,9 @@ export const hookSnapshotFile = (): string => current().hookSnapshotFile();
 // Stable across restarts on purpose: sil web restarts itself after a plugin
 // update, and a fresh token there would 401 every tab that is already open.
 export const webTokenFile = (): string => join(stateDir(), "web-token");
+// This machine's sync identity. In the state dir, not config.yaml: a config
+// copied to another machine must not carry it along.
+export const machineKeyFile = (): string => join(stateDir(), "machine-key");
 export const logFile = (name: string): string => current().logFile(name);
 
 // --- data ---------------------------------------------------------------

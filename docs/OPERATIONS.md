@@ -581,7 +581,11 @@ sil sync enable --world <w> --curator
 ```
 
 `--curator` needs `remote: push` or `pr` on the world. Enable fills
-`machine_id` from the host name (pass `--machine-id <slug>` to choose). Under
+`machine_id` from the host name (pass `--machine-id <slug>` to choose). An id
+already claimed in `sil-data` by another machine is refused; pass
+`--machine-id`. A machine is told apart by a random key in the state dir
+(`machine-key`), not by its host name, so a renamed host keeps syncing. Do
+not copy that file to another machine. Under
 the worker lock it checks origin's history, creates the sync tree, exports,
 and pulls the default branch. It writes the config only when that pull
 recorded the default branch as ready; otherwise (a dirty tree, another branch

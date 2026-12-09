@@ -3,10 +3,10 @@
 // run.ts, which keeps the operator's hooks out.
 
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fsx, isSyncCurator, paths, syncOn, targetRoot, type World } from "@sil/core";
 import { ensureIdentity, g, isAncestor, isRepo, refExists, remoteFailure, run, type RunResult, SyncError } from "./run.ts";
+import { currentHostname, MACHINE_KEY_RE, machineKey } from "./machine.ts";
 import { readSyncState, type SyncStep, writeSyncState } from "./state.ts";
 
 export { SyncError } from "./run.ts";
@@ -178,6 +178,9 @@ function createDataTree(world: World, target: string, dir: string, opts: TreeOpt
 
 export interface MachineClaim {
   id: string;
+  /** The claiming machine's key (machine.ts). Absent only in a claim written before keys. */
+  machine_key?: string;
+  /** Informational: refreshed when this machine's hostname changes. */
   hostname: string;
   created: string;
   curator: boolean;
@@ -186,6 +189,23 @@ export interface MachineClaim {
 }
 
 const claimRel = (self: string): string => `machines/${self}/MACHINE.json`;
+
+function parseClaim(text: string, where: string): MachineClaim {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    throw new SyncError(`${where} is not JSON`);
+  }
+  const c = v as Partial<MachineClaim> | null;
+  if (c === null || typeof c !== "object" || typeof c.hostname !== "string" || typeof c.created !== "string") {
+    throw new SyncError(`${where} has no hostname or created time`);
+  }
+  if (c.machine_key !== undefined && (typeof c.machine_key !== "string" || !MACHINE_KEY_RE.test(c.machine_key))) {
+    throw new SyncError(`${where} has a machine_key that is not 32 hex digits`);
+  }
+  return c as MachineClaim;
+}
 
 function readClaim(dir: string, self: string): MachineClaim | null {
   const file = join(dir, claimRel(self));
@@ -197,17 +217,25 @@ function readClaim(dir: string, self: string): MachineClaim | null {
     throw err;
   }
   if (!stat.isFile()) throw new SyncError(`${claimRel(self)} in the ${BRANCH} tree is not a regular file`);
-  let v: unknown;
-  try {
-    v = JSON.parse(readFileSync(file, "utf8"));
-  } catch {
-    throw new SyncError(`${claimRel(self)} in the ${BRANCH} tree is not JSON`);
-  }
-  const c = v as Partial<MachineClaim> | null;
-  if (c === null || typeof c !== "object" || typeof c.hostname !== "string" || typeof c.created !== "string") {
-    throw new SyncError(`${claimRel(self)} in the ${BRANCH} tree has no hostname or created time`);
-  }
-  return c as MachineClaim;
+  return parseClaim(readFileSync(file, "utf8"), `${claimRel(self)} in the ${BRANCH} tree`);
+}
+
+/** The claim for `self` in commit `ref`, or null when it has none. */
+function claimAt(dir: string, ref: string, self: string): MachineClaim | null {
+  const rel = claimRel(self);
+  if (g(dir, ["ls-tree", "--name-only", ref, "--", rel]) === "") return null;
+  return parseClaim(g(dir, ["cat-file", "blob", `${ref}:${rel}`]), `${rel} on origin/${BRANCH}`);
+}
+
+/** Whether `claim` is this machine's: its key, or for a claim from before keys, this hostname. */
+const ownClaim = (claim: MachineClaim, key: string, host: string): boolean =>
+  claim.machine_key !== undefined ? claim.machine_key === key : claim.hostname === host;
+
+function claimedElsewhere(world: World, self: string, claim: MachineClaim): SyncError {
+  return new SyncError(
+    `machine_id ${JSON.stringify(self)} of world ${JSON.stringify(world.name)} is claimed in ${BRANCH} by another machine ` +
+      `(host ${JSON.stringify(claim.hostname)}); pick another id with sil sync enable --world ${world.name} --machine-id <slug>`,
+  );
 }
 
 function writeClaim(world: string, dir: string, self: string, claim: MachineClaim): void {
@@ -264,23 +292,24 @@ function claimTree(world: World, opts: TreeOptions): string {
   const dir = paths.syncDir(world.name);
   if (!isDataTree(target, dir)) createDataTree(world, target, dir, opts);
 
-  const host = hostname();
+  const key = machineKey();
+  const host = currentHostname();
   const claim = readClaim(dir, self);
-  if (claim !== null && claim.hostname !== host) {
-    throw new SyncError(
-      `machine_id ${JSON.stringify(self)} of world ${JSON.stringify(world.name)} is claimed by host ${JSON.stringify(claim.hostname)} in ${BRANCH}; set another machine_id`,
-    );
-  }
+  if (claim !== null && !ownClaim(claim, key, host)) throw claimedElsewhere(world, self, claim);
   if (claim === null) {
     const now = new Date().toISOString();
     writeClaim(world.name, dir, self, {
       id: self,
+      machine_key: key,
       hostname: host,
       created: now,
       curator: isSyncCurator(world),
       pending_proposals: pendingProposals(target, world.name),
       updated: now,
     });
+  } else if (claim.machine_key !== key || claim.hostname !== host) {
+    // Adopts a claim from before keys, or follows a renamed host.
+    writeClaim(world.name, dir, self, { ...claim, machine_key: key, hostname: host, updated: new Date().toISOString() });
   }
   const rel = claimRel(self);
   if (stagePaths(dir, [rel])) commitStaged(world.name, dir, [rel], `chore(sync): claim machine ${self}`);
@@ -289,8 +318,8 @@ function claimTree(world: World, opts: TreeOptions): string {
 
 /** The world's sil-data worktree (`paths.syncDir`), created on first use: it
  * tracks origin's branch when there is one, else starts an orphan branch.
- * Claims `machines/<id>/MACHINE.json` for this host, and throws SyncError when
- * another hostname holds it. The operator's checkout is never switched.
+ * Claims `machines/<id>/MACHINE.json` for this machine's key, and throws
+ * SyncError when another machine's key holds it. The operator's checkout is never switched.
  * Failures are recorded as the `tree` error, which a success clears. */
 export function ensureDataTree(world: World, opts: TreeOptions = {}): string {
   const dir = recorded(world.name, "tree", () => claimTree(world, opts));
@@ -381,6 +410,10 @@ function fetchAndIntegrate(world: World, dir: string, opts: FetchOptions = {}): 
   opts.interrupt?.("listed");
   const remote = fetchBranch(dir);
   markSeen(world.name, remote);
+  // Before the merge: two machines that claimed one id would otherwise meet as an add/add conflict.
+  const self = selfId(world);
+  const theirs = claimAt(dir, remote, self);
+  if (theirs !== null && !ownClaim(theirs, machineKey(), currentHostname())) throw claimedElsewhere(world, self, theirs);
   integrate(world, dir, remote);
   return remote;
 }

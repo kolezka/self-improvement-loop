@@ -416,8 +416,8 @@ share a world through its target repo:
   it refuse until then.
 - **`sil-data`.** An orphan branch, checked out in a second worktree at
   `<data dir>/worlds/<world>/sync/`, never in the operator's checkout. Each
-  machine writes only `machines/<id>/`: `MACHINE.json` (id, hostname,
-  curator, pending proposals, updated), byte copies of its reflections and
+  machine writes only `machines/<id>/`: `MACHINE.json` (id, machine key,
+  hostname, curator, pending proposals, updated), byte copies of its reflections and
   immutable event batches. Only rows whose `world` is the synced world are
   exported. Pushes are batched on `push_interval_minutes`.
 - **Curator.** Exactly one machine per world has `curator: true`. It stages,

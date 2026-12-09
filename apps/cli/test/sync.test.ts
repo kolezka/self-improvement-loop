@@ -145,6 +145,21 @@ describe("sil sync enable", () => {
     expect(readdirSync(join(paths.syncDir(W), "machines"))).toEqual([hostSlug(hostname())]);
   });
 
+  test("a second machine with the same hostname is refused at the default id, naming --machine-id, and joins with its own id", async () => {
+    machine("a");
+    expect((await sil(["sync", "enable", "--world", W])).code).toBe(0);
+    expect((await sil(["sync", "now"])).code).toBe(0);
+
+    machine("b");
+    const r = await sil(["sync", "enable", "--world", W]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(`machine_id "${hostSlug(hostname())}" of world "${W}" is claimed in sil-data by another machine`);
+    expect(r.err).toContain(`sil sync enable --world ${W} --machine-id <slug>`);
+    expect(world().sync).toBeUndefined();
+    expect((await sil(["sync", "enable", "--world", W, "--machine-id", "b"])).code).toBe(0);
+    expect(world().sync?.machine_id).toBe("b");
+  });
+
   test("refuses a target whose history is unrelated to origin's, naming clone, and leaves the config alone", async () => {
     const own = join(tmp, "own-target");
     mkdirSync(own);

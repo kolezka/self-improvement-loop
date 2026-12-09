@@ -6,3 +6,4 @@ export { emptySyncState, type PullRecord, readSyncState, type SyncErrors, type S
 export { BRANCH, ensureDataTree, fetchData, type MachineClaim, type PushOptions, pushIfDue, SyncError } from "./tree.ts";
 export { checkOriginHistory, type PeerClaim, readMachineClaims } from "./bootstrap.ts";
 export { requireSyncGit, setGitVersionProbe } from "./git-version.ts";
+export { currentHostname, machineKey, setHostnameProbe } from "./machine.ts";

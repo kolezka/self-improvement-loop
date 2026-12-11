@@ -6,6 +6,8 @@ import { fsx, paths, RULE_END, RULE_START, StateReadError, World } from "@sil/co
 import { listLessons, putLesson } from "@sil/store";
 import * as store from "@sil/store";
 import * as openclaw from "../src/index.ts";
+import { DELIVERY_LOCK_WAIT_MS, deliveryLockFile } from "../src/delivery.ts";
+import { Database } from "bun:sqlite";
 
 let tmp: string;
 let world: World;
@@ -130,19 +132,23 @@ test("an absent lesson does not reserve its ID for later attempts", () => {
   expect(openclaw.recordSessionDelivery(world.name, "s1", ["first"])).toEqual(["first"]);
 });
 
-test("two concurrent processes count the same session only once", async () => {
-  lesson("first");
+test("concurrent processes count the same session only once", async () => {
+  // One lesson made the critical section shorter than the release skew, and the
+  // test passed with no lock at all. Twenty lessons keep the sections overlapping.
+  const ids = Array.from({ length: 20 }, (_, i) => `l${String(i).padStart(2, "0")}`);
+  for (const id of ids) lesson(id);
   const module = new URL("../src/delivery.ts", import.meta.url).href;
-  const children = [0, 1].map((i) => Bun.spawn([process.execPath, "-e", `
+  const workers = [0, 1, 2, 3];
+  const children = workers.map((i) => Bun.spawn([process.execPath, "-e", `
     import { recordSessionDelivery } from ${JSON.stringify(module)};
     await Bun.write("ready-${i}", "ready");
-    while (!(await Bun.file("release").exists())) await Bun.sleep(5);
-    console.log(JSON.stringify(recordSessionDelivery("demo", "same", ["first"])));
+    while (!(await Bun.file("release").exists())) await Bun.sleep(1);
+    console.log(JSON.stringify(recordSessionDelivery("demo", "same", ${JSON.stringify(ids)})));
   `], { cwd: tmp, env: { HOME: tmp, SIL_STATE_DIR: tmp, SIL_DATA_DIR: tmp, SIL_CONFIG_DIR: tmp }, stdout: "pipe", stderr: "pipe" }));
   try {
-    const deadline = Date.now() + 3000;
-    while (Date.now() < deadline && ![0, 1].every((i) => existsSync(join(tmp, `ready-${i}`)))) await Bun.sleep(5);
-    expect([0, 1].every((i) => existsSync(join(tmp, `ready-${i}`)))).toBe(true);
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !workers.every((i) => existsSync(join(tmp, `ready-${i}`)))) await Bun.sleep(5);
+    expect(workers.every((i) => existsSync(join(tmp, `ready-${i}`)))).toBe(true);
     writeFileSync(join(tmp, "release"), "");
     const results = await Promise.all(children.map(async (child) => ({
       code: await child.exited,
@@ -150,12 +156,81 @@ test("two concurrent processes count the same session only once", async () => {
       error: await new Response(child.stderr).text(),
     })));
     for (const result of results) expect({ code: result.code, error: result.error }).toEqual({ code: 0, error: "" });
-    expect(results.map(({ output }) => JSON.parse(output)).flat()).toEqual(["first"]);
-    expect(listLessons(world.name)[0]?.deliveries).toBe(1);
+    expect(results.map(({ output }) => JSON.parse(output)).flat().sort()).toEqual(ids);
+    expect(listLessons(world.name).map(({ deliveries }) => deliveries)).toEqual(ids.map(() => 1));
   } finally {
     for (const child of children) if (child.exitCode === null) child.kill();
     await Promise.all(children.map((child) => child.exited));
   }
+});
+
+async function deadPid(): Promise<number> {
+  const child = Bun.spawn([process.execPath, "-e", "0"], { env: { HOME: tmp }, stdout: "ignore", stderr: "ignore" });
+  await child.exited;
+  return child.pid;
+}
+
+test("a lock left by a holder that died is reclaimed without waiting out the bound", async () => {
+  lesson("first");
+  const pid = await deadPid();
+  mkdirSync(join(tmp, "openclaw"), { recursive: true });
+  writeFileSync(deliveryLockFile(), String(pid));
+  const started = Date.now();
+  expect(openclaw.recordSessionDelivery(world.name, "s1", ["first"])).toEqual(["first"]);
+  expect(Date.now() - started).toBeLessThan(1000);
+  expect(listLessons(world.name)[0]?.deliveries).toBe(1);
+  expect(existsSync(deliveryLockFile())).toBe(false);
+});
+
+test("a lock left by an earlier process with this process's pid is reclaimed", () => {
+  lesson("first");
+  mkdirSync(join(tmp, "openclaw"), { recursive: true });
+  writeFileSync(deliveryLockFile(), `${process.pid} token-of-a-crashed-process`);
+  const started = Date.now();
+  expect(openclaw.recordSessionDelivery(world.name, "s1", ["first"])).toEqual(["first"]);
+  expect(Date.now() - started).toBeLessThan(1000);
+  expect(existsSync(deliveryLockFile())).toBe(false);
+});
+
+test("a live holder past the wait bound fails with the error the SQLite lock raised", async () => {
+  lesson("first");
+  const holder = Bun.spawn([process.execPath, "-e", "await Bun.sleep(30000)"], { env: { HOME: tmp }, stdout: "ignore", stderr: "ignore" });
+  try {
+    mkdirSync(join(tmp, "openclaw"), { recursive: true });
+    writeFileSync(deliveryLockFile(), String(holder.pid));
+    const started = Date.now();
+    let caught: unknown;
+    try {
+      openclaw.recordSessionDelivery(world.name, "s1", ["first"]);
+    } catch (err) {
+      caught = err;
+    }
+    const waited = Date.now() - started;
+    expect(caught).toBeInstanceOf(Error);
+    expect({ name: (caught as Error).name, message: (caught as Error).message, code: (caught as { code?: string }).code })
+      .toEqual({ name: "SQLiteError", message: "database is locked", code: "SQLITE_BUSY" });
+    expect(waited).toBeGreaterThanOrEqual(DELIVERY_LOCK_WAIT_MS);
+    expect(waited).toBeLessThan(DELIVERY_LOCK_WAIT_MS + 2000);
+    // The live holder keeps its lock and nothing was counted.
+    expect(readFileSync(deliveryLockFile(), "utf8")).toBe(String(holder.pid));
+    expect(listLessons(world.name)[0]?.deliveries).toBe(0);
+  } finally {
+    holder.kill();
+    await holder.exited;
+  }
+}, 15000);
+
+test("a leftover delivery-lock.sqlite from before the upgrade is ignored, even while locked", () => {
+  lesson("first");
+  mkdirSync(join(tmp, "openclaw"), { recursive: true });
+  const old = new Database(join(tmp, "openclaw", "delivery-lock.sqlite"));
+  try {
+    old.exec("BEGIN IMMEDIATE");
+    expect(openclaw.recordSessionDelivery(world.name, "s1", ["first"])).toEqual(["first"]);
+  } finally {
+    old.close();
+  }
+  expect(existsSync(join(tmp, "openclaw", "delivery-lock.sqlite"))).toBe(true);
 });
 
 test("five sessions archive a lesson instead of offering it again", () => {

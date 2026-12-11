@@ -40,8 +40,12 @@ function handleImport(file: string, text: string): string | null {
     const clause = m[1] ?? "";
     if (!isStatedb(file, m[2] ?? "")) continue;
     if (HANDLE.test(clause)) return `imports ${HANDLE.exec(clause)?.[0]} from ${m[2]}`;
+    // A bare star re-export hands openState to every importer of this file.
+    if (/^export$/.test(m[0].split(/\s/)[0] ?? "") && /^\*$/.test(clause.trim())) return `re-exports * from ${m[2]}`;
     const ns = /\*\s+as\s+([A-Za-z_$][\w$]*)/.exec(clause)?.[1];
-    if (ns !== undefined && new RegExp(`\\b${ns}\\s*\\.\\s*openState`).test(text)) return `uses ${ns}.openState from ${m[2]}`;
+    if (ns !== undefined && new RegExp(`\\b${ns}\\s*(?:\\.\\s*openState|\\[\\s*["'\`]openState)|\\{[^}]*\\bopenState\\b[^}]*\\}\\s*=\\s*${ns}\\b`).test(text)) {
+      return `uses ${ns}.openState from ${m[2]}`;
+    }
   }
   for (const m of text.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g)) {
     if (isStatedb(file, m[1] ?? "") && HANDLE.test(text)) return `dynamically imports ${m[1]} and names openState`;
@@ -57,6 +61,10 @@ describe("loop-state handle closure", () => {
     expect(handleImport(file, 'export { openState } from "@sil/statedb";\n')).toBe("imports openState from @sil/statedb");
     expect(handleImport(file, 'import { openStateReporting } from "../../statedb/src/open.ts";\n')).toBe("imports openStateReporting from ../../statedb/src/open.ts");
     expect(handleImport(file, 'import * as sdb from "@sil/statedb";\nsdb.openState();\n')).toBe("uses sdb.openState from @sil/statedb");
+    expect(handleImport(file, 'import * as sdb from "@sil/statedb";\nsdb["openState"]();\n')).toBe("uses sdb.openState from @sil/statedb");
+    expect(handleImport(file, 'import * as sdb from "@sil/statedb";\nconst { openState: o } = sdb;\n')).toBe("uses sdb.openState from @sil/statedb");
+    expect(handleImport(file, 'export * from "@sil/statedb";\n')).toBe("re-exports * from @sil/statedb");
+    expect(handleImport(file, 'import * as sdb from "@sil/statedb";\nsdb.appendRecord();\n')).toBeNull();
     expect(handleImport(file, 'const m = await import("@sil/statedb");\nm.openState();\n')).toBe("dynamically imports @sil/statedb and names openState");
   });
 

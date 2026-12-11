@@ -65,7 +65,8 @@ ORDER BY id`;
  * rows with no ts, and rows with ts before `cutoff` (ISO) that are not the
  * newest of their (world, ref). With `floors` non-empty (synced world to its
  * exported floor), a row of a synced world is kept unless its id is at or
- * below that floor. A read only; nothing is deleted. */
+ * below that floor. Deletes nothing; opening the handle may still create,
+ * migrate or import. */
 export function usageCompactionCandidates(cutoff: string, floors: ReadonlyMap<string, number>): number[] {
   const db = openState();
   return floors.size === 0
@@ -81,7 +82,8 @@ SELECT id, body FROM log_records WHERE stream = 'nudge_fires' AND id NOT IN (
 ORDER BY id`;
 
 /** Ids of nudge fires past the newest `keep`, ascending, minus those of a
- * world in `floors` whose id is above its exported floor. A read only. */
+ * world in `floors` whose id is above its exported floor. Deletes nothing;
+ * opening the handle may still create, migrate or import. */
 export function nudgeFireTrimCandidates(keep: number, floors: ReadonlyMap<string, number>): number[] {
   return exportedOrUnsynced(openState(), NUDGE_TRIM_CANDIDATES_SQL, [keep], floors);
 }

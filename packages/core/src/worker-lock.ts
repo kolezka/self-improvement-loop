@@ -91,13 +91,35 @@ function takeReclaimMutex(mutex: string): boolean {
   return createExclusive(mutex, String(process.pid));
 }
 
-/** Single-instance guard on `paths.workerLockFile()`. A lock file whose
- * recorded pid is no longer alive, missing, or empty is reclaimed. */
+// Distinguishes this process from an earlier one that had the same pid.
+const PROCESS_TOKEN = crypto.randomUUID();
+
+/** Single-instance guard on a pid lock file, `paths.workerLockFile()` unless
+ * another path is given. A lock file whose recorded pid is no longer alive,
+ * missing, or empty is reclaimed.
+ *
+ * `processToken` writes `<pid> <token>` instead of the bare pid, and a file
+ * with this process's pid but another token is then reclaimed: in a container
+ * a restarted process often gets the crashed one's pid. Off by default because
+ * the worker lock file is read as a bare pid elsewhere. */
 export class Lock {
   private readonly path: string;
+  private readonly content: string;
+  private readonly tokened: boolean;
 
-  constructor() {
-    this.path = paths.workerLockFile();
+  constructor(path: string = paths.workerLockFile(), opts: { processToken?: boolean } = {}) {
+    if (path.length === 0) throw new Error("lock path must not be empty");
+    this.path = path;
+    this.tokened = opts.processToken === true;
+    this.content = this.tokened ? `${process.pid} ${PROCESS_TOKEN}` : String(process.pid);
+  }
+
+  /** Whether the holder recorded in the lock file is a live process. */
+  private holderAlive(): boolean {
+    const pid = settledPid(this.path);
+    if (pid === null || !pidAlive(pid)) return false;
+    if (this.tokened && pid === process.pid) return fsx.readTextOr(this.path, "").trim() === this.content;
+    return true;
   }
 
   /** Take the lock, or throw LockHeld.
@@ -106,9 +128,8 @@ export class Lock {
    * and the reclaim path, so it is never decided by timing. */
   acquire(): void {
     fsx.ensureDir(dirname(this.path));
-    if (createExclusive(this.path, String(process.pid))) return;
-    const pid = settledPid(this.path);
-    if (pid !== null && pidAlive(pid)) throw new LockHeld(`worker lock held: ${this.path}`);
+    if (createExclusive(this.path, this.content)) return;
+    if (this.holderAlive()) throw new LockHeld(`worker lock held: ${this.path}`);
 
     // A crashed worker's file: no pid, an unparsable one, or a dead one.
     // Removing it is the one step that must never run twice at once, so the
@@ -122,8 +143,7 @@ export class Lock {
     try {
       // Re-read under the mutex: the holder may have changed since the check
       // above, and a live lock must never be unlinked.
-      const current = settledPid(this.path);
-      if (current !== null && pidAlive(current)) throw new LockHeld(`worker lock held: ${this.path}`);
+      if (this.holderAlive()) throw new LockHeld(`worker lock held: ${this.path}`);
       // A mutex old enough to look abandoned can be taken from under us. Check
       // it here so a stalled reclaimer cannot unlink the new holder's lock.
       if (readPid(mutex) !== process.pid) throw new LockHeld(`worker lock held: ${this.path}`);
@@ -134,7 +154,7 @@ export class Lock {
       }
       // A process on the fast path can create the lock in the moment between
       // the unlink and this create. It then owns it and this one does not.
-      if (!createExclusive(this.path, String(process.pid))) throw new LockHeld(`worker lock held: ${this.path}`);
+      if (!createExclusive(this.path, this.content)) throw new LockHeld(`worker lock held: ${this.path}`);
     } finally {
       // Only ours. Clearing a mutex another process now holds would let a third
       // one into the reclaim alongside it.

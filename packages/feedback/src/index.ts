@@ -20,8 +20,20 @@ import {
   type UsageEvent,
   type World,
 } from "@sil/core";
-import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { appendRecord, ensureImported, legacyWorlds, openState, readRecords, readSyncState, type Stream, STREAMS } from "@sil/statedb";
+import {
+  appendRecord,
+  deleteRecordIds,
+  ensureImported,
+  legacyWorlds,
+  nudgeFireTrimCandidates,
+  readRecords,
+  readSyncState,
+  type Stream,
+  STREAMS,
+  streamWorlds,
+  trimStream,
+  usageCompactionCandidates,
+} from "@sil/statedb";
 import {
   evidenceDirs,
   listReflectionHeads,
@@ -616,28 +628,7 @@ function propose(
 const COMPACT_SLACK_DAYS = 30;
 
 export { TRIM_BOUNDS } from "./trim-bounds.ts";
-
-/** Most rows one DELETE removes, so a hook waits on one chunk, never a whole pass. */
-export const TRIM_CHUNK_ROWS = 1000;
-
-/** Run a chunked DELETE until it deletes nothing, each run in its own
- * BEGIN IMMEDIATE. Returns the rows deleted. */
-function deleteInChunks(db: Database, sql: string, args: SQLQueryBindings[]): number {
-  const statement = db.query(sql);
-  let total = 0;
-  for (;;) {
-    db.run("BEGIN IMMEDIATE");
-    let deleted: number;
-    try {
-      deleted = statement.run(...args).changes;
-      db.run("COMMIT");
-    } finally {
-      if (db.inTransaction) db.run("ROLLBACK");
-    }
-    if (deleted === 0) return total;
-    total += deleted;
-  }
-}
+export { TRIM_CHUNK_ROWS } from "@sil/statedb";
 
 interface SyncFloors {
   /** Highest exported row id per synced world, 0 when none or unreadable. */
@@ -665,57 +656,8 @@ function syncFloors(worlds: readonly string[], stream: Stream): SyncFloors {
   return { floors, errors: Object.fromEntries(errors) };
 }
 
-/** The ids of the candidate rows `sql` returns (id, body) that are safe to
- * delete: every row except one of a synced world above its floor. Rows are
- * streamed and only ids kept; the read ends before any write transaction.
- * The world is read with JSON.parse, exactly as the exporter reads it, so a
- * duplicated `world` key resolves to the last one. */
-function exportedOrUnsynced(db: Database, sql: string, args: SQLQueryBindings[], floors: Map<string, number>): number[] {
-  const ids: number[] = [];
-  for (const row of db.query(sql).iterate(...args) as IterableIterator<{ id: number; body: string }>) {
-    const world = (JSON.parse(row.body) as Record<string, unknown>)["world"];
-    const floor = typeof world === "string" ? floors.get(world) : undefined;
-    if (floor === undefined || row.id <= floor) ids.push(row.id);
-  }
-  return ids;
-}
-
 const syncNote = (errors: Record<string, string>): string =>
   `kept every row of a world whose sync state cannot be read (${Object.values(errors).join("; ")})`;
-
-// Rows compaction deletes: hook_run rows, rows with no string ts, and rows
-// past the cutoff that are not the newest of their (world, ref) by ts (ties to
-// the higher id). Scorecards read that newest ts as last_used, so it stays
-// whatever its age. Bodies are selected only when a world syncs.
-const compactCandidatesSql = (columns: "id" | "id, body"): string => `
-SELECT ${columns} FROM log_records WHERE stream = 'usage_events' AND (
-  json_extract(body, '$.kind') = 'hook_run'
-  OR ts IS NULL
-  OR (ts < ?1 AND id NOT IN (
-    SELECT id FROM (
-      SELECT id, row_number() OVER (PARTITION BY world, json_extract(body, '$.ref') ORDER BY ts DESC, id DESC) AS rank
-      FROM log_records
-      WHERE stream = 'usage_events' AND ts IS NOT NULL AND json_extract(body, '$.kind') IS NOT 'hook_run'
-    ) WHERE rank = 1
-  ))
-)
-ORDER BY id`;
-
-/** Delete rows of `stream` by id, TRIM_CHUNK_ROWS per BEGIN IMMEDIATE. */
-function deleteIds(db: Database, stream: Stream, ids: number[]): number {
-  const statement = db.query("DELETE FROM log_records WHERE stream = ?2 AND id IN (SELECT value FROM json_each(?1))");
-  let total = 0;
-  for (let at = 0; at < ids.length; at += TRIM_CHUNK_ROWS) {
-    db.run("BEGIN IMMEDIATE");
-    try {
-      total += statement.run(JSON.stringify(ids.slice(at, at + TRIM_CHUNK_ROWS)), stream).changes;
-      db.run("COMMIT");
-    } finally {
-      if (db.inTransaction) db.run("ROLLBACK");
-    }
-  }
-  return total;
-}
 
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -744,17 +686,14 @@ export function compactUsageEvents(cfg: Config, now: Date = new Date()): number 
     const cutoff = new Date(now.getTime() - keepDays * 86_400_000).toISOString();
     const sync = syncFloors(cfg.worlds.filter(syncOn).map((w) => w.name), "usage_events");
     syncErrors = sync.errors;
-    const db = openState();
     // Chosen once, outside the write lock: recomputing the newest per ref in
     // every chunk held the lock for 36 ms a chunk at 60k rows and grew with
     // the table. A candidate stays one: other writers only add rows, so the
     // newest of its (world, ref) can only get newer. replaceStream --force
     // deletes and reinserts the rows under new AUTOINCREMENT ids, so a stale
     // candidate id can only miss a row, never hit a replacement.
-    const ids = sync.floors.size === 0
-      ? (db.query(compactCandidatesSql("id")).all(cutoff) as { id: number }[]).map((r) => r.id)
-      : exportedOrUnsynced(db, compactCandidatesSql("id, body"), [cutoff], sync.floors);
-    deleted = deleteIds(db, "usage_events", ids);
+    const ids = usageCompactionCandidates(cutoff, sync.floors);
+    deleted = deleteRecordIds("usage_events", ids);
   } catch (error) {
     const kept = Object.keys(syncErrors).length > 0 ? `; it also ${syncNote(syncErrors)}` : "";
     throw new StateWriteError(`${label} cannot be compacted (${reasonOf(error)})${kept}`);
@@ -772,25 +711,6 @@ export interface TrimResult {
   sync_state_errors: Record<string, string>;
 }
 
-// Rows past the newest `bound` of one stream (and one world), oldest first.
-const trimSql = (perWorld: boolean): string => {
-  const where = perWorld ? "stream = ?1 AND world = ?2" : "stream = ?1";
-  return `
-DELETE FROM log_records WHERE id IN (
-  SELECT id FROM log_records WHERE ${where} AND id NOT IN (
-    SELECT id FROM log_records WHERE ${where} ORDER BY id DESC LIMIT ?3
-  )
-  ORDER BY id LIMIT ${TRIM_CHUNK_ROWS}
-)`;
-};
-
-// Nudge fires past the newest `bound`, with their bodies, read outside any write transaction.
-const NUDGE_TRIM_CANDIDATES_SQL = `
-SELECT id, body FROM log_records WHERE stream = 'nudge_fires' AND id NOT IN (
-  SELECT id FROM log_records WHERE stream = 'nudge_fires' ORDER BY id DESC LIMIT ?1
-)
-ORDER BY id`;
-
 /** Keep each hook-written stream inside its TRIM_BOUNDS row count. Like any
  * store access (D4), each trim first imports a legacy or spill file waiting at
  * the old path, so its lines are trimmed with the rows. Nudge fires of a
@@ -807,12 +727,11 @@ export function trimStreams(syncedWorlds: readonly string[] = []): TrimResult {
   const trimOne = (stream: "hook_runs" | "nudge_fires" | "payload_samples", world: string | null): number => {
     try {
       ensureImported({ store: stream, world });
-      if (stream !== "nudge_fires" || syncedWorlds.length === 0) return deleteInChunks(openState(), trimSql(world !== null), [stream, world, trimBounds()[stream]]);
+      if (stream !== "nudge_fires" || syncedWorlds.length === 0) return trimStream(stream, world, trimBounds()[stream]);
       sync = syncFloors(syncedWorlds, stream);
       // Chosen in a read, then deleted by id in chunks: filtering every
       // protected row inside the write lock held it near a hook's busy timeout.
-      const db = openState();
-      return deleteIds(db, stream, exportedOrUnsynced(db, NUDGE_TRIM_CANDIDATES_SQL, [trimBounds()[stream]], sync.floors));
+      return deleteRecordIds(stream, nudgeFireTrimCandidates(trimBounds()[stream], sync.floors));
     } catch (error) {
       throw fail(`${STREAMS[stream].label(world)} cannot be trimmed (${reasonOf(error)})`);
     }
@@ -821,7 +740,7 @@ export function trimStreams(syncedWorlds: readonly string[] = []): TrimResult {
   let worlds: string[];
   try {
     // Worlds with rows, and worlds whose payload file still waits to be imported.
-    const withRows = (openState().query("SELECT DISTINCT world FROM log_records WHERE stream = 'payload_samples' AND world IS NOT NULL").all() as { world: string }[]).map((r) => r.world);
+    const withRows = streamWorlds("payload_samples");
     worlds = [...new Set([...withRows, ...legacyWorlds("payload_samples")])].sort();
   } catch (error) {
     throw fail(`the payload samples cannot be trimmed (${reasonOf(error)})`);

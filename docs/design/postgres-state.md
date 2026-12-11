@@ -602,6 +602,19 @@ Each step is one PR unless noted. Tests listed are the ones the step adds.
 - Next to a slow state call through the bridge in a `Bun.serve` process: an unrelated request and an
   open log stream, timed. That decides the `sil web` question in 2.2.
 - Pass: no hang, no lost reply, per call overhead under 1 ms. Fail: section 2.2 switches to async.
+- First spike run (2026-12-11), PostgreSQL 17 in a container. The gate is not decided yet.
+  - Linux arm64, Bun 1.4.4, source and bundle: all 16 cells pass. 10 000 calls, 0 mismatches, overhead
+    p50 0.023 ms. A dead, hung or terminated worker surfaces as a bridge timeout within 400 to 411 ms
+    and the next call respawns it. A server restart mid call gives an error, not a hang, and the next
+    call works once the worker reserves a fresh connection. `process.exit` with a call in flight exits
+    in about 1 ms with no leftover process.
+  - `Atomics.wait` on the main thread works, a worker starts while the main thread waits, and the
+    bundler keeps the worker as a separate `dist` entry found next to the bundle.
+  - Linux x64 (Bun 1.4.2 and 1.4.4): not measured. Under qemu user emulation Bun segfaults on a plain
+    Worker with no bridge code, so that instrument cannot tell a bridge fault from an emulator fault.
+    The x64 cells need a real x64 host or CI runner.
+  - Not run yet: the `Bun.serve` stall test, a server restart without re-reserving the connection, and
+    whether the server backend of an in-flight query is cleaned up after `process.exit`.
 
 **Phase 1. Move raw SQL out of `@sil/feedback`.** Compaction candidates, the nudge fire trim, the
 chunked delete, the per stream trim and the payload world list become statedb functions. (The id

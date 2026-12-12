@@ -286,6 +286,17 @@ describe("sil openclaw scan and enqueue from the SQLite store", () => {
     expect(byId["free"]!["status"]).toBe("queued");
   });
 
+  test("enqueue --ended exits 0 for a session the store no longer has, so the plugin logs nothing", async () => {
+    installOpenclaw();
+    storeFor("software-factory", ["s1"]);
+    expect(await run(["init"])).toBe(0);
+    out = [];
+    expect(await run(["openclaw", "enqueue", "--session", "gone", "--agent", "software-factory", "--ended", "--json"])).toBe(0);
+    const result = (JSON.parse(out.join("\n")) as Array<Record<string, unknown>>)[0]!;
+    expect(result["status"]).toBe("skipped");
+    expect(loadEntry("pending", "gone")).toBeNull();
+  });
+
   test("enqueue --agent reads the store and --ended marks the entry", async () => {
     installOpenclaw();
     storeFor("software-factory", ["s1"]);

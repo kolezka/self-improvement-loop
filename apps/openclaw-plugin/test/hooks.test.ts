@@ -24,9 +24,9 @@ beforeEach(() => {
   children = [];
   spawnSpy = spyOn(childProcess, "spawn").mockImplementation(((cmd: string, args: string[], opts: unknown) => {
     calls.push({ cmd, args, opts });
-    const child = Object.assign(new EventEmitter(), { unref() {} });
+    const child = Object.assign(new EventEmitter(), { unref() {}, stderr: Object.assign(new EventEmitter(), { setEncoding() {} }) });
     children.push(child);
-    return child as ChildProcess;
+    return child as unknown as ChildProcess;
   }) as typeof childProcess.spawn);
 });
 
@@ -71,7 +71,7 @@ test("reads rules verbatim and lessons in their own channel, counting only one d
   const second = hooks.get("before_prompt_build")?.(event, side);
   expect(first).toEqual({ appendSystemContext: RULES, prependContext: "- Check the first call.\n- Check the second call." });
   expect(second).toEqual(first);
-  expect(calls).toEqual([{ cmd: "/test/sil", args: ["openclaw", "delivered", "--world", "demo", "--session", "s1", "--lessons", "l1,l2"], opts: { detached: true, stdio: "ignore" } }]);
+  expect(calls).toEqual([{ cmd: "/test/sil", args: ["openclaw", "delivered", "--world", "demo", "--session", "s1", "--lessons", "l1,l2"], opts: { detached: true, stdio: ["ignore", "ignore", "pipe"] } }]);
 });
 
 test("reports each prompt-supplied rule revision once per session, separately from lesson delivery", () => {
@@ -111,6 +111,15 @@ test("a failed count is released so the next turn tries again", () => {
   hooks.get("before_prompt_build")?.({}, side);
   expect(calls.map(({ args }) => args.at(-1))).toEqual(["l1,l2", "l1,l2"]);
   expect(warnings).toEqual([expect.stringContaining("exit 1")]);
+});
+
+test("a failed sil call logs the first line of its stderr, without URL credentials", () => {
+  const { hooks, warnings } = fixture();
+  hooks.get("session_end")?.({ sessionId: "s1" }, side);
+  const child = children[0] as EventEmitter & { stderr: EventEmitter };
+  child.stderr.emit("data", "\nError: no store at postgres://sil:hunter2@db.internal:5432/oc\n    at enqueue (cli.js:1:1)\n");
+  child.emit("exit", 1, null);
+  expect(warnings).toEqual(["sil openclaw enqueue failed: exit 1: Error: no store at postgres://<redacted>@db.internal:5432/oc"]);
 });
 
 test("a missing delivery cache provides no context and logs only once", () => {

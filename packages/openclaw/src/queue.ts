@@ -64,6 +64,8 @@ const SESSION_LOCK_DIR = "lock.lockdir";
 
 export const SKIPPED_SESSION_LOCKED = "session locked by another writer, retried next scan";
 
+export const SKIPPED_NOT_IN_STORE = "not in the store at session_end (deleted by OpenClaw, or never persisted)";
+
 /** One session of a scan. A lock held past the wait (the worker or a hook
  * mid-write) skips only that session; the next scan picks it up. Any other
  * error still aborts the scan. */
@@ -376,7 +378,12 @@ export async function enqueueStoreSession(cfg: Config, agentId: string, sessionI
   }
   try {
     const window = await store.getWindow(sessionId);
-    if (window === null) throw new Error(`no OpenClaw session ${sessionId} in the ${agentId} store`);
+    if (window === null) {
+      // OpenClaw deletes subagent and cron-run sessions and then fires session_end, so
+      // the plugin's --ended call finds nothing; a manual enqueue of a wrong id still fails.
+      if (opts.ended === true) return { session_id: sessionId, status: "skipped", world: opts.world ?? "", reason: SKIPPED_NOT_IN_STORE };
+      throw new Error(`no OpenClaw session ${sessionId} in the ${agentId} store`);
+    }
     return await enqueueWindow(cfg, store, agentId, window, opts);
   } finally {
     await store.close();

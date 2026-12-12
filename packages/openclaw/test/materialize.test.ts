@@ -8,7 +8,7 @@ import { DirLockTimeout } from "@sil/nudges";
 import { loadEntry, writeEntry } from "@sil/store";
 import { evidencePack, isOpenclawRecord } from "@sil/transcript";
 import { materializedFile, materializeSession } from "../src/materialize.ts";
-import { enqueueStoreSession, scanStore } from "../src/queue.ts";
+import { enqueueStoreSession, scanStore, SKIPPED_NOT_IN_STORE } from "../src/queue.ts";
 import { agentStoreFile, openStore, TranscriptDecodeError, type StoreWindow } from "../src/store.ts";
 import { appendEvents, buildStore, sampleEvents, type FixtureSession } from "./fixtures/store.ts";
 
@@ -176,6 +176,21 @@ describe("enqueue store sessions", () => {
     expect(result.reason).toContain("no transcript events");
     expect(loadEntry("done", "s1")).toBeNull();
     expect(loadEntry("pending", "s1")).toBeNull();
+  });
+
+  test("an ended session the store no longer has is skipped without a queue write", async () => {
+    // OpenClaw deletes subagent and cron-run sessions, then fires session_end.
+    store(AGENT, [session("other")]);
+    const result = await enqueueStoreSession(cfg(), AGENT, "gone", { ended: true, env: env() });
+    expect(result).toMatchObject({ session_id: "gone", status: "skipped", reason: SKIPPED_NOT_IN_STORE });
+    expect(loadEntry("pending", "gone")).toBeNull();
+    expect(loadEntry("done", "gone")).toBeNull();
+    expect(loadEntry("failed", "gone")).toBeNull();
+  });
+
+  test("a session missing from the store without --ended is still an error", async () => {
+    store(AGENT, [session("other")]);
+    await expect(enqueueStoreSession(cfg(), AGENT, "gone", { env: env() })).rejects.toThrow(/no OpenClaw session gone/);
   });
 
   test("an undecodable session lands in failed with the session id and seq", async () => {

@@ -570,8 +570,13 @@ applies as measured.
   wraps the CLI for plugin calls has to load the same file in its wrapper.
 - Not in `config.yaml`: the console can rewrite that file, and operators keep it in version control.
 - TLS: verify the server certificate, with a CA file when the server uses a private CA
-  (`SIL_STATE_PG_CA_FILE`, proposed). The state login can write, so it gets no "skip verification"
-  switch like the session reader's [V pgstore.ts:31-32].
+  (`SIL_STATE_PG_CA_FILE`). The original rule gave the state login, which can write, no "skip
+  verification" switch like the session reader's [V pgstore.ts:31-32]. Reversed 2026-12-13 by operator
+  decision, because the first target will not get its database's CA: `SIL_STATE_PG_TLS_INSECURE=1`
+  (exactly `1`) encrypts without verifying (#158). Accepted risk: a man in the middle can read and change
+  loop state and capture the password of a login that can write. Set together with a CA file it is a
+  config error; it beats the DSN's `sslmode`; a unix socket keeps TLS off; `sil state status` and the
+  migrate-backend report say `tls: unverified`.
 - How the secret reaches the host file is the operator's process and is [U] for the first target.
 
 ### 4.4 What a deployment has to change
@@ -736,7 +741,12 @@ the values taken before, and update the operations notes.
    checksummed second copy goes to the operator's machine; both are kept 30 days.
 6. Decided 2026-12-13: sil must not read OpenClaw's anchor file. The schema name comes from config
    (Phase 7).
-7. Decided 2026-12-13: nothing outside sil reads the `sil` schema; it stays private.
+7. Decided 2026-12-13: nothing outside sil reads the `sil` schema; it stays private. Revised the same
+   day: an OpenClaw plugin may read skill uses from it, read-only. The contract it relies on is PG schema
+   version 1: `meta` keys `backend_state` (read rows only when `ready`) and `schema_version`, and
+   `log_records` columns `stream`, `ts`, `world`, `ref`, `kind`, with skill uses as
+   `stream = 'usage_events' AND kind = 'skill'` and `ref = 'skill:<name>'`. Changing any of these needs a
+   new schema version, and the reader refuses a version it does not know.
 8. Decided 2026-12-13: "last wins" for a duplicated `ref` or `kind` is a declared change on both
    backends (3.2 item 3).
 9. Decided 2026-12-13: `sil web` must not stall on a state call (2.2). No capped stall. Built as an op

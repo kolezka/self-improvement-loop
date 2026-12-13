@@ -108,4 +108,4 @@ export function migrateLegacy(): ImportAllResult & { resumed: string | null } {
   return stateBackend().migrateLegacy();
 }
 
-export { checkStateBackend, closeState } from "./select.ts";
+export { checkStateBackend, closeState, configuredBackendKind, setStateBackendGuard, withStatePin } from "./select.ts";

@@ -4,7 +4,8 @@
 import { networkInterfaces } from "node:os";
 import { guard, isPrivateAddress } from "./guard.ts";
 import { handleLogStream, type LogStreamOptions } from "./log-stream.ts";
-import { buildRoutes, handleOp, handleOps } from "./routes.ts";
+import { dispatchOp } from "./op-thread.ts";
+import { buildRoutes, handleOps } from "./routes.ts";
 import { serveStatic } from "./static.ts";
 import { loadOrCreateToken } from "./token.ts";
 import { paths } from "@sil/core";
@@ -61,7 +62,7 @@ export function createServer(opts: CreateServerOptions): Bun.Server<undefined> {
             headers: { "content-type": "application/json" },
           });
         }
-        return handleOp(request, route, url);
+        return dispatchOp(request, route, url);
       }
 
       // web console: live logs and revise

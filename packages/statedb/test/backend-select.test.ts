@@ -123,7 +123,7 @@ describe("state.backend selection", () => {
   test("postgres with a DSN selects the postgres backend without connecting", () => {
     writeConfig(POSTGRES);
     process.env[DSN_ENV] = DSN;
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     expect(postgresBackend.bridgeForTest()).toBeNull();
   });
 
@@ -165,7 +165,7 @@ describe("state.backend selection", () => {
     }
     closeState();
     process.env[DSN_ENV] = "postgresql://sil_state:hunter2@db.example:5432/sil";
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
 
@@ -190,7 +190,7 @@ describe("state.backend selection", () => {
     for (const dsn of ["postgres://sil_state:hunter2@db.example:5432/sil", "postgres:///sil?path=/run/postgresql/.s.PGSQL.5432", "postgresql:///sil?host=/run/postgresql"]) {
       closeState();
       process.env[DSN_ENV] = dsn;
-      expect([dsn, stateBackend() === postgresBackend]).toEqual([dsn, true]);
+      expect([dsn, stateBackend() === postgresBackend.currentForTest]).toEqual([dsn, true]);
     }
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
@@ -212,7 +212,7 @@ describe("state.backend selection", () => {
     for (const [dsn, tls, socketPath] of cases) {
       closeState();
       process.env[DSN_ENV] = dsn;
-      expect(stateBackend()).toBe(postgresBackend);
+      expect(stateBackend()).toBe(postgresBackend.currentForTest!);
       expect([dsn, postgresBackend.driverOptionsForTest()]).toEqual([dsn, { tls, socketPath }]);
     }
   });
@@ -230,7 +230,7 @@ describe("state.backend selection", () => {
     // The same mode over TCP stays a verified TLS connection.
     closeState();
     process.env[DSN_ENV] = `postgres://sil_state:hunter2@db.example:5432/sil?sslmode=${mode}`;
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     expect(postgresBackend.driverOptionsForTest()).toEqual({ tls: { rejectUnauthorized: true }, socketPath: null });
   });
 
@@ -250,7 +250,7 @@ describe("state.backend selection", () => {
     expect(stateBackend()).toBe(sqliteBackend);
     writeConfig(POSTGRES);
     process.env[DSN_ENV] = REFUSED_DSN;
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     expect(caught(() => appendRecord("critic", { a: 2 }))).toBeInstanceOf(StateWriteError);
     expect(caught(() => readRecords("critic", "strict"))).toBeInstanceOf(StateReadError);
     // Back to sqlite: the rows written before are still there.
@@ -279,5 +279,49 @@ describe("state.backend selection", () => {
     writeConfig("state: [unclosed\n");
     expect(caught(() => readRecords("critic", "tolerant"))).toBeInstanceOf(ConfigError);
     expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+});
+
+describe("setStateBackendGuard", () => {
+  afterEach(() => statedb.setStateBackendGuard(null));
+
+  test("sees the kind on the first call and on every cached call, and its refusal is what the caller gets", () => {
+    writeConfig("state:\n  backend: sqlite\n");
+    const seen: string[] = [];
+    statedb.setStateBackendGuard((kind) => void seen.push(kind));
+    readRecords("usage_events", "tolerant", "default");
+    readRecords("usage_events", "tolerant", "default");
+    expect(seen).toEqual(["sqlite", "sqlite"]);
+
+    process.env[DSN_ENV] = REFUSED_DSN;
+    writeConfig(`state:\n  backend: postgres\n  dsn_env: ${DSN_ENV}\n`);
+    const refusal = new ConfigError("refused by the guard");
+    statedb.setStateBackendGuard((kind) => {
+      if (kind === "postgres") throw refusal;
+    });
+    // The refusal, not a connect error: the guard runs before the backend is used.
+    expect(caught(() => readRecords("usage_events", "tolerant", "default"))).toBe(refusal);
+  });
+});
+
+describe("withStatePin", () => {
+  test("keeps the backend it started with across a config.yaml switch; the switch applies to the next run", () => {
+    writeConfig("state:\n  backend: sqlite\n");
+    process.env[DSN_ENV] = REFUSED_DSN;
+    const inside = statedb.withStatePin(() => {
+      appendRecord("usage_events", { ts: "t1", session_id: "s" }, "default");
+      writeConfig(`state:\n  backend: postgres\n  dsn_env: ${DSN_ENV}\n`);
+      return readRecords("usage_events", "tolerant", "default").records.length;
+    });
+    expect(inside).toBe(1);
+    // Outside the pin the switch is live: postgres, which refuses to connect here.
+    expect(caught(() => appendRecord("usage_events", { ts: "t2", session_id: "s" }, "default"))).toBeInstanceOf(StateWriteError);
+  });
+
+  test("a config.yaml that cannot be read at the start is reported by the first state call, not by the pin", () => {
+    writeConfig("state: [not, a, mapping\n");
+    const ran = statedb.withStatePin(() => ({ ok: true, error: caught(() => readRecords("usage_events", "tolerant", "default")) }));
+    expect(ran.ok).toBe(true);
+    expect(ran.error).toBeInstanceOf(ConfigError);
   });
 });

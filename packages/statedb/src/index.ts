@@ -6,6 +6,7 @@ export {
   appendRecord,
   checkStateBackend,
   closeState,
+  configuredBackendKind,
   countQuarantined,
   deleteRecordIds,
   dropQuarantine,
@@ -24,11 +25,13 @@ export {
   replaceAliases,
   replaceStream,
   saveDoc,
+  setStateBackendGuard,
   stateStatus,
   streamWorlds,
   trimStream,
   updateReflectionIndex,
   usageCompactionCandidates,
+  withStatePin,
 } from "./api.ts";
 export type { Capability, StateBackend } from "./backend.ts";
 export type { DocMode } from "./docs.ts";

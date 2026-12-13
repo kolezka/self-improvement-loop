@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import ts from "typescript";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const STATEDB = join(ROOT, "packages", "statedb");
@@ -39,7 +40,15 @@ const isTestingEntry = (file: string, specifier: string): boolean =>
   /^@sil\/statedb\/testing$/.test(specifier) ||
   (specifier.startsWith(".") && resolve(dirname(file), specifier).replace(/\.ts$/, "") === join(STATEDB, "src", "testing"));
 
-const withoutComments = (text: string): string => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+/** Whether code (not a comment) names openState, as an identifier or a
+ * string. The TypeScript scanner tells comments from strings. */
+function codeNamesHandle(text: string): boolean {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
+  for (let kind = scanner.scan(); kind !== ts.SyntaxKind.EndOfFileToken; kind = scanner.scan()) {
+    if (HANDLE.test(scanner.getTokenValue() ?? scanner.getTokenText())) return true;
+  }
+  return false;
+}
 
 /** Why `text` (the content of `file`) takes the raw handle from statedb, or null. */
 function handleImport(file: string, text: string): string | null {
@@ -55,7 +64,7 @@ function handleImport(file: string, text: string): string | null {
       return `uses ${ns}.openState from ${m[2]}`;
     }
     // The namespace can be passed on under another name before use.
-    if (ns !== undefined && HANDLE.test(withoutComments(text))) return `uses a namespace of ${m[2]} and names openState`;
+    if (ns !== undefined && codeNamesHandle(text)) return `uses a namespace of ${m[2]} and names openState`;
   }
   for (const m of text.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)) {
     if (isTestingEntry(file, m[1] ?? "")) return `requires the test-only entry ${m[1]}`;
@@ -99,6 +108,9 @@ describe("loop-state handle closure", () => {
     expect(handleImport(file, 'const o = require("@sil/statedb").openState;\n')).toBe("requires @sil/statedb and names openState");
     expect(handleImport(file, 'const { appendRecord } = require("@sil/statedb");\n')).toBeNull();
     expect(handleImport(file, 'import * as sdb from "@sil/statedb";\n// openState() is statedb-only\nsdb.appendRecord();\n')).toBeNull();
+    expect(handleImport(file, 'import * as sdb from "@sil/statedb";\nconst m = sdb; const u = "a//b"; m.openState();\n')).toBe(
+      "uses a namespace of @sil/statedb and names openState",
+    );
     expect(handleImport(file, 'import * as sdb from "../../statedb/src/open.ts";\nconst m = sdb;\nm.openState();\n')).toBe(
       "uses a namespace of ../../statedb/src/open.ts and names openState",
     );

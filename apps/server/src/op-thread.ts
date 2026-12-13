@@ -38,13 +38,16 @@ interface Pending {
   reject: (error: Error) => void;
 }
 
-class OpThread {
+/** Exported for tests, which point it at a worker that fails. */
+export class OpThread {
   private worker: Worker | null = null;
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
 
+  constructor(private readonly url: URL = opWorkerUrl()) {}
+
   private spawn(): Worker {
-    const worker = new Worker(opWorkerUrl().href);
+    const worker = new Worker(this.url.href);
     worker.addEventListener("message", (event: MessageEvent<OpReply>) => {
       const reply = event.data;
       const waiting = this.pending.get(reply.id);

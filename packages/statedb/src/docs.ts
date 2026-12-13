@@ -85,14 +85,18 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 /** The `world` key of a docs row: '' for a global document. */
 const rowWorld = (ref: StoreRef): string => ref.world ?? "";
 
+/** What readDoc reads, on `db` inside the caller's transaction: the parsed
+ * body of the document's row, or null when it has none. */
+export function readDocOn(db: Database, ref: StoreRef): { body: unknown } | null {
+  const row = db.query("SELECT body FROM docs WHERE name = ? AND world = ?").get(ref.store, rowWorld(ref)) as { body: string } | null;
+  return row ? { body: JSON.parse(row.body) as unknown } : null;
+}
+
 /** One document, or null when it has no row (or on any failure in tolerant mode).
  * A row whose body is not a JSON object is malformed, never the same as no row. */
 export function readDoc(name: DocName, world: string | null, mode: DocMode): Record<string, unknown> | null {
   const ref = storeRef(name, world);
-  const found = readStore<{ body: unknown } | null>(ref, mode, null, (db) => {
-    const row = db.query("SELECT body FROM docs WHERE name = ? AND world = ?").get(name, rowWorld(ref)) as { body: string } | null;
-    return row ? { body: JSON.parse(row.body) as unknown } : null;
-  });
+  const found = readStore<{ body: unknown } | null>(ref, mode, null, (db) => readDocOn(db, ref));
   if (found === null) return null;
   if (isRecord(found.body)) return found.body;
   const label = labelOf(ref);

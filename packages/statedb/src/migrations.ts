@@ -123,3 +123,23 @@ export const MIGRATIONS: readonly Migration[] = [
 ];
 
 export const SCHEMA_VERSION = 5;
+
+/** meta key sil state migrate-backend writes into a SQLite file whose rows
+ * now live in postgres (design 3.5). A file that carries it is never opened
+ * for writing again. */
+export const MIGRATED_KEY = "migrated_to_postgres_at";
+
+/** When `db` was migrated to postgres, or null. A file without a meta table
+ * (new, or schema 0) was not. */
+export function migratedAt(db: Database): string | null {
+  const table = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get();
+  if (table === null) return null;
+  const row = db.query("SELECT value FROM meta WHERE key = ?").get(MIGRATED_KEY) as { value: string } | null;
+  return row?.value ?? null;
+}
+
+/** The refusal for a file migrate-backend sealed: explicit, never an empty read. */
+export const migratedError = (at: string): StateWriteError =>
+  new StateWriteError(
+    `loop state: this SQLite file was migrated to postgres at ${at} and is read-only; state.backend in config.yaml must be postgres (sil state migrate-backend --to sqlite copies it back)`,
+  );

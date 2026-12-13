@@ -51,6 +51,16 @@ function rollbackAfter(db: Database, primary: unknown): unknown {
 const reasonWithRollback = (error: unknown): string =>
   error instanceof RollbackFailed ? `${reasonOf(error.primary)}; rollback failed: ${reasonOf(error.secondary)}` : reasonOf(error);
 
+/** What readReflectionIndex reads, on `db` inside the caller's transaction. `key` is NFC. */
+export const readReflectionIndexOn = (db: Database, key: string): ReflectionIndexRow[] =>
+  db
+    .query(
+      `SELECT path, dir_world AS dirWorld, id, world, pattern, session_id AS sessionId, created, created_at AS createdAt,
+         head, size, mtime_ms AS mtimeMs, ino, indexed_at AS indexedAt
+       FROM reflection_index WHERE dir_world = ? ORDER BY path`,
+    )
+    .all(key) as ReflectionIndexRow[];
+
 /** Every row of the world, ordered by path, from one read snapshot. Throws StateReadError on any failure. */
 export function readReflectionIndex(dirWorld: string): ReflectionIndexRow[] {
   const key = worldKey(dirWorld);
@@ -58,13 +68,7 @@ export function readReflectionIndex(dirWorld: string): ReflectionIndexRow[] {
     const db = openState();
     db.run("BEGIN");
     try {
-      const rows = db
-        .query(
-          `SELECT path, dir_world AS dirWorld, id, world, pattern, session_id AS sessionId, created, created_at AS createdAt,
-             head, size, mtime_ms AS mtimeMs, ino, indexed_at AS indexedAt
-           FROM reflection_index WHERE dir_world = ? ORDER BY path`,
-        )
-        .all(key) as ReflectionIndexRow[];
+      const rows = readReflectionIndexOn(db, key);
       db.run("COMMIT");
       return rows;
     } catch (error) {

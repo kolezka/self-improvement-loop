@@ -15,7 +15,7 @@ import { coerceStateBackend } from "@sil/core/hook-snapshot";
 import * as paths from "@sil/core/paths";
 import { hookIo } from "./hook-io.ts";
 import { insertLogRow, StoredRecord } from "./log-row.ts";
-import { SCHEMA_VERSION } from "./migrations.ts";
+import { migratedAt, SCHEMA_VERSION } from "./migrations.ts";
 import { isSealedSegment, openSpillPath, SPILL_MAX_SEGMENTS, SPILL_SEAL_BYTES, spillDir } from "./spill.ts";
 import { type Stream, STREAMS } from "./stream-table.ts";
 
@@ -64,6 +64,7 @@ const readPragma = (db: Database, name: string): unknown => Object.values(db.que
 function notReady(db: Database, path: string): string | null {
   const version = Number(readPragma(db, "user_version"));
   if (version !== SCHEMA_VERSION) return `schema ${version}, this build knows ${SCHEMA_VERSION}`;
+  if (migratedAt(db) !== null) return "the file was migrated to postgres";
   const row = db.query("SELECT value FROM meta WHERE key = 'fs_dev'").get() as { value: string } | null;
   if (row?.value !== String(hookIo().stat(dirname(path)).dev)) return "device changed since probe";
   return null;

@@ -75,7 +75,10 @@ export function deriveColumns(stored: StoredRecord, fallbackWorld: string | null
 const INSERT_SQL =
   "INSERT INTO log_records (stream, ts, world, body, recorded_at, import_id, ref, kind, cols) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)";
 
-/** The only INSERT into SQLite's log_records: every writer (append, replace,
+const INSERT_WITH_ID_SQL =
+  "INSERT INTO log_records (id, stream, ts, world, body, recorded_at, import_id, ref, kind, cols) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)";
+
+/** The INSERT into SQLite's log_records (insertLogRowWithId aside): every writer (append, replace,
  * hook batch, legacy and spill import) passes through here. Returns the rows
  * the database stored: 0 when a trigger skipped it. */
 export function insertLogRow(
@@ -89,6 +92,22 @@ export function insertLogRow(
 ): number {
   const d = deriveColumns(stored, fallbackWorld, pinWorld);
   return db.query(INSERT_SQL).run(stream, d.ts, d.world, stored.body, recordedAt, importId, d.ref, d.kind).changes;
+}
+
+/** insertLogRow with an explicit id, for migrate-backend's copy back from
+ * postgres: ts, ref and kind come from the body as on every insert; the row
+ * keeps the world it had. Same marker, so the row counts as derived. */
+export function insertLogRowWithId(
+  db: Database,
+  id: bigint,
+  stream: string,
+  stored: StoredRecord,
+  recordedAt: string,
+  importId: bigint | null,
+  world: string | null,
+): number {
+  const d = deriveColumns(stored, world, true);
+  return db.query(INSERT_WITH_ID_SQL).run(id, stream, d.ts, d.world, stored.body, recordedAt, importId, d.ref, d.kind).changes;
 }
 
 /** Whether any row (of `stream`, when given) still waits for its columns. Uses the partial index. */

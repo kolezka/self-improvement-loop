@@ -1004,15 +1004,14 @@ The other tables are
 and, once the file has been moved aside, its backup path) and `meta`. Do not
 write to the file by hand.
 
-### The postgres backend (not usable yet)
+### The postgres backend
 
 `state.backend: postgres` selects a PostgreSQL database instead of the file:
 the DSN comes from the variable `state.dsn_env` names (default
 `SIL_STATE_DATABASE_DSN`), the tables live in schema `state.schema` (default
 `sil`), and `SIL_STATE_PG_CA_FILE` names a CA file when the server uses a
 private CA. Every handle refuses to work until `meta.backend_state` is
-`ready`, which only the coming `sil state migrate-backend` writes, so no host
-can switch over yet.
+`ready`, which only `sil state migrate-backend` writes.
 
 On this backend legacy and spill files import exactly as on SQLite, and
 `sil state status`, `quarantine`, `export` and `migrate` work the same way.
@@ -1022,6 +1021,53 @@ the next sil command imports it. `sil openclaw usage` and `rule-delivered`
 also spill and exit 0 when the database cannot be reached before the insert
 is sent; when the connection drops after it was sent they exit nonzero, since
 the row may already be in.
+
+### Moving state between SQLite and postgres
+
+```
+sil state migrate-backend --to postgres [--dry-run] [--json]
+sil state migrate-backend --to sqlite   [--dry-run] [--json]
+sil state migrate-backend --to <same> --resume
+```
+
+Stop sil web, the worker and the review timers first. The command refuses
+while another process holds the worker lock, while an export has suspended
+imports, or (towards sqlite) while any other `sil-state` session is connected
+to the database. `--dry-run` reads both sides, copies inside a transaction it
+rolls back and runs parity. It changes no state and writes only the parity report.
+
+Towards postgres it holds `BEGIN IMMEDIATE` on the SQLite file for the whole
+run, so any other writer gets busy and fails loudly. Then it:
+
+1. marks the postgres schema `backfilling`;
+2. copies every table with its ids;
+3. sets the sequences;
+4. runs parity, comparing row counts, a sha256 per table and the real readers
+   on both sides;
+5. writes `state.backend: postgres` to `config.yaml` and the hook snapshot;
+6. marks the schema `ready`.
+
+It then seals the SQLite file. Triggers refuse every write, even through a
+handle opened before the run. The file is renamed to
+`loop-state.sqlite.migrated-<stamp>` with mode 0400, and an empty guard
+directory takes its old name, so nothing recreates a fresh database there.
+Any build that opens a sealed file for writing stops with an explicit error.
+Hooks spill instead.
+
+Towards sqlite it marks the schema `draining` first, which stops postgres
+writers, then copies back, runs parity and switches `config.yaml` to sqlite.
+The guard directory left by the forward run is replaced; any other directory
+or an existing file at that path makes it refuse.
+
+Each step is recorded in `<state>/migrate-backend.journal.json` (mode 0600).
+After a crash, rerun the command with `--resume`. Until the final switch,
+the source stays authoritative: towards postgres the SQLite file stays
+writable and postgres is not `ready`; towards sqlite postgres goes back to
+`ready`. The parity report (`<state>/migrate-backend-report-<stamp>.json`)
+holds counts and digests, never rows or the DSN. Every process needs the DSN
+variable in its environment after the switch. Keep the sealed file until the
+cutover is confirmed, and copy it to a second machine: one file on one host is
+not a backup.
 
 ### Testing the postgres backend
 

@@ -53,7 +53,7 @@ export interface PgTuning {
 
 const DEFAULT_TUNING: PgTuning = { idleReleaseMs: 60_000, callMs: 45_000, startupMs: 5_000, closeMs: 2_000, connectTimeoutS: 10 };
 
-interface Settings {
+export interface PgSettings {
   dsn: string;
   dsnEnv: string;
   schema: string;
@@ -130,8 +130,55 @@ const EMPTY = (): ReadResult => ({ records: [], quarantined: 0 });
 const logKey = (ref: StoreRef): string => (ref.world === null ? ref.store : `${ref.store}\0${ref.world}`);
 const docLogKey = (ref: StoreRef): string => `${ref.store}\0${ref.world ?? ""}`;
 
+/** What a connection to the configured database needs: the URL Bun.SQL gets,
+ * the TLS option, the unix socket and the checked schema. Throws ConfigError
+ * for a DSN that is not a postgres URL, a missing host, a schema that is not
+ * an identifier, an unreadable CA file, or an sslmode a socket cannot keep. */
+export function pgConnection(choice: { dsn: string; dsnEnv: string; schema: string }, env: NodeJS.ProcessEnv = process.env): PgSettings & { url: string } {
+  let schema: string;
+  try {
+    schema = checkSchemaName(choice.schema);
+  } catch (error) {
+    throw new ConfigError((error as Error).message);
+  }
+  let url: URL | null = null;
+  try {
+    url = new URL(choice.dsn);
+  } catch {
+    url = null;
+  }
+  if (url === null || !POSTGRES_SCHEMES.has(url.protocol)) throw new ConfigError(`${choice.dsnEnv} is not a postgres:// or postgresql:// URL`);
+  // Bun.SQL quietly fills a missing host with localhost:5432, which may be
+  // some other server. Only a host or an explicit unix socket passes.
+  const socketPath = socketOf(url);
+  if (url.hostname === "" && socketPath === null) {
+    throw new ConfigError(`${choice.dsnEnv} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`);
+  }
+  const verified = tlsOption(choice.dsn, {
+    dsnName: choice.dsnEnv,
+    insecure: false,
+    caFile: Object.hasOwn(env, STATE_PG_CA_FILE_ENV) ? env[STATE_PG_CA_FILE_ENV] : undefined,
+    caFileName: STATE_PG_CA_FILE_ENV,
+    fail: (message) => new ConfigError(message),
+  });
+  // libpq never uses TLS over a unix socket, and a server there refuses the
+  // SSL request; TCP verifies by default. A mode that demands TLS cannot be
+  // kept over a socket (Bun 1.4.4 connects without it, 1.4.2 refuses), so it
+  // is refused here rather than quietly dropped.
+  const sslmode = url.searchParams.get("sslmode");
+  if (socketPath !== null && sslmode !== null && SOCKET_REFUSED_SSLMODES.has(sslmode)) {
+    throw new ConfigError(`sslmode=${sslmode} cannot be enforced over a unix socket`);
+  }
+  const tls = socketPath !== null ? false : verified;
+  return { dsn: choice.dsn, dsnEnv: choice.dsnEnv, schema, tls, socketPath, url: connectUrl(choice.dsn, socketPath) };
+}
+
 export class PostgresBackend implements StateBackend {
-  private settings: Settings | null = null;
+  private settings: PgSettings | null = null;
+  /** The backend_state this instance works in; only migrate-backend's verifier changes it. */
+  private acceptState: string | null = null;
+  /** No legacy or spill import before an operation: the verifier only reads. */
+  private noImport = false;
   private bridge: PgBridge | null = null;
   private tuning: PgTuning = { ...DEFAULT_TUNING };
   /** Pinned runs (withStatePin) using this instance right now. */
@@ -144,46 +191,23 @@ export class PostgresBackend implements StateBackend {
    * that is not a URL, a schema that is not an identifier, or an unreadable
    * CA file. */
   configure(choice: { dsn: string; dsnEnv: string; schema: string }, env: NodeJS.ProcessEnv = process.env): void {
-    let schema: string;
-    try {
-      schema = checkSchemaName(choice.schema);
-    } catch (error) {
-      throw new ConfigError((error as Error).message);
-    }
-    let url: URL | null = null;
-    try {
-      url = new URL(choice.dsn);
-    } catch {
-      url = null;
-    }
-    if (url === null || !POSTGRES_SCHEMES.has(url.protocol)) throw new ConfigError(`${choice.dsnEnv} is not a postgres:// or postgresql:// URL`);
-    // Bun.SQL quietly fills a missing host with localhost:5432, which may be
-    // some other server. Only a host or an explicit unix socket passes.
-    const socketPath = socketOf(url);
-    if (url.hostname === "" && socketPath === null) {
-      throw new ConfigError(`${choice.dsnEnv} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`);
-    }
-    const verified = tlsOption(choice.dsn, {
-      dsnName: choice.dsnEnv,
-      insecure: false,
-      caFile: Object.hasOwn(env, STATE_PG_CA_FILE_ENV) ? env[STATE_PG_CA_FILE_ENV] : undefined,
-      caFileName: STATE_PG_CA_FILE_ENV,
-      fail: (message) => new ConfigError(message),
-    });
-    // libpq never uses TLS over a unix socket, and a server there refuses the
-    // SSL request; TCP verifies by default. A mode that demands TLS cannot be
-    // kept over a socket (Bun 1.4.4 connects without it, 1.4.2 refuses), so it
-    // is refused here rather than quietly dropped.
-    const sslmode = url.searchParams.get("sslmode");
-    if (socketPath !== null && sslmode !== null && SOCKET_REFUSED_SSLMODES.has(sslmode)) {
-      throw new ConfigError(`sslmode=${sslmode} cannot be enforced over a unix socket`);
-    }
-    const tls = socketPath !== null ? false : verified;
-    const next: Settings = { dsn: choice.dsn, dsnEnv: choice.dsnEnv, schema, tls, socketPath };
+    const { url: _url, ...next } = pgConnection(choice, env);
     // An instance never changes what it points at: a pinned run may hold it.
     // PostgresBackends makes a new instance for new settings instead.
     if (this.settings !== null && settingsKey(this.settings) !== settingsKey(next)) throw new Error("a configured PostgresBackend cannot be pointed elsewhere");
     this.settings = next;
+  }
+
+  /** A read-only instance for migrate-backend's parity check: it works on a
+   * schema in `acceptState` (backfilling or draining) instead of ready, and
+   * never imports a legacy or spill file, so reading cannot change what it
+   * verifies. Never selected by config.yaml. */
+  static forVerify(choice: { dsn: string; dsnEnv: string; schema: string }, acceptState: string, env: NodeJS.ProcessEnv = process.env): PostgresBackend {
+    const backend = new PostgresBackend();
+    backend.configure(choice, env);
+    backend.acceptState = acceptState;
+    backend.noImport = true;
+    return backend;
   }
 
   /** Identity of what this instance connects to. */
@@ -239,7 +263,7 @@ export class PostgresBackend implements StateBackend {
     bridge?.close();
   }
 
-  private get s(): Settings {
+  private get s(): PgSettings {
     if (this.settings === null) throw new ConfigError("the postgres backend was used before config.yaml selected it");
     return this.settings;
   }
@@ -256,7 +280,16 @@ export class PostgresBackend implements StateBackend {
   private runIn(steps: Step[], tx: boolean, session: string | null, hold: boolean): { results: StepResult[]; session: string | null } {
     const s = this.s;
     this.bridge ??= new PgBridge(
-      { url: connectUrl(s.dsn, s.socketPath), dsn: s.dsn, tls: s.tls, socketPath: s.socketPath, schema: s.schema, idleReleaseMs: this.tuning.idleReleaseMs, connectTimeoutS: this.tuning.connectTimeoutS },
+      {
+        url: connectUrl(s.dsn, s.socketPath),
+        dsn: s.dsn,
+        tls: s.tls,
+        socketPath: s.socketPath,
+        schema: s.schema,
+        idleReleaseMs: this.tuning.idleReleaseMs,
+        connectTimeoutS: this.tuning.connectTimeoutS,
+        ...(this.acceptState === null ? {} : { acceptState: this.acceptState }),
+      },
       { startupMs: this.tuning.startupMs, callMs: this.tuning.callMs, closeMs: this.tuning.closeMs },
     );
     return this.bridge.runIn(steps, tx, session, hold);
@@ -787,7 +820,7 @@ export class PostgresBackend implements StateBackend {
   /** The store's pending legacy and spill files, imported before an
    * operation on it, as on SQLite. No connection when nothing is pending. */
   private importFirst(ref: StoreRef): void {
-    if (isPending(ref)) importStoreWith(this.sql(), ref);
+    if (!this.noImport && isPending(ref)) importStoreWith(this.sql(), ref);
   }
 
   ensureImported(ref: StoreRef): ImportOutcome[] {
@@ -804,7 +837,7 @@ export class PostgresBackend implements StateBackend {
    * backup. Its result, or null when it ran before. With nothing pending it
    * costs two statements: the suspension check and the backup list. */
   firstAccess(): ImportAllResult | null {
-    if (this.opened) return null;
+    if (this.opened || this.noImport) return null;
     this.opened = true;
     return this.importAllNow();
   }
@@ -875,7 +908,7 @@ export class PostgresBackend implements StateBackend {
   }
 }
 
-const settingsKey = (s: Settings): string => JSON.stringify([s.dsn, s.schema, s.socketPath, s.tls]);
+const settingsKey = (s: PgSettings): string => JSON.stringify([s.dsn, s.schema, s.socketPath, s.tls]);
 
 /** Every StateBackend operation, for the forwarding below. */
 const OPERATIONS = [

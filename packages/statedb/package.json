@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./hook": "./src/hook.ts",
+    "./migrate-backend": "./src/migrate-backend.ts",
     "./testing": "./src/testing.ts"
   },
   "dependencies": {

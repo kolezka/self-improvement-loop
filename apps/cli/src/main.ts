@@ -40,7 +40,7 @@ import {
 } from "./commands/review.ts";
 import { cmdRulesLink } from "./commands/rules.ts";
 import { cmdScheduleInstall, cmdScheduleShow, cmdScheduleUninstall } from "./commands/schedule.ts";
-import { cmdStateExport, cmdStateMigrate, cmdStateQuarantine, cmdStateStatus } from "./commands/state.ts";
+import { cmdStateExport, cmdStateMigrate, cmdStateMigrateBackend, cmdStateQuarantine, cmdStateStatus } from "./commands/state.ts";
 import { cmdStatus } from "./commands/status.ts";
 import { cmdSyncDisable, cmdSyncEnable, cmdSyncNow, cmdSyncStatus } from "./commands/sync.ts";
 import { cmdWeb } from "./commands/web.ts";
@@ -453,7 +453,7 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .option("--lines <n>", "", intOption)
     .action(wire((name: string, opts) => cmdLogs(name, opts)));
 
-  const state = program.command("state").description("the loop-state database: status, migrate, export, quarantine");
+  const state = program.command("state").description("the loop-state database: status, migrate, export, quarantine, migrate-backend");
   state
     .command("status")
     .option("--json")
@@ -468,6 +468,14 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
     .option("--legacy-paths", "write to the original JSONL paths")
     .option("--force", "overwrite a file that already exists")
     .action(wire((opts) => cmdStateExport(opts)));
+  state
+    .command("migrate-backend")
+    .description("move loop state between SQLite and postgres, with a parity check before the switch")
+    .requiredOption("--to <backend>", "postgres or sqlite")
+    .option("--dry-run", "copy and check parity, then roll back; nothing is switched")
+    .option("--resume", "continue a migration the journal shows as interrupted")
+    .option("--json")
+    .action(wire((opts) => cmdStateMigrateBackend(opts)));
   state
     .command("quarantine")
     .description("list lines that could not be imported")

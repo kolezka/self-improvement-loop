@@ -13,7 +13,7 @@ import { importClosure } from "./closure.ts";
 const STATEDB = join(ROOT, "packages/statedb/src");
 const HOOK_ENTRY = join(ROOT, "apps/hook/src/main.ts");
 // The postgres backend, its bridge and its worker are forbidden too: a hook never opens a connection (design 2.4).
-const FORBIDDEN = ["open", "import", "status", "docs", "aliases", "stores", "select", "pg-backend", "pg-bridge", "pg-worker"].map((name) => join(STATEDB, `${name}.ts`));
+const FORBIDDEN = ["open", "import", "status", "docs", "aliases", "stores", "select", "pg-backend", "pg-bridge", "pg-worker", "pg-errors", "pg-import"].map((name) => join(STATEDB, `${name}.ts`));
 
 describe("@sil/statedb/hook", () => {
   test("its closure holds none of the opener, importer, status or document modules", () => {

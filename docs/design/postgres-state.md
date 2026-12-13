@@ -1,6 +1,6 @@
 # Loop state in PostgreSQL: design
 
-Status: proposal, 2026-12-11. Nothing here is implemented.
+Status: proposal, 2026-12-11. Phases 1 and 1b are merged (#149, #148); the rest is not implemented.
 Base: `origin/main` at `95c86e1` (1.11.0). The first gateway deployment this targets runs 1.10.1 [P].
 
 ## Evidence legend
@@ -602,7 +602,7 @@ Each step is one PR unless noted. Tests listed are the ones the step adds.
 - Next to a slow state call through the bridge in a `Bun.serve` process: an unrelated request and an
   open log stream, timed. That decides the `sil web` question in 2.2.
 - Pass: no hang, no lost reply, per call overhead under 1 ms. Fail: section 2.2 switches to async.
-- First spike run (2026-12-11), PostgreSQL 17 in a container. The gate is not decided yet.
+- Spike runs (2026-12-11 and 2026-12-13), PostgreSQL 17 in a container.
   - Linux arm64, Bun 1.4.4, source and bundle: all 16 cells pass. 10 000 calls, 0 mismatches, overhead
     p50 0.023 ms. A dead, hung or terminated worker surfaces as a bridge timeout within 400 to 411 ms
     and the next call respawns it. A server restart mid call gives an error, not a hang, and the next
@@ -610,19 +610,31 @@ Each step is one PR unless noted. Tests listed are the ones the step adds.
     in about 1 ms with no leftover process.
   - `Atomics.wait` on the main thread works, a worker starts while the main thread waits, and the
     bundler keeps the worker as a separate `dist` entry found next to the bundle.
-  - Linux x64 (Bun 1.4.2 and 1.4.4): not measured. Under qemu user emulation Bun segfaults on a plain
-    Worker with no bridge code, so that instrument cannot tell a bridge fault from an emulator fault.
-    The x64 cells need a real x64 host or CI runner.
+  - Linux x64 (Bun 1.4.2 and 1.4.4), second run (2026-12-13) on a real x64 host, podman instead of
+    Docker: 28 of 32 cells pass on the first pass. 10 000 calls, 0 mismatches, overhead p50 0.023 to
+    0.029 ms and p99 under 0.07 ms in all four seq cells. Dead, hung and terminated workers and
+    `process.exit` behave as on arm64. (An earlier attempt under qemu user emulation segfaulted on a
+    plain Worker with no bridge code, so it measured the emulator, not the bridge.)
+  - The four failing cells were all `pgrestart`, and the cause is the test network, not the bridge.
+    podman gives a restarted container a new IP and a new MAC. Bun caches the old address for about
+    30 s (`BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0` cut recovery to 5.5 s), and with a fixed IP the
+    client's stale neighbor entry still dropped packets for 25 s. With a fixed IP and MAC, as Docker
+    keeps across a restart, all four `pgrestart` cells pass: recovery in 258 ms after one error.
+    Each failed attempt ended as a bridge timeout and a respawn, never a hang.
+  - Consequence for deployment (section 5): if the database can come back at a new address, the
+    first 30 s of calls time out at 5 s each. Pin the address or set the Bun DNS TTL in the gateway
+    environment, and say so in the runbook.
+  - Gate result for the bridge itself: pass on arm64 and x64, both Bun versions, source and bundle.
   - Not run yet: the `Bun.serve` stall test, a server restart without re-reserving the connection, and
     whether the server backend of an in-flight query is cleaned up after `process.exit`.
 
-**Phase 1. Move raw SQL out of `@sil/feedback`.** Compaction candidates, the nudge fire trim, the
+**Phase 1. Move raw SQL out of `@sil/feedback`.** Done in #149. Compaction candidates, the nudge fire trim, the
 chunked delete, the per stream trim and the payload world list become statedb functions. (The id
 cursor, `readRowsAfter`, is already in statedb [V streams.ts:173].) SQLite only, no behavior change.
 - Tests: the existing feedback suites pass unchanged. A closure test fails if any non-test file
   outside statedb imports `openState`. Test files in other packages still open it for fixtures.
 
-**Phase 1b. Replace `delivery-lock.sqlite` with a lock file.** Reuse the pid lock of
+**Phase 1b. Replace `delivery-lock.sqlite` with a lock file.** Done in #148. Reuse the pid lock of
 `packages/core/src/worker-lock.ts`. Keep today's contract: wait up to 5 s, then fail with the same
 error. Independent of everything else.
 - Tests: four processes recording the same lessons count each once (the existing two process test

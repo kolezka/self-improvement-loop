@@ -52,6 +52,12 @@ function handleImport(file: string, text: string): string | null {
     if (ns !== undefined && new RegExp(`\\b${ns}\\s*(?:\\.\\s*openState|\\[\\s*["'\`]openState)|\\{[^}]*\\bopenState\\b[^}]*\\}\\s*=\\s*${ns}\\b`).test(text)) {
       return `uses ${ns}.openState from ${m[2]}`;
     }
+    // The namespace can be passed on under another name before use.
+    if (ns !== undefined && HANDLE.test(text)) return `uses a namespace of ${m[2]} and names openState`;
+  }
+  for (const m of text.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)) {
+    if (isTestingEntry(file, m[1] ?? "")) return `requires the test-only entry ${m[1]}`;
+    if (isStatedb(file, m[1] ?? "") && HANDLE.test(text)) return `requires ${m[1]} and names openState`;
   }
   for (const m of text.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g)) {
     if (isTestingEntry(file, m[1] ?? "")) return `dynamically imports the test-only entry ${m[1]}`;
@@ -87,6 +93,12 @@ describe("loop-state handle closure", () => {
       "imports the test-only entry ../../statedb/src/testing.ts",
     );
     expect(handleImport(file, 'import { appendRecord } from "@sil/statedb/testing-notes";\n')).toBeNull();
+    expect(handleImport(file, 'const { openState } = require("@sil/statedb/testing");\n')).toBe("requires the test-only entry @sil/statedb/testing");
+    expect(handleImport(file, 'const o = require("@sil/statedb").openState;\n')).toBe("requires @sil/statedb and names openState");
+    expect(handleImport(file, 'const { appendRecord } = require("@sil/statedb");\n')).toBeNull();
+    expect(handleImport(file, 'import * as sdb from "../../statedb/src/open.ts";\nconst m = sdb;\nm.openState();\n')).toBe(
+      "uses a namespace of ../../statedb/src/open.ts and names openState",
+    );
   });
 
   test("the public barrel does not hand out the handle or the backend registry", async () => {

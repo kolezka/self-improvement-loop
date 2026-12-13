@@ -446,6 +446,20 @@ describe("aliases in loop state", () => {
     expect(loadAliases("default")).toEqual({ old: "new" });
   });
 
+  test("a fresh host refuses a bundle whose config selects a backend this build cannot serve, before writing state", async () => {
+    const dest = await exportAliasesFromHostA();
+    const bundleConfig = join(dest, "config", "config.yaml");
+    const { ConfigError, paths, saveConfig } = await import("@sil/core");
+    saveConfig({ ...loadConfig(bundleConfig), state: { backend: "postgres", dsn_env: "SIL_TEST_BUNDLE_DSN" } }, bundleConfig);
+    expect(loadConfig(bundleConfig).state.backend).toBe("postgres");
+    useRoots("hostB");
+    delete process.env["SIL_TEST_BUNDLE_DSN"];
+    expect(() => importBundle({ src: dest })).toThrow(new ConfigError("state.backend is postgres, but SIL_TEST_BUNDLE_DSN is not set; export the loop-state database DSN"));
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+    expect(existsSync(paths.configFile())).toBe(false);
+    expect(existsSync(paths.llmFile())).toBe(false);
+  });
+
   test("a host with aliases keeps them and reports a skip, unless --force", async () => {
     const dest = await exportAliasesFromHostA();
     useRoots("hostC");

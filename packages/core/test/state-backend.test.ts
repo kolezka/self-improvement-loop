@@ -79,6 +79,14 @@ describe("stateBackendChoice", () => {
     expect(stateBackendChoice(postgres(), { SIL_TEST_STATE_DSN: dsn })).toEqual({ backend: "postgres", dsn });
     expect(caught(() => stateBackendChoice(postgres(), { [DEFAULT_STATE_DSN_ENV]: dsn }))).toBeInstanceOf(ConfigError);
   });
+
+  test("a dsn_env that names an Object prototype member is a missing DSN, not a TypeError", () => {
+    for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      const error = caught(() => stateBackendChoice(postgres(name), {}));
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as Error).message).toBe(`state.backend is postgres, but ${name} is not set; export the loop-state database DSN`);
+    }
+  });
 });
 
 describe("state_backend in the hook snapshot", () => {
@@ -94,7 +102,7 @@ describe("state_backend in the hook snapshot", () => {
     expect(coerceSnapshot(undefined, DEFAULTS).state_backend).toBe("sqlite");
   });
 
-  test("postgres is kept, and any value but sqlite keeps the hook off the SQLite file", () => {
+  test("postgres is kept, and any value but sqlite counts as not sqlite", () => {
     const of = (v: unknown): string => coerceSnapshot({ worlds: [{ name: "w", repos: [] }], state_backend: v }, DEFAULTS).state_backend;
     expect(of("sqlite")).toBe("sqlite");
     expect(of("postgres")).toBe("postgres");

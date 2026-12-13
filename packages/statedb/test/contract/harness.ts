@@ -22,9 +22,21 @@ export interface ContractSuite {
 
 const ENV_KEYS = ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR"] as const;
 
+/** How many suites each backend runs. Refuses a plan in which a backend
+ * would run none, so a backend cannot look covered without one test. */
+export function contractPlan(suites: readonly ContractSuite[], backends: readonly RegisteredBackend[]): { kind: string; suites: number }[] {
+  if (backends.length === 0) throw new Error("no backend is registered");
+  return backends.map((entry) => {
+    const n = suites.filter((suite) => entry.capabilities.includes(suite.capability)).length;
+    if (n === 0) throw new Error(`backend ${entry.kind} would run no contract suite`);
+    return { kind: entry.kind, suites: n };
+  });
+}
+
 /** One describe block per registered backend, with each suite whose
- * capability the backend declares. */
-export function runContract(suites: readonly ContractSuite[], backends: readonly RegisteredBackend[] = registeredBackends()): void {
+ * capability the backend declares. Returns the plan it registered. */
+export function runContract(suites: readonly ContractSuite[], backends: readonly RegisteredBackend[] = registeredBackends()): { kind: string; suites: number }[] {
+  const plan = contractPlan(suites, backends);
   for (const entry of backends) {
     describe(`backend ${entry.kind}`, () => {
       let tmp = "";
@@ -59,6 +71,7 @@ export function runContract(suites: readonly ContractSuite[], backends: readonly
       }
     });
   }
+  return plan;
 }
 
 export const caught = (fn: () => unknown): unknown => {

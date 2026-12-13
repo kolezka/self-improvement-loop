@@ -126,13 +126,26 @@ describe("state.backend selection", () => {
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
 
-  test("closeState forgets the selection, so a changed config.yaml takes effect", () => {
+  test("a config.yaml saved by a running process takes effect on its next operation", () => {
+    // sil web's config editor saves config.yaml and keeps serving state.
+    appendRecord("critic", { a: 1 });
     expect(stateBackend()).toBe(sqliteBackend);
     writeConfig(POSTGRES);
-    // Read once per config path: the cached choice stands until closeState.
+    process.env[DSN_ENV] = DSN;
+    expect(caught(() => appendRecord("critic", { a: 2 }))).toBeInstanceOf(ConfigError);
+    expect(caught(() => readRecords("critic", "tolerant"))).toBeInstanceOf(ConfigError);
+    // Back to sqlite: the rows written before are still there.
+    writeConfig("state:\n  backend: sqlite\n");
+    expect(readRecords("critic", "tolerant").records).toEqual([{ a: 1 }]);
+  });
+
+  test("deleting config.yaml goes back to the sqlite default, and closeState still resets", () => {
+    writeConfig(POSTGRES);
+    expect(caught(() => stateBackend())).toBeInstanceOf(ConfigError);
+    rmSync(paths.configFile());
     expect(stateBackend()).toBe(sqliteBackend);
     closeState();
-    expect(caught(() => stateBackend())).toBeInstanceOf(ConfigError);
+    expect(stateBackend()).toBe(sqliteBackend);
   });
 
   test("a config.yaml that does not parse is a ConfigError, not a quiet SQLite default", () => {

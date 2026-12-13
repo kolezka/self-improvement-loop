@@ -4,6 +4,7 @@
 
 export {
   appendRecord,
+  checkStateBackend,
   closeState,
   countQuarantined,
   deleteRecordIds,

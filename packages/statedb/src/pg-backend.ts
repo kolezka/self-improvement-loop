@@ -864,7 +864,8 @@ export class PostgresBackends {
   private tuning: Partial<PgTuning> | null = null;
 
   /** The instance for `choice`: the current one when it points at the same
-   * database, else a new one, which becomes current. Throws ConfigError as
+   * database, else a new one, which becomes current. The caller retires the
+   * one it replaces (select.ts, the only caller, does). Throws ConfigError as
    * PostgresBackend.configure does. */
   select(choice: { dsn: string; dsnEnv: string; schema: string }, env: NodeJS.ProcessEnv = process.env): PostgresBackend {
     const fresh = new PostgresBackend();
@@ -873,7 +874,6 @@ export class PostgresBackends {
     if (old !== null && old.key === fresh.key) return old;
     if (this.tuning !== null) fresh.setTuningForTest(this.tuning);
     this.current = fresh;
-    old?.closeOrDefer();
     return fresh;
   }
 

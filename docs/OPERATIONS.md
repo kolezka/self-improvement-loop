@@ -998,6 +998,30 @@ The other tables are
 and, once the file has been moved aside, its backup path) and `meta`. Do not
 write to the file by hand.
 
+### The postgres backend (not usable yet)
+
+`state.backend: postgres` selects a PostgreSQL database instead of the file:
+the DSN comes from the variable `state.dsn_env` names (default
+`SIL_STATE_DATABASE_DSN`), the tables live in schema `state.schema` (default
+`sil`), and `SIL_STATE_PG_CA_FILE` names a CA file when the server uses a
+private CA. Every handle refuses to work until `meta.backend_state` is
+`ready`, which only the coming `sil state migrate-backend` writes, so no host
+can switch over yet. Import, `sil state status` and quarantine are not on this
+backend yet either.
+
+### Testing the postgres backend
+
+The postgres tests run only when `SIL_TEST_STATE_PG_DSN` names a server they
+may create and drop schemas on; without it they are skipped. CI runs them
+against a `postgres:17` service container. Locally:
+
+```sh
+docker run -d --name sil-pg-test -e POSTGRES_PASSWORD=<pick one> -p 127.0.0.1:55432:5432 postgres:17
+export SIL_TEST_STATE_PG_DSN='postgres://postgres:<pick one>@127.0.0.1:55432/postgres?sslmode=disable'
+bun test packages/statedb
+docker rm -f sil-pg-test
+```
+
 ## Logs
 
 ```

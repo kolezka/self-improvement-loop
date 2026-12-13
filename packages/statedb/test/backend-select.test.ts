@@ -5,14 +5,17 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfigError, paths } from "@sil/core";
+import { ConfigError, paths, StateReadError, StateWriteError } from "@sil/core";
 import * as statedb from "../src/index.ts";
 import { appendRecord, closeState, readRecords } from "../src/index.ts";
 import { sqliteBackend } from "../src/sqlite-backend.ts";
-import { stateBackend } from "../src/testing.ts";
+import { NotOnPostgres, PgStateReadError, PgStateWriteError } from "../src/pg-backend.ts";
+import { postgresBackend, stateBackend } from "../src/testing.ts";
 
 const DSN_ENV = "SIL_TEST_STATE_DSN_SELECT";
 const DSN = "postgres://sil_state:hunter2@db.example:5432/sil";
+// Nothing listens on port 1, so a connect fails at once instead of after the connect timeout.
+const REFUSED_DSN = "postgres://sil_state:hunter2@127.0.0.1:1/sil?sslmode=disable";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};
@@ -23,8 +26,10 @@ beforeEach(() => {
     saved[k] = process.env[k];
     process.env[k] = join(tmp, k.toLowerCase());
   }
-  saved[DSN_ENV] = process.env[DSN_ENV];
-  delete process.env[DSN_ENV];
+  for (const k of [DSN_ENV, "SIL_STATE_PG_CA_FILE"]) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
 });
 
 afterEach(() => {
@@ -114,16 +119,46 @@ describe("state.backend selection", () => {
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
 
-  test("postgres with a DSN fails loud as not built yet, and no SQLite file appears", () => {
+  test("postgres with a DSN selects the postgres backend without connecting", () => {
     writeConfig(POSTGRES);
     process.env[DSN_ENV] = DSN;
+    expect(stateBackend()).toBe(postgresBackend);
+    expect(postgresBackend.bridgeForTest()).toBeNull();
+  });
+
+  test("an unreachable postgres fails every operation loud as not sent, never names the password, and no SQLite file appears", () => {
+    writeConfig(POSTGRES);
+    process.env[DSN_ENV] = REFUSED_DSN;
+    const tolerant = new Set(["readRecords", "readDoc", "readAliases"]);
+    const phase4 = new Set(["ensureImported", "importAll", "stateStatus", "listQuarantine", "dropQuarantine", "exportLegacy", "migrateLegacy"]);
+    const writes = new Set(["appendRecord", "replaceStream", "saveDoc", "replaceAliases", "updateReflectionIndex", "deleteRecordIds", "trimStream", "writeSyncState"]);
     for (const [name, op] of OPERATIONS) {
       const error = caught(op);
-      expect([name, error instanceof ConfigError]).toEqual([name, true]);
-      expect((error as Error).message).toBe("state.backend is postgres, but this build has no postgres backend yet");
+      if (tolerant.has(name)) {
+        expect([name, error]).toEqual([name, null]);
+        continue;
+      }
+      if (phase4.has(name)) {
+        expect([name, error instanceof NotOnPostgres]).toEqual([name, true]);
+        continue;
+      }
+      const kind = writes.has(name) ? PgStateWriteError : PgStateReadError;
+      expect([name, error instanceof kind, (error as PgStateReadError).outcome]).toEqual([name, true, "not_sent"]);
+      expect((error as Error).message).toContain("cannot connect to postgres");
       expect((error as Error).message).not.toContain("hunter2");
+      expect((error as Error).message).not.toContain(REFUSED_DSN);
     }
     expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+
+  test("a CA file that cannot be read is a ConfigError at selection, before any connect", () => {
+    writeConfig(POSTGRES);
+    process.env[DSN_ENV] = DSN;
+    process.env["SIL_STATE_PG_CA_FILE"] = join(tmp, "missing-ca.pem");
+    const error = caught(() => stateBackend());
+    expect(error).toBeInstanceOf(ConfigError);
+    expect((error as Error).message).toStartWith("SIL_STATE_PG_CA_FILE: cannot read");
+    expect((error as Error).message).not.toContain("hunter2");
   });
 
   test("a config.yaml saved by a running process takes effect on its next operation", () => {
@@ -131,9 +166,10 @@ describe("state.backend selection", () => {
     appendRecord("critic", { a: 1 });
     expect(stateBackend()).toBe(sqliteBackend);
     writeConfig(POSTGRES);
-    process.env[DSN_ENV] = DSN;
-    expect(caught(() => appendRecord("critic", { a: 2 }))).toBeInstanceOf(ConfigError);
-    expect(caught(() => readRecords("critic", "tolerant"))).toBeInstanceOf(ConfigError);
+    process.env[DSN_ENV] = REFUSED_DSN;
+    expect(stateBackend()).toBe(postgresBackend);
+    expect(caught(() => appendRecord("critic", { a: 2 }))).toBeInstanceOf(StateWriteError);
+    expect(caught(() => readRecords("critic", "strict"))).toBeInstanceOf(StateReadError);
     // Back to sqlite: the rows written before are still there.
     writeConfig("state:\n  backend: sqlite\n");
     expect(readRecords("critic", "tolerant").records).toEqual([{ a: 1 }]);

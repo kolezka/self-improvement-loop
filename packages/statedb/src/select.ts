@@ -1,6 +1,7 @@
 // Which StateBackend serves this process: config.yaml `state.backend`, read
 // again whenever the file changes, so a save from sil web's config editor
-// takes effect on the next operation. A backend that is configured but not
+// takes effect on the next operation; switching away closes the old backend
+// and so releases a postgres connection. A backend that is configured but not
 // registered in this build fails loud; nothing falls back to SQLite.
 
 import { statSync } from "node:fs";
@@ -8,6 +9,7 @@ import { resolve } from "node:path";
 import { type Config, ConfigError, loadConfig, paths, type StateBackendKind, stateBackendChoice } from "@sil/core";
 import type { Capability, StateBackend } from "./backend.ts";
 import { CAPABILITIES } from "./backend.ts";
+import { PG_CAPABILITIES, PostgresBackend, postgresBackend } from "./pg-backend.ts";
 import { sqliteBackend } from "./sqlite-backend.ts";
 
 export interface RegisteredBackend {
@@ -20,6 +22,7 @@ export interface RegisteredBackend {
 // once per entry, for the capabilities it declares.
 const REGISTERED: ReadonlyMap<StateBackendKind, RegisteredBackend> = new Map([
   ["sqlite", { kind: "sqlite", backend: sqliteBackend, capabilities: CAPABILITIES }],
+  ["postgres", { kind: "postgres", backend: postgresBackend, capabilities: PG_CAPABILITIES }],
 ]);
 
 let selected: { configPath: string; stamp: string; backend: StateBackend } | null = null;
@@ -37,12 +40,17 @@ function configStamp(path: string): string | null {
   }
 }
 
-/** The registered backend `cfg` selects. Throws ConfigError when postgres has
- * no DSN and when the backend is not part of this build. */
-function backendFor(cfg: Config): StateBackend {
+/** The registered backend `cfg` selects, pointed at its database. Throws
+ * ConfigError when postgres has no DSN or a bad CA file, and when the
+ * backend is not part of this build. `configure` false only checks. */
+function backendFor(cfg: Config, configure = true): StateBackend {
   const choice = stateBackendChoice(cfg);
   const entry = REGISTERED.get(choice.backend);
   if (entry === undefined) throw new ConfigError(`state.backend is ${choice.backend}, but this build has no ${choice.backend} backend yet`);
+  if (choice.backend === "postgres") {
+    if (configure) postgresBackend.configure(choice);
+    else new PostgresBackend().configure(choice);
+  }
   return entry.backend;
 }
 
@@ -65,7 +73,7 @@ export function stateBackend(): StateBackend {
  * For a caller that writes state before it saves the config it will run
  * under, such as a bundle restore onto a fresh host. */
 export function checkStateBackend(cfg: Config): void {
-  backendFor(cfg);
+  backendFor(cfg, false);
 }
 
 /** Close every registered backend and forget the selection, so the next

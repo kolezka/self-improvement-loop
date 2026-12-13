@@ -8,6 +8,7 @@ import { listHuman } from "@sil/feedback";
 import { loadAliases, loadAliasesStrict, saveAliases } from "@sil/store";
 import { appendRecord, closeState, readRecords } from "@sil/statedb";
 import { openState } from "@sil/statedb/testing";
+import { dropSchema, freshSchema, PG_DSN_ENV, pgDsn } from "../../../packages/statedb/test/pg/fixture.ts";
 import { exportBundle, humanBytes, importBundle, isArchivePath, portableConfig } from "../src/bundle.ts";
 import { run } from "../src/main.ts";
 
@@ -458,6 +459,30 @@ describe("aliases in loop state", () => {
     expect(existsSync(paths.loopStateDb())).toBe(false);
     expect(existsSync(paths.configFile())).toBe(false);
     expect(existsSync(paths.llmFile())).toBe(false);
+  });
+
+  // Selection reads the saved config.yaml, so a fresh host must save the
+  // bundle's config before its first state write, or the rows land in SQLite.
+  test.skipIf(pgDsn === null)("a fresh host restores into the postgres backend the bundle's config selects, and no SQLite file appears", async () => {
+    const dest = await exportAliasesFromHostA();
+    const bundleConfig = join(dest, "config", "config.yaml");
+    const { paths, saveConfig } = await import("@sil/core");
+    const schema = await freshSchema();
+    const savedDsn = process.env[PG_DSN_ENV];
+    try {
+      saveConfig({ ...loadConfig(bundleConfig), state: { backend: "postgres", dsn_env: PG_DSN_ENV, schema } }, bundleConfig);
+      useRoots("hostB");
+      process.env[PG_DSN_ENV] = pgDsn!;
+      importBundle({ src: dest });
+      expect(existsSync(paths.loopStateDb())).toBe(false);
+      expect(loadConfig().state).toEqual({ backend: "postgres", dsn_env: PG_DSN_ENV, schema });
+      expect(loadAliases("default")).toEqual({ old: "new" });
+    } finally {
+      closeState();
+      if (savedDsn === undefined) delete process.env[PG_DSN_ENV];
+      else process.env[PG_DSN_ENV] = savedDsn;
+      await dropSchema(schema);
+    }
   });
 
   test("a host with aliases keeps them and reports a skip, unless --force", async () => {

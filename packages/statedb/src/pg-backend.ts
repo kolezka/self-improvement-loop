@@ -1,0 +1,753 @@
+// The PostgreSQL backend (design Phase 3): streams, documents, aliases, the
+// reflections index and retention, each written as one statement wherever
+// one will do (section 2.1), run on the one reserved connection the worker
+// owns (pg-bridge.ts). Import, status, quarantine listing and the legacy
+// export are Phase 4 and refuse here. Pending legacy and spill files are not
+// imported by this backend yet either; Phase 4 adds that too.
+//
+// Errors keep the three outcomes of section 2.3 apart: not sent (safe to
+// retry or spill), outcome unknown (sent, then the reply was lost, a bridge
+// timeout included), and a server error after which the server rolled back.
+// A read is retried once on a fresh connection when its session was lost;
+// a write never is. Driver text reaches this file only through the worker,
+// which scrubs the DSN and its password out of it.
+
+import { assertOneHop, ConfigError, isSlug, StateReadError, StateWriteError, ValidationError } from "@sil/core";
+import { driverUrl, type PgTls, tlsOption } from "@sil/core/pg-url";
+import type { Capability, StateBackend } from "./backend.ts";
+import { type DocMode, quarantinedMessage, storeRef } from "./docs.ts";
+import { capRaw } from "./import.ts";
+import { BridgeFailure, PgBridge, WorkerError } from "./pg-bridge.ts";
+import type { Step, StepResult } from "./pg-protocol.ts";
+import { checkSchemaName, writeOpener } from "./pg-schema.ts";
+import type { ReflectionIndexRow, ReflectionIndexUpsert } from "./reflection-index.ts";
+import { TRIM_CHUNK_ROWS } from "./retention.ts";
+import { type DocName, STORES, type StoreRef, worldKey } from "./stores.ts";
+import { logStateOnce, type ReadMode, type ReadResult, type ReplaceResult } from "./streams.ts";
+import { type Stream, STREAMS } from "./stream-table.ts";
+
+/** What this backend serves in Phase 3. import and status join in Phase 4. */
+export const PG_CAPABILITIES: readonly Capability[] = ["streams", "docs", "aliases", "reflection_index", "retention"];
+
+/** PEM file with the CA of the state database's server certificate. The state
+ * login can write, so there is no switch to skip verification (design 4.3). */
+export const STATE_PG_CA_FILE_ENV = "SIL_STATE_PG_CA_FILE";
+
+export type PgOutcome = "not_sent" | "unknown" | "rolled_back";
+
+/** What a failed postgres call means for the caller (design 2.3). */
+export interface PgFailure {
+  outcome: PgOutcome;
+  /** Lock timeout: the postgres twin of SQLITE_BUSY. */
+  busy: boolean;
+}
+
+export class PgStateReadError extends StateReadError implements PgFailure {
+  constructor(
+    message: string,
+    readonly outcome: PgOutcome,
+    readonly busy: boolean,
+  ) {
+    super(message);
+  }
+}
+
+export class PgStateWriteError extends StateWriteError implements PgFailure {
+  constructor(
+    message: string,
+    readonly outcome: PgOutcome,
+    readonly busy: boolean,
+  ) {
+    super(message);
+  }
+}
+
+/** A Phase 4 operation called on this backend. */
+export class NotOnPostgres extends Error {
+  override name = "NotOnPostgres";
+}
+
+export interface PgTuning {
+  /** Release the reservation after this long without a call (design 2.3). */
+  idleReleaseMs: number;
+  /** How long the caller waits for one reply before the outcome is unknown.
+   * Above connectionTimeout plus statement_timeout, so a slow statement ends
+   * as a server error first. */
+  callMs: number;
+  startupMs: number;
+  closeMs: number;
+  connectTimeoutS: number;
+}
+
+const DEFAULT_TUNING: PgTuning = { idleReleaseMs: 60_000, callMs: 45_000, startupMs: 5_000, closeMs: 2_000, connectTimeoutS: 10 };
+
+interface Settings {
+  dsn: string;
+  dsnEnv: string;
+  schema: string;
+  tls: PgTls;
+}
+
+interface Classified extends PgFailure {
+  reason: string;
+  /** A read may run again on a fresh connection. */
+  retry: boolean;
+}
+
+const BUSY_SQLSTATE = "55P03";
+
+function classify(error: unknown): Classified {
+  if (error instanceof BridgeFailure) {
+    return error.kind === "spawn"
+      ? { outcome: "not_sent", busy: false, retry: false, reason: error.message }
+      : { outcome: "unknown", busy: false, retry: false, reason: `outcome unknown: ${error.message}` };
+  }
+  if (error instanceof WorkerError) {
+    const f = error.failure;
+    if (f.stage === "connect") return { outcome: "not_sent", busy: false, retry: false, reason: `cannot connect to postgres: ${f.message}` };
+    if (f.stage === "ready") {
+      return f.notReady
+        ? { outcome: "not_sent", busy: false, retry: false, reason: `postgres loop state is not ready: ${f.message}` }
+        : { outcome: "not_sent", busy: false, retry: true, reason: `postgres connection lost before the request: ${f.message}` };
+    }
+    if (f.lost) return { outcome: "unknown", busy: false, retry: true, reason: `outcome unknown, postgres connection lost: ${f.message}` };
+    if (f.sqlstate === BUSY_SQLSTATE) return { outcome: "rolled_back", busy: true, retry: false, reason: "busy: another writer held the lock past the lock timeout" };
+    return { outcome: "rolled_back", busy: false, retry: false, reason: `postgres error ${f.sqlstate ?? f.code ?? "unknown"}: ${f.message}` };
+  }
+  if (error instanceof StateReadError || error instanceof StateWriteError) return { outcome: "not_sent", busy: false, retry: false, reason: error.message };
+  return { outcome: "not_sent", busy: false, retry: false, reason: error instanceof Error ? error.message : "unknown error" };
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** A text column's value as the worker passes it in a JSON batch: base64 of
+ * its UTF-8, so no JSON escape (\u0000, a lone surrogate) reaches the
+ * server's JSON parser. */
+const b64 = (value: string | null): string | null => (value === null ? null : Buffer.from(value, "utf8").toString("base64"));
+/** SQL that decodes one b64() field of a JSON batch element. */
+const unb64 = (expr: string): string => `convert_from(decode(${expr}, 'base64'), 'UTF8')`;
+
+const NUL = "\u0000";
+const textOrNull = (value: unknown): string | null => (typeof value === "string" ? value : null);
+
+/** int8 and numeric arrive as strings. An id past 2^53 would be rounded, so it is refused. */
+function safeInt(value: unknown, what: string): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isSafeInteger(n)) throw new StateReadError(`${what} ${String(value)} is not an integer below 2^53`);
+  return n;
+}
+
+/** The columns a writer derives from a record in JS (design 3.2 item 3): the
+ * last value of a duplicated key wins, a non-string value is null. */
+interface Derived {
+  ts: string | null;
+  world: string | null;
+  ref: string | null;
+  kind: string | null;
+}
+
+function derive(record: Record<string, unknown>, fallbackWorld: string | null, pinWorld: boolean): Derived {
+  const ownWorld = textOrNull(record["world"]);
+  return {
+    ts: textOrNull(record["ts"]),
+    world: pinWorld || ownWorld === null ? fallbackWorld : ownWorld.normalize("NFC"),
+    ref: textOrNull(record["ref"]),
+    kind: textOrNull(record["kind"]),
+  };
+}
+
+/** Postgres text refuses a NUL character (design 3.2 item 5). */
+const holdsNul = (d: Derived): boolean => [d.ts, d.world, d.ref, d.kind].some((v) => v !== null && v.includes(NUL));
+
+/** Where one call of a stream reads or writes, as in streams.ts. */
+function streamTarget(stream: Stream, world: string | undefined): { ref: StoreRef; label: string } | null {
+  if (!STREAMS[stream].perWorld) return { ref: { store: stream, world: null }, label: STREAMS[stream].label(null) };
+  if (world === undefined) return null;
+  const key = world.normalize("NFC");
+  return { ref: { store: stream, world: key }, label: STREAMS[stream].label(key) };
+}
+
+const worldMissing = (stream: Stream, verb: string): string => `${stream.replace(/_/g, " ")} cannot be ${verb} (world missing)`;
+
+/** A stream's label for retention, which may name no world on a per-world stream. */
+const streamLabel = (stream: Stream, world: string | null): string =>
+  !STREAMS[stream].perWorld ? STREAMS[stream].label(null) : world === null ? `the ${stream.replace(/_/g, " ")} rows` : STREAMS[stream].label(world);
+
+const EMPTY = (): ReadResult => ({ records: [], quarantined: 0 });
+
+const logKey = (ref: StoreRef): string => (ref.world === null ? ref.store : `${ref.store}\0${ref.world}`);
+const docLogKey = (ref: StoreRef): string => `${ref.store}\0${ref.world ?? ""}`;
+
+export class PostgresBackend implements StateBackend {
+  private settings: Settings | null = null;
+  private bridge: PgBridge | null = null;
+  private tuning: PgTuning = { ...DEFAULT_TUNING };
+
+  /** Point the backend at the configured database. A change of DSN, schema
+   * or TLS closes the old connection first. Throws ConfigError for a DSN
+   * that is not a URL, a schema that is not an identifier, or an unreadable
+   * CA file. */
+  configure(choice: { dsn: string; dsnEnv: string; schema: string }, env: NodeJS.ProcessEnv = process.env): void {
+    let schema: string;
+    try {
+      schema = checkSchemaName(choice.schema);
+    } catch (error) {
+      throw new ConfigError((error as Error).message);
+    }
+    const tls = tlsOption(choice.dsn, {
+      dsnName: choice.dsnEnv,
+      insecure: false,
+      caFile: Object.hasOwn(env, STATE_PG_CA_FILE_ENV) ? env[STATE_PG_CA_FILE_ENV] : undefined,
+      caFileName: STATE_PG_CA_FILE_ENV,
+      fail: (message) => new ConfigError(message),
+    });
+    const next: Settings = { dsn: choice.dsn, dsnEnv: choice.dsnEnv, schema, tls };
+    const prev = this.settings;
+    if (prev !== null && prev.dsn === next.dsn && prev.schema === next.schema && JSON.stringify(prev.tls) === JSON.stringify(next.tls)) return;
+    this.close();
+    this.settings = next;
+  }
+
+  /** Tests only: shorter timeouts. Applies from the next connection. */
+  setTuningForTest(tuning: Partial<PgTuning> | null): void {
+    this.close();
+    this.tuning = { ...DEFAULT_TUNING, ...(tuning ?? {}) };
+  }
+
+  /** Tests only: the bridge, to kill its worker. */
+  bridgeForTest(): PgBridge | null {
+    return this.bridge;
+  }
+
+  /** Tests only: run raw steps on this backend's own connection. */
+  runForTest(steps: Step[]): StepResult[] {
+    return this.run(steps, false);
+  }
+
+  close(): void {
+    const bridge = this.bridge;
+    this.bridge = null;
+    bridge?.close();
+  }
+
+  private get s(): Settings {
+    if (this.settings === null) throw new ConfigError("the postgres backend was used before config.yaml selected it");
+    return this.settings;
+  }
+
+  /** The schema-qualified name of a table. */
+  private t(table: string): string {
+    return `"${this.s.schema}".${table}`;
+  }
+
+  private run(steps: Step[], tx: boolean): StepResult[] {
+    const s = this.s;
+    this.bridge ??= new PgBridge(
+      { url: driverUrl(s.dsn), dsn: s.dsn, tls: s.tls, schema: s.schema, idleReleaseMs: this.tuning.idleReleaseMs, connectTimeoutS: this.tuning.connectTimeoutS },
+      { startupMs: this.tuning.startupMs, callMs: this.tuning.callMs, closeMs: this.tuning.closeMs },
+    );
+    return this.bridge.run(steps, tx);
+  }
+
+  private one(text: string, params: unknown[] = []): StepResult {
+    return this.run([{ text, params }], false)[0]!;
+  }
+
+  /** A multi-statement write: the opener (transaction, lock timeout, writer
+   * lock) as one message, the steps, then COMMIT. */
+  private locked(steps: Step[]): StepResult[] {
+    return this.run([{ text: writeOpener(this.s.schema) }, ...steps, { text: "COMMIT" }], true).slice(1, -1);
+  }
+
+  /** Run a read, once more on a fresh connection when the session was lost.
+   * Throws PgStateReadError naming `label`. */
+  private read<T>(label: string, fn: () => T): T {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return fn();
+      } catch (error) {
+        if (error instanceof ConfigError) throw error;
+        const c = classify(error);
+        if (c.retry && attempt === 0) continue;
+        throw new PgStateReadError(`${label} cannot be read (${c.reason})`, c.outcome, c.busy);
+      }
+    }
+  }
+
+  /** Run a write; never again after a failure. Throws PgStateWriteError
+   * naming `label`; a ValidationError or an error already naming `label`
+   * passes through. */
+  private write<T>(label: string, fn: () => T): T {
+    try {
+      return fn();
+    } catch (error) {
+      if (error instanceof ConfigError || error instanceof ValidationError) throw error;
+      if (error instanceof StateWriteError && error.message.startsWith(label)) throw error;
+      const c = classify(error);
+      throw new PgStateWriteError(`${label} cannot be written (${c.reason})`, c.outcome, c.busy);
+    }
+  }
+
+  // --- streams ------------------------------------------------------------
+
+  private rowsWhere(perWorld: boolean): string {
+    return perWorld ? "stream = $1 AND world = $2" : "stream = $1";
+  }
+
+  private quarantineWhere(perWorld: boolean): string {
+    return perWorld ? "store = $1 AND world IS NOT DISTINCT FROM $2" : "store = $1";
+  }
+
+  /** Bodies in id order and the quarantine count, from one statement and so one snapshot. */
+  private bodiesAndQuarantine(ref: StoreRef): { bodies: string[]; quarantined: number } {
+    const perWorld = ref.world !== null;
+    const params = perWorld ? [ref.store, ref.world] : [ref.store];
+    const { rows } = this.one(
+      `SELECT r.body, q.n FROM (SELECT count(*) AS n FROM ${this.t("quarantine")} WHERE ${this.quarantineWhere(perWorld)}) q
+       LEFT JOIN LATERAL (SELECT id, body FROM ${this.t("log_records")} WHERE ${this.rowsWhere(perWorld)}) r ON true
+       ORDER BY r.id`,
+      params,
+    );
+    const bodies: string[] = [];
+    for (const row of rows) if (typeof row["body"] === "string") bodies.push(row["body"]);
+    return { bodies, quarantined: rows.length === 0 ? 0 : safeInt(rows[0]!["n"], "quarantine count") };
+  }
+
+  appendRecord(stream: Stream, record: Record<string, unknown>, world?: string): void {
+    const target = streamTarget(stream, world);
+    if (!target) throw new StateWriteError(worldMissing(stream, "written"));
+    const { ref, label } = target;
+    this.write(label, () => {
+      if (!isRecord(record)) throw new StateWriteError(`${label} cannot be written (not a JSON object)`);
+      const d = derive(record, ref.world, false);
+      if (holdsNul(d)) throw new StateWriteError(`${label} cannot be written (ts, world, ref or kind holds a NUL character)`);
+      this.one(
+        `INSERT INTO ${this.t("log_records")} (stream, ts, world, body, recorded_at, import_id, ref, kind)
+         VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)`,
+        [stream, d.ts, d.world, JSON.stringify(record), new Date().toISOString(), d.ref, d.kind],
+      );
+    });
+  }
+
+  readRecords(stream: Stream, mode: ReadMode, world?: string): ReadResult {
+    const target = streamTarget(stream, world);
+    if (!target) throw new StateReadError(worldMissing(stream, "read"));
+    const { ref, label } = target;
+    let result: ReadResult;
+    try {
+      result = this.read(label, () => {
+        const { bodies, quarantined } = this.bodiesAndQuarantine(ref);
+        return { records: bodies.map((body) => JSON.parse(body) as Record<string, unknown>), quarantined };
+      });
+    } catch (error) {
+      if (mode !== "tolerant") throw error;
+      logStateOnce(logKey(ref), label, (error as Error).message);
+      return EMPTY();
+    }
+    const bad = result.quarantined;
+    if (mode === "strict" && bad > 0) throw new StateReadError(`${label} has ${bad} ${bad === 1 ? "line" : "lines"} that could not be imported`);
+    return result;
+  }
+
+  readRowsAfter(stream: Stream, afterId: number, limit: number): { id: number; body: string }[] {
+    if (STREAMS[stream].perWorld) throw new Error(`readRowsAfter reads global streams only, not ${stream}`);
+    const label = STREAMS[stream].label(null);
+    return this.read(label, () =>
+      this.one(`SELECT id, body FROM ${this.t("log_records")} WHERE stream = $1 AND id > $2 ORDER BY id LIMIT $3`, [stream, afterId, limit]).rows.map((row) => ({
+        id: safeInt(row["id"], "row id"),
+        body: row["body"] as string,
+      })),
+    );
+  }
+
+  countQuarantined(stream: Stream): number {
+    if (STREAMS[stream].perWorld) throw new Error(`countQuarantined counts global streams only, not ${stream}`);
+    const label = STREAMS[stream].label(null);
+    return this.read(label, () => safeInt(this.one(`SELECT count(*) AS n FROM ${this.t("quarantine")} WHERE store = $1`, [stream]).rows[0]!["n"], "quarantine count"));
+  }
+
+  exportJsonl(stream: Stream, world?: string): string | null {
+    const target = streamTarget(stream, world);
+    if (!target) throw new StateReadError(worldMissing(stream, "read"));
+    const { ref, label } = target;
+    const { bodies, quarantined } = this.read(label, () => this.bodiesAndQuarantine(ref));
+    if (quarantined > 0) throw new StateReadError(`${label} has ${quarantined} ${quarantined === 1 ? "quarantined line" : "quarantined lines"}; see sil state quarantine`);
+    return bodies.length === 0 ? null : `${bodies.join("\n")}\n`;
+  }
+
+  replaceStream(stream: Stream, jsonl: string, source: string, force: boolean, world?: string): ReplaceResult {
+    const target = streamTarget(stream, world);
+    if (!target) throw new StateWriteError(worldMissing(stream, "written"));
+    const { ref, label } = target;
+    const perWorld = STREAMS[stream].perWorld;
+    // Parsed in JS, sent as one batch: rows keep their exact text, bad lines become quarantine rows.
+    const batch: Record<string, unknown>[] = [];
+    let imported = 0;
+    let quarantined = 0;
+    const pieces = jsonl.split("\n");
+    for (let i = 0; i < pieces.length; i++) {
+      const piece = pieces[i]!;
+      const text = piece.trim();
+      if (!text) continue;
+      let value: unknown;
+      try {
+        value = JSON.parse(text);
+      } catch {
+        value = undefined;
+      }
+      const d = isRecord(value) ? derive(value, ref.world, perWorld) : null;
+      if (d !== null && !holdsNul(d)) {
+        batch.push({ t: "r", ts: b64(d.ts), world: b64(d.world), ref: b64(d.ref), kind: b64(d.kind), body: b64(text) });
+        imported += 1;
+      } else {
+        const reason = value === undefined ? "not JSON" : d === null ? "not a JSON object" : "ts, world, ref or kind holds a NUL character";
+        batch.push({ t: "q", line: i + 1, reason, raw: Buffer.from(capRaw(piece), "utf8").toString("base64") });
+        quarantined += 1;
+      }
+    }
+    const rw = this.rowsWhere(perWorld);
+    const qw = this.quarantineWhere(perWorld);
+    // $1 stream, $2 world (per-world only), then the rest by position.
+    const base = perWorld ? [stream, ref.world] : [stream];
+    const n = base.length;
+    const [P, NOW, SRC, FORCE, W] = [`$${n + 1}`, `$${n + 2}`, `$${n + 3}`, `$${n + 4}`, perWorld ? "$2" : "NULL::text"];
+    const written = this.write(label, () => {
+      const [result] = this.locked([
+        {
+          text: `WITH host AS (
+              SELECT (SELECT count(*) FROM ${this.t("log_records")} WHERE ${rw}) + (SELECT count(*) FROM ${this.t("quarantine")} WHERE ${qw}) AS n),
+            go AS (SELECT ${FORCE}::boolean OR n = 0 AS ok FROM host),
+            del_rows AS (DELETE FROM ${this.t("log_records")} WHERE ${rw} AND (SELECT ok FROM go)),
+            del_quarantine AS (DELETE FROM ${this.t("quarantine")} WHERE ${qw} AND (SELECT ok FROM go)),
+            input AS (SELECT e, ord FROM json_array_elements(${P}::text::json) WITH ORDINALITY AS x(e, ord)),
+            ins_rows AS (
+              INSERT INTO ${this.t("log_records")} (stream, ts, world, body, recorded_at, import_id, ref, kind)
+              SELECT $1, ${unb64("e->>'ts'")}, ${unb64("e->>'world'")}, ${unb64("e->>'body'")}, ${NOW}, NULL, ${unb64("e->>'ref'")}, ${unb64("e->>'kind'")}
+              FROM input WHERE e->>'t' = 'r' AND (SELECT ok FROM go) ORDER BY ord),
+            ins_quarantine AS (
+              INSERT INTO ${this.t("quarantine")} (store, world, source, import_id, line_no, reason, raw, quarantined_at)
+              SELECT $1, ${W}, ${SRC}, NULL, (e->>'line')::bigint, e->>'reason', decode(e->>'raw', 'base64'), ${NOW}
+              FROM input WHERE e->>'t' = 'q' AND (SELECT ok FROM go) ORDER BY ord)
+            SELECT ok FROM go`,
+          params: [...base, JSON.stringify(batch), new Date().toISOString(), source, force],
+        },
+      ]);
+      return result!.rows[0]?.["ok"] === true;
+    });
+    return written ? { written: true, imported, quarantined } : { written: false, imported: 0, quarantined: 0 };
+  }
+
+  // --- documents and aliases ----------------------------------------------
+
+  /** The shared document read: the value and the quarantine count of the
+   * store and world from one statement. Strict throws; tolerant logs once and
+   * returns `empty`. */
+  private readStore<T>(ref: StoreRef, mode: DocMode, empty: T, read: () => { value: T; quarantined: number }): T {
+    const label = STORES[ref.store].label(ref.world);
+    let out: { value: T; quarantined: number };
+    try {
+      out = this.read(label, read);
+    } catch (error) {
+      if (mode === "strict") throw error;
+      logStateOnce(docLogKey(ref), label, (error as Error).message);
+      return empty;
+    }
+    if (out.quarantined > 0) {
+      if (mode === "strict") throw new StateReadError(quarantinedMessage(ref));
+      logStateOnce(docLogKey(ref), label, "the legacy file was quarantined");
+    }
+    return out.value;
+  }
+
+  private quarantineCount(): string {
+    return `(SELECT count(*) FROM ${this.t("quarantine")} WHERE store = $1 AND world IS NOT DISTINCT FROM $2)`;
+  }
+
+  readDoc(name: DocName, world: string | null, mode: DocMode): Record<string, unknown> | null {
+    const ref = storeRef(name, world);
+    const found = this.readStore<{ body: unknown } | null>(ref, mode, null, () => {
+      const row = this.one(
+        `SELECT d.body, ${this.quarantineCount()} AS n FROM (SELECT 1) one
+         LEFT JOIN ${this.t("docs")} d ON d.name = $1 AND d.world = $3`,
+        [name, ref.world, ref.world ?? ""],
+      ).rows[0]!;
+      const body = row["body"];
+      return { value: typeof body === "string" ? { body: JSON.parse(body) as unknown } : null, quarantined: safeInt(row["n"], "quarantine count") };
+    });
+    if (found === null) return null;
+    if (isRecord(found.body)) return found.body;
+    const label = STORES[name].label(ref.world);
+    if (mode === "strict") throw new StateReadError(`${label} is not a JSON object`);
+    logStateOnce(docLogKey(ref), label, "not a JSON object");
+    return null;
+  }
+
+  saveDoc(name: DocName, world: string | null, value: Record<string, unknown>): void {
+    const ref = storeRef(name, world);
+    const label = STORES[name].label(ref.world);
+    this.write(label, () => {
+      if (!isRecord(value)) throw new StateWriteError(`${label} cannot be written (not a JSON object)`);
+      this.one(
+        `INSERT INTO ${this.t("docs")} (name, world, body, updated_at) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (name, world) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`,
+        [name, ref.world ?? "", JSON.stringify(value), new Date().toISOString()],
+      );
+    });
+  }
+
+  readAliases(world: string, mode: DocMode): Record<string, string> {
+    const ref = storeRef("aliases", world);
+    return this.readStore<Record<string, string>>(ref, mode, {}, () => {
+      const { rows } = this.one(
+        `SELECT a.alias, a.canonical, q.n FROM (SELECT ${this.quarantineCount()} AS n) q
+         LEFT JOIN LATERAL (SELECT alias, canonical FROM ${this.t("aliases")} WHERE world = $2) a ON true
+         ORDER BY a.alias`,
+        ["aliases", ref.world],
+      );
+      const pairs: [string, string][] = [];
+      for (const row of rows) if (typeof row["alias"] === "string") pairs.push([row["alias"], row["canonical"] as string]);
+      // fromEntries defines own keys, so a "__proto__" row is not lost to the setter.
+      return { value: Object.fromEntries(pairs), quarantined: rows.length === 0 ? 0 : safeInt(rows[0]!["n"], "quarantine count") };
+    });
+  }
+
+  replaceAliases(world: string, aliases: Record<string, string>): void {
+    const ref = storeRef("aliases", world);
+    const label = STORES.aliases.label(ref.world);
+    this.write(label, () => {
+      const notNames = new StateWriteError(`${label} cannot be written (not a map of names)`);
+      if (aliases === null || typeof aliases !== "object" || Array.isArray(aliases)) throw notNames;
+      const pairs = Object.entries(aliases);
+      for (const [alias, canonical] of pairs) {
+        if (typeof canonical !== "string" || !isSlug(alias) || !isSlug(canonical)) throw notNames;
+      }
+      assertOneHop(aliases);
+      // Delete what the new map lacks and upsert the rest, in one statement,
+      // after the writer lock: two replaces cannot interleave into a union.
+      this.locked([
+        {
+          text: `WITH input AS (SELECT (e->>0) COLLATE "C" AS alias, e->>1 AS canonical FROM json_array_elements($2::text::json) e),
+            gone AS (DELETE FROM ${this.t("aliases")} a WHERE a.world = $1 AND NOT EXISTS (SELECT 1 FROM input i WHERE i.alias = a.alias))
+            INSERT INTO ${this.t("aliases")} (world, alias, canonical) SELECT $1, alias, canonical FROM input ORDER BY alias
+            ON CONFLICT (world, alias) DO UPDATE SET canonical = excluded.canonical`,
+          params: [ref.world, JSON.stringify(pairs)],
+        },
+      ]);
+    });
+  }
+
+  // --- reflections index --------------------------------------------------
+
+  readReflectionIndex(dirWorld: string): ReflectionIndexRow[] {
+    const key = worldKey(dirWorld);
+    const label = `the reflections index of world ${JSON.stringify(key)}`;
+    return this.read(label, () =>
+      this.one(
+        `SELECT path, dir_world, id, world, pattern, session_id, created, created_at, head, size, mtime_ms, ino, indexed_at
+         FROM ${this.t("reflection_index")} WHERE dir_world = $1 ORDER BY path`,
+        [key],
+      ).rows.map((r) => ({
+        path: r["path"] as string,
+        dirWorld: r["dir_world"] as string,
+        id: r["id"] as string,
+        world: r["world"] as string,
+        pattern: r["pattern"] as string,
+        sessionId: (r["session_id"] as string | null) ?? null,
+        created: r["created"] as string,
+        createdAt: (r["created_at"] as string | null) ?? null,
+        head: r["head"] as string,
+        size: safeInt(r["size"], "size"),
+        mtimeMs: Number(r["mtime_ms"]),
+        ino: safeInt(r["ino"], "inode"),
+        indexedAt: r["indexed_at"] as string,
+      })),
+    );
+  }
+
+  updateReflectionIndex(dirWorld: string, upserts: ReflectionIndexUpsert[], deletes: { path: string; indexedAt: string }[]): void {
+    const key = worldKey(dirWorld);
+    if (upserts.length === 0 && deletes.length === 0) return;
+    const label = `the reflections index of world ${JSON.stringify(key)}`;
+    // One row per path, the last upsert of a path winning as it does on
+    // SQLite, in path order so two passes lock rows in the same order.
+    const byPath = new Map<string, ReflectionIndexUpsert>();
+    for (const u of upserts) byPath.set(u.path, u);
+    const ups = [...byPath.values()]
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+      .map((u) => ({
+        path: b64(u.path),
+        id: b64(u.id),
+        world: b64(u.world),
+        pattern: b64(u.pattern),
+        session: b64(u.sessionId),
+        created: b64(u.created),
+        createdAt: b64(u.createdAt),
+        head: b64(u.head),
+        size: u.size,
+        mtime: u.mtimeMs,
+        ino: u.ino,
+      }));
+    const dels = deletes.map((d) => ({ path: b64(d.path), at: b64(d.indexedAt) }));
+    const f = (name: string): string => unb64(`e->>'${name}'`);
+    this.write(label, () => {
+      // One statement, no writer lock: the upsert is idempotent and the
+      // delete rechecks indexed_at on a row another pass rewrote. A path
+      // upserted here is not deleted, as on SQLite (its indexed_at is new).
+      this.one(
+        `WITH up AS (
+            SELECT ${f("path")} AS path, ${f("id")} AS id, ${f("world")} AS world, ${f("pattern")} AS pattern, ${f("session")} AS session_id,
+              ${f("created")} AS created, ${f("createdAt")} AS created_at, ${f("head")} AS head, (e->>'size')::bigint AS size,
+              (e->>'mtime')::double precision AS mtime_ms, (e->>'ino')::numeric(20,0) AS ino
+            FROM json_array_elements($2::text::json) e),
+          ins AS (
+            INSERT INTO ${this.t("reflection_index")} (path, dir_world, id, world, pattern, session_id, created, created_at, head, size, mtime_ms, ino, indexed_at)
+            SELECT path, $1, id, world, pattern, session_id, created, created_at, head, size, mtime_ms, ino, $4 FROM up ORDER BY path
+            ON CONFLICT (path) DO UPDATE SET dir_world = excluded.dir_world, id = excluded.id, world = excluded.world,
+              pattern = excluded.pattern, session_id = excluded.session_id, created = excluded.created, created_at = excluded.created_at,
+              head = excluded.head, size = excluded.size, mtime_ms = excluded.mtime_ms, ino = excluded.ino, indexed_at = excluded.indexed_at)
+        DELETE FROM ${this.t("reflection_index")} r USING json_array_elements($3::text::json) e
+        WHERE r.path = ${f("path")} AND r.indexed_at = ${f("at")} AND NOT EXISTS (SELECT 1 FROM up WHERE up.path = r.path)`,
+        [key, JSON.stringify(ups), JSON.stringify(dels), new Date().toISOString()],
+      );
+    });
+  }
+
+  // --- retention ----------------------------------------------------------
+
+  /** Ids of candidate rows (id, body), minus a synced world's rows above its
+   * floor. The world is read with JSON.parse, as on SQLite and as the exporter does. */
+  private exportedOrUnsynced(rows: Record<string, unknown>[], floors: ReadonlyMap<string, number>): number[] {
+    const ids: number[] = [];
+    for (const row of rows) {
+      const id = safeInt(row["id"], "row id");
+      if (floors.size === 0) {
+        ids.push(id);
+        continue;
+      }
+      const world = (JSON.parse(row["body"] as string) as Record<string, unknown>)["world"];
+      const floor = typeof world === "string" ? floors.get(world) : undefined;
+      if (floor === undefined || id <= floor) ids.push(id);
+    }
+    return ids;
+  }
+
+  usageCompactionCandidates(cutoff: string, floors: ReadonlyMap<string, number>): number[] {
+    const columns = floors.size === 0 ? "id" : "id, body";
+    const lr = this.t("log_records");
+    return this.read(STREAMS.usage_events.label(null), () =>
+      this.exportedOrUnsynced(
+        this.one(
+          `SELECT ${columns} FROM ${lr} WHERE stream = 'usage_events' AND (
+            kind = 'hook_run'
+            OR ts IS NULL
+            OR (ts < $1 AND id NOT IN (
+              SELECT id FROM (
+                SELECT id, row_number() OVER (PARTITION BY world, ref ORDER BY ts DESC, id DESC) AS rank
+                FROM ${lr}
+                WHERE stream = 'usage_events' AND ts IS NOT NULL AND kind IS DISTINCT FROM 'hook_run'
+              ) ranked WHERE rank = 1
+            ))
+          )
+          ORDER BY id`,
+          [cutoff],
+        ).rows,
+        floors,
+      ),
+    );
+  }
+
+  nudgeFireTrimCandidates(keep: number, floors: ReadonlyMap<string, number>): number[] {
+    const lr = this.t("log_records");
+    return this.read(STREAMS.nudge_fires.label(null), () =>
+      this.exportedOrUnsynced(
+        this.one(
+          `SELECT id, body FROM ${lr} WHERE stream = 'nudge_fires' AND id NOT IN (
+            SELECT id FROM ${lr} WHERE stream = 'nudge_fires' ORDER BY id DESC LIMIT $1
+          )
+          ORDER BY id`,
+          [keep],
+        ).rows,
+        // Bodies are read either way; with no floors every candidate goes.
+        floors,
+      ),
+    );
+  }
+
+  deleteRecordIds(stream: Stream, ids: readonly number[]): number {
+    const label = streamLabel(stream, null);
+    let total = 0;
+    for (let at = 0; at < ids.length; at += TRIM_CHUNK_ROWS) {
+      const chunk = ids.slice(at, at + TRIM_CHUNK_ROWS);
+      total += this.write(label, () => this.one(`DELETE FROM ${this.t("log_records")} WHERE stream = $1 AND id = ANY($2::bigint[])`, [stream, chunk]).count ?? 0);
+    }
+    return total;
+  }
+
+  trimStream(stream: Stream, world: string | null, keep: number): number {
+    const label = streamLabel(stream, world);
+    const lr = this.t("log_records");
+    const where = world !== null ? "stream = $1 AND world = $2" : "stream = $1";
+    const params = world !== null ? [stream, world, keep] : [stream, keep];
+    const bound = world !== null ? "$3" : "$2";
+    let total = 0;
+    for (;;) {
+      const deleted = this.write(
+        label,
+        () =>
+          this.one(
+            `DELETE FROM ${lr} WHERE id IN (
+              SELECT id FROM ${lr} WHERE ${where} AND id NOT IN (
+                SELECT id FROM ${lr} WHERE ${where} ORDER BY id DESC LIMIT ${bound}
+              )
+              ORDER BY id LIMIT ${TRIM_CHUNK_ROWS}
+            )`,
+            params,
+          ).count ?? 0,
+      );
+      if (deleted === 0) return total;
+      total += deleted;
+    }
+  }
+
+  streamWorlds(stream: Stream): string[] {
+    return this.read(streamLabel(stream, null), () =>
+      this.one(`SELECT DISTINCT world FROM ${this.t("log_records")} WHERE stream = $1 AND world IS NOT NULL`, [stream]).rows.map((r) => r["world"] as string),
+    );
+  }
+
+  // --- Phase 4 ------------------------------------------------------------
+
+  private phase4(op: string): never {
+    throw new NotOnPostgres(`${op} is not available on the postgres backend yet (design Phase 4)`);
+  }
+
+  ensureImported(): never {
+    return this.phase4("legacy and spill import");
+  }
+
+  importAll(): never {
+    return this.phase4("legacy and spill import");
+  }
+
+  stateStatus(): never {
+    return this.phase4("sil state status");
+  }
+
+  listQuarantine(): never {
+    return this.phase4("sil state quarantine");
+  }
+
+  dropQuarantine(): never {
+    return this.phase4("sil state quarantine");
+  }
+
+  exportLegacy(): never {
+    return this.phase4("the legacy export");
+  }
+
+  migrateLegacy(): never {
+    return this.phase4("sil state migrate");
+  }
+}
+
+export const postgresBackend = new PostgresBackend();

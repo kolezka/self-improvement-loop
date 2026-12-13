@@ -1,0 +1,163 @@
+// The PostgreSQL backend's worker thread (design 2.2, 2.3). It owns the one
+// reserved Bun.SQL connection of this process and answers one request at a
+// time; pg-bridge.ts blocks the caller on Atomics.wait until the reply lands.
+// Built as its own dist entry (dist/pg-worker.js) and loaded by URL, so no
+// bundle that does not spawn it carries Bun.SQL.
+
+import { SQL } from "bun";
+import { type MessagePort, parentPort } from "node:worker_threads";
+import { scrubDsn } from "@sil/core/pg-url";
+import type { BridgeInit, StepResult, WorkerFailure, WorkerReply, WorkerRequest } from "./pg-protocol.ts";
+import { PG_SCHEMA_VERSION, READY, readinessSql, ladderSql, writeOpener } from "./pg-schema.ts";
+
+type Reserved = Awaited<ReturnType<SQL["reserve"]>>;
+
+/** A handle that must not be used: the schema is missing, not ready, or newer. */
+class NotReady extends Error {}
+
+const errorFields = (error: unknown): { sqlstate: string | null; code: string | null; message: string } => {
+  const e = error as { errno?: unknown; code?: unknown; message?: unknown } | null;
+  const code = typeof e?.code === "string" ? e.code : null;
+  // Bun.SQL puts the SQLSTATE in errno for a server error.
+  const sqlstate = code === "ERR_POSTGRES_SERVER_ERROR" && typeof e?.errno === "string" ? e.errno : null;
+  const message = typeof e?.message === "string" ? e.message : String(error);
+  return { sqlstate, code, message };
+};
+
+/** Whether the session is gone after `error`: anything but a plain server
+ * error, and the server errors that end the session (57P: operator
+ * intervention such as pg_terminate_backend; 08: connection exception). */
+const sessionLost = (sqlstate: string | null): boolean => sqlstate === null || sqlstate.startsWith("57P") || sqlstate.startsWith("08");
+
+parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: SharedArrayBuffer }) => {
+  const counter = new Int32Array(init.sab);
+  let sql: SQL | null = null;
+  let conn: Reserved | null = null;
+  let idle: ReturnType<typeof setTimeout> | null = null;
+
+  const reply = (message: WorkerReply): void => {
+    init.port.postMessage(message);
+    Atomics.add(counter, 0, 1);
+    Atomics.notify(counter, 0);
+  };
+
+  const scrub = (message: string): string => scrubDsn(scrubDsn(message, init.dsn), init.url);
+
+  /** Release the reservation and close the pool, so the server session ends. */
+  const drop = async (): Promise<void> => {
+    const c = conn;
+    const s = sql;
+    conn = null;
+    sql = null;
+    try {
+      c?.release();
+    } catch {
+      // A connection that is already gone has nothing to release.
+    }
+    await s?.close({ timeout: 1 }).catch(() => undefined);
+  };
+
+  /** Refuse a handle unless the schema is ready, and bring an older ladder
+   * up to date under the writer lock (design 3.5, 4.1). */
+  const verify = async (c: Reserved): Promise<void> => {
+    let rows: Record<string, unknown>[];
+    try {
+      rows = [...(await c.unsafe(readinessSql(init.schema)))];
+    } catch (error) {
+      const { sqlstate } = errorFields(error);
+      if (sqlstate === "42P01" || sqlstate === "3F000") throw new NotReady(`schema ${init.schema} holds no loop state`);
+      throw error;
+    }
+    const state = rows[0]?.["backend_state"];
+    if (state !== READY) throw new NotReady(`backend_state is ${state === null || state === undefined ? "unset" : JSON.stringify(state)}, not ready`);
+    const version = Number(rows[0]?.["schema_version"]);
+    if (!Number.isSafeInteger(version)) throw new NotReady("schema_version is missing");
+    if (version > PG_SCHEMA_VERSION) throw new NotReady(`schema_version ${version} is newer than this build (${PG_SCHEMA_VERSION})`);
+    if (version === PG_SCHEMA_VERSION) return;
+    await c.unsafe(writeOpener(init.schema));
+    try {
+      const again = Number([...(await c.unsafe(readinessSql(init.schema)))][0]?.["schema_version"]);
+      if (again < PG_SCHEMA_VERSION) await c.unsafe(ladderSql(init.schema, again));
+      await c.unsafe("COMMIT");
+    } catch (error) {
+      await c.unsafe("ROLLBACK").catch(() => undefined);
+      throw error;
+    }
+  };
+
+  const run = async (req: Extract<WorkerRequest, { op: "run" }>): Promise<WorkerReply> => {
+    if (conn === null) {
+      try {
+        sql = new SQL({
+          url: init.url,
+          max: 1,
+          tls: init.tls,
+          connectionTimeout: init.connectTimeoutS,
+          // Session settings travel in the startup message: no round trip.
+          connection: {
+            application_name: "sil-state",
+            lock_timeout: "2s",
+            statement_timeout: "30s",
+            idle_in_transaction_session_timeout: "15s",
+          },
+        });
+        conn = await sql.reserve();
+      } catch (error) {
+        await drop();
+        const f = errorFields(error);
+        return { id: req.id, ok: false, failure: { stage: "connect", ...f, message: scrub(f.message), lost: true, notReady: false } };
+      }
+      try {
+        await verify(conn);
+      } catch (error) {
+        await drop();
+        const f = errorFields(error);
+        return { id: req.id, ok: false, failure: { stage: "ready", ...f, message: scrub(f.message), lost: !(error instanceof NotReady), notReady: error instanceof NotReady } };
+      }
+    }
+    const c = conn;
+    const results: StepResult[] = [];
+    let at = 0;
+    try {
+      for (; at < req.steps.length; at++) {
+        const step = req.steps[at]!;
+        const rows = await c.unsafe(step.text, step.params ?? []);
+        results.push({ rows: [...rows] as Record<string, unknown>[], count: typeof rows.count === "number" ? rows.count : null });
+      }
+      return { id: req.id, ok: true, results };
+    } catch (error) {
+      const f = errorFields(error);
+      const lost = sessionLost(f.sqlstate);
+      if (lost) await drop();
+      // A failed step of a write transaction leaves it aborted: end it, so
+      // the session is idle again, not idle in transaction.
+      else if (req.tx) await c.unsafe("ROLLBACK").catch(async () => drop());
+      const failure: WorkerFailure = { stage: "statement", ...f, message: scrub(f.message), lost, notReady: false, step: at };
+      return { id: req.id, ok: false, failure };
+    }
+  };
+
+  init.port.on("message", async (req: WorkerRequest) => {
+    if (idle !== null) clearTimeout(idle);
+    idle = null;
+    if (req.op === "close") {
+      await drop();
+      reply({ id: req.id, ok: true, results: [] });
+      return;
+    }
+    let out: WorkerReply;
+    try {
+      out = await run(req);
+    } catch (error) {
+      const f = errorFields(error);
+      out = { id: req.id, ok: false, failure: { stage: "statement", ...f, message: scrub(f.message), lost: true, notReady: false } };
+    }
+    // The reservation goes back after a quiet spell: idleTimeout alone keeps a
+    // reserved connection (design 2.3).
+    if (conn !== null) idle = setTimeout(() => void drop(), init.idleReleaseMs);
+    reply(out);
+  });
+
+  Atomics.store(counter, 1, 1);
+  Atomics.notify(counter, 1);
+});

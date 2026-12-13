@@ -14,6 +14,11 @@ describe("contract harness", () => {
     expect(sqlite?.capabilities).toEqual(CAPABILITIES);
   });
 
+  test("postgres is registered for streams, documents, aliases, the reflections index and retention, not yet import or status", () => {
+    const postgres = registeredBackends().find((b) => b.kind === "postgres");
+    expect(postgres?.capabilities).toEqual(["streams", "docs", "aliases", "reflection_index", "retention"]);
+  });
+
   test("every registered backend gets every suite for the capabilities it declares", () => {
     expect(registered).toEqual(registeredBackends().map((b) => ({ kind: b.kind, suites: SUITES.filter((s) => b.capabilities.includes(s.capability)).length })));
     expect(registered.every((r) => r.suites > 0)).toBe(true);

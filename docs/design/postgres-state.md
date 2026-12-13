@@ -1,6 +1,6 @@
 # Loop state in PostgreSQL: design
 
-Status: proposal, 2026-12-11. Merged: Phases 1, 1b, 2, 3, 3b, 4 and the SQLite last-wins change (#149, #148, #151, #152, #154, #155, #153). Phase 5 is in progress; Phases 6 and 7 are not implemented.
+Status: proposal, 2026-12-11. Merged: Phases 1, 1b, 2, 3, 3b, 4, 5 and the SQLite last-wins change (#149, #148, #151, #152, #154, #155, #156, #153). Phases 6 and 7 are not implemented.
 Base: `origin/main` at `95c86e1` (1.11.0). The first gateway deployment this targets runs 1.10.1 [P].
 
 ## Evidence legend
@@ -688,7 +688,7 @@ reflection index, sync state, the writer lock trigger, error mapping. New bundle
   `state_backend: postgres` opens no socket and no database file and its record arrives after the next
   import. The CLI append falls back to spill when the connection is refused.
 
-**Phase 5. `sil state migrate-backend`.** Fence, copy, parity, state machine, interlocks.
+**Phase 5. `sil state migrate-backend`.** Done in #156; its deviations from 3.3 to 3.5 are listed in the PR. Fence, copy, parity, state machine, interlocks.
 - Tests: SQLite to PostgreSQL to SQLite on a fixture with the awkward rows gives identical digests. The
   verifier's negative control, run red then green. A writer during the copy gets "busy" and succeeds
   afterwards. A kill mid copy leaves SQLite writable and PostgreSQL not `ready`. Running the command

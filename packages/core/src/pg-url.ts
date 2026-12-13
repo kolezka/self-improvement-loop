@@ -27,17 +27,39 @@ export function driverUrl(dsn: string): string {
   return changed ? url.toString() : dsn;
 }
 
-/** Remove the DSN and its password from a driver message before it travels. */
+/** Every form a DSN's password can take in a message: the userinfo password
+ * and each `password` query parameter, both as written and decoded. */
+function passwordsOf(dsn: string): string[] {
+  const out = new Set<string>();
+  const add = (value: string): void => {
+    if (!value) return;
+    out.add(value);
+    try {
+      out.add(decodeURIComponent(value));
+    } catch {
+      // a malformed escape: the raw form above is all there is
+    }
+  };
+  let url: URL;
+  try {
+    url = new URL(dsn);
+  } catch {
+    return [];
+  }
+  add(url.password);
+  for (const pair of url.search.replace(/^\?/, "").split("&")) {
+    const eq = pair.indexOf("=");
+    if (eq > 0 && pair.slice(0, eq) === "password") add(pair.slice(eq + 1));
+  }
+  for (const value of url.searchParams.getAll("password")) if (value) out.add(value);
+  // Longest first, so a password that contains another is replaced whole.
+  return [...out].sort((a, b) => b.length - a.length);
+}
+
+/** Remove the DSN and every password in it from a driver message before it travels. */
 export function scrubDsn(message: string, dsn: string): string {
   let out = dsn ? message.split(dsn).join("<dsn>") : message;
-  try {
-    const password = new URL(dsn).password;
-    if (password) {
-      for (const p of new Set([password, decodeURIComponent(password)])) if (p) out = out.split(p).join("<redacted>");
-    }
-  } catch {
-    // not a URL: the whole-string replacement above is all we can do
-  }
+  for (const p of passwordsOf(dsn)) out = out.split(p).join("<redacted>");
   return out;
 }
 

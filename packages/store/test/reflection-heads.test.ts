@@ -8,7 +8,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paths, StateReadError } from "@sil/core";
-import { closeState, openState, readReflectionIndex } from "@sil/statedb";
+import { closeState, readReflectionIndex } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import {
   listReflectionHeads,
   listReflectionHeadsStrict,

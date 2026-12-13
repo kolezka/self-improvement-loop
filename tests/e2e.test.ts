@@ -14,7 +14,8 @@ import * as curriculum from "@sil/curriculum";
 import * as feedback from "@sil/feedback";
 import type { ChatFn } from "@sil/providers";
 import * as review from "@sil/review";
-import { closeState, openState, readRecords } from "@sil/statedb";
+import { closeState, readRecords } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import * as store from "@sil/store";
 import * as worker from "@sil/worker";
 

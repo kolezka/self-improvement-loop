@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
-import { appendRecord, closeState, openState, readRecords } from "@sil/statedb";
+import { appendRecord, closeState, readRecords } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import { setTrimBoundsForTest } from "@sil/feedback/testing";
 import { entryPath, listQueue, loadEntry, setQueueCleared, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
@@ -121,7 +122,7 @@ function cfg(opts: { idleMinutes?: number; minToolUses?: number; maxPatterns?: n
     max_total_rule_chars: 12000, auto_merge: false, retire_after_days: 45, observe_min_sessions: 20, observe_max_days: 14, max_rewords: 2, escalate_ratio: 0.9 },
     worker: { idle_minutes: opts.idleMinutes ?? 10, curriculum_interval_minutes: 60, curriculum_max_patterns: opts.maxPatterns ?? 6, curriculum_max_minutes: opts.maxMinutes ?? 15, reflect_max_sessions: opts.maxSessions ?? 8, reflect_max_minutes: 20, min_tool_uses: opts.minToolUses ?? 1, auto_kick: true },
     web: { port: 8766, host: "127.0.0.1", allowed_hosts: [] },
-    alias_semantic: AliasSemanticConfig.parse({}),
+    alias_semantic: AliasSemanticConfig.parse({}), state: { backend: "sqlite", dsn_env: "SIL_STATE_DATABASE_DSN" },
   };
 }
 

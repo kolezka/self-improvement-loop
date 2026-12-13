@@ -1,0 +1,143 @@
+// Which backend the public operations use: config.yaml `state.backend`.
+// postgres never falls back to SQLite, with or without a DSN.
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ConfigError, paths } from "@sil/core";
+import * as statedb from "../src/index.ts";
+import { appendRecord, closeState, readRecords } from "../src/index.ts";
+import { sqliteBackend } from "../src/sqlite-backend.ts";
+import { stateBackend } from "../src/testing.ts";
+
+const DSN_ENV = "SIL_TEST_STATE_DSN_SELECT";
+const DSN = "postgres://sil_state:hunter2@db.example:5432/sil";
+
+let tmp: string;
+const saved: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  tmp = mkdtempSync(join(tmpdir(), "sil-statedb-select-"));
+  for (const k of ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR"]) {
+    saved[k] = process.env[k];
+    process.env[k] = join(tmp, k.toLowerCase());
+  }
+  saved[DSN_ENV] = process.env[DSN_ENV];
+  delete process.env[DSN_ENV];
+});
+
+afterEach(() => {
+  try {
+    closeState();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function writeConfig(yaml: string): void {
+  mkdirSync(paths.configDir(), { recursive: true });
+  writeFileSync(paths.configFile(), yaml);
+}
+
+const caught = (fn: () => unknown): unknown => {
+  try {
+    fn();
+  } catch (error) {
+    return error;
+  }
+  return null;
+};
+
+const POSTGRES = `state:\n  backend: postgres\n  dsn_env: ${DSN_ENV}\n`;
+
+/** One call per StateBackend operation through the public barrel, plus the
+ * sync state wrappers that reach the backend through readDoc and saveDoc. */
+const ROUTED: Record<string, () => unknown> = {
+  appendRecord: () => statedb.appendRecord("critic", { a: 1 }),
+  readRecords: () => statedb.readRecords("critic", "tolerant"),
+  readRowsAfter: () => statedb.readRowsAfter("critic", 0, 10),
+  countQuarantined: () => statedb.countQuarantined("critic"),
+  exportJsonl: () => statedb.exportJsonl("critic"),
+  replaceStream: () => statedb.replaceStream("critic", "{}\n", "bundle", true),
+  readDoc: () => statedb.readDoc("worker_status", null, "tolerant"),
+  saveDoc: () => statedb.saveDoc("worker_status", null, { s: 1 }),
+  readAliases: () => statedb.readAliases("alpha", "tolerant"),
+  replaceAliases: () => statedb.replaceAliases("alpha", {}),
+  readReflectionIndex: () => statedb.readReflectionIndex("alpha"),
+  updateReflectionIndex: () => statedb.updateReflectionIndex("alpha", [], [{ path: "/x", indexedAt: "t" }]),
+  usageCompactionCandidates: () => statedb.usageCompactionCandidates("2026-01-01T00:00:00Z", new Map()),
+  nudgeFireTrimCandidates: () => statedb.nudgeFireTrimCandidates(1, new Map()),
+  deleteRecordIds: () => statedb.deleteRecordIds("usage_events", [1]),
+  trimStream: () => statedb.trimStream("hook_runs", null, 1),
+  streamWorlds: () => statedb.streamWorlds("nudge_fires"),
+  ensureImported: () => statedb.ensureImported({ store: "critic", world: null }),
+  importAll: () => statedb.importAll(),
+  stateStatus: () => statedb.stateStatus(),
+  listQuarantine: () => statedb.listQuarantine(),
+  dropQuarantine: () => statedb.dropQuarantine("critic"),
+  exportLegacy: () => statedb.exportLegacy(false),
+  migrateLegacy: () => statedb.migrateLegacy(),
+};
+const OPERATIONS: [string, () => unknown][] = [
+  ...Object.entries(ROUTED),
+  ["readSyncState", () => statedb.readSyncState("alpha")],
+  ["writeSyncState", () => statedb.writeSyncState("alpha", statedb.emptySyncState())],
+];
+
+describe("state.backend selection", () => {
+  test("the routing table below names every StateBackend operation", () => {
+    expect(Object.keys(ROUTED).sort()).toEqual(Object.keys(sqliteBackend).filter((k) => k !== "close").sort());
+  });
+
+  test("no config.yaml and backend: sqlite both select the SQLite backend", () => {
+    expect(stateBackend()).toBe(sqliteBackend);
+    appendRecord("critic", { a: 1 });
+    expect(existsSync(paths.loopStateDb())).toBe(true);
+    closeState();
+    writeConfig("state:\n  backend: sqlite\n");
+    expect(stateBackend()).toBe(sqliteBackend);
+    expect(readRecords("critic", "strict").records).toEqual([{ a: 1 }]);
+  });
+
+  test("postgres without a DSN is a ConfigError from every operation, and no SQLite file appears", () => {
+    writeConfig(POSTGRES);
+    for (const [name, op] of OPERATIONS) {
+      const error = caught(op);
+      expect([name, error instanceof ConfigError]).toEqual([name, true]);
+      expect((error as Error).message).toContain(`${DSN_ENV} is not set`);
+    }
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+
+  test("postgres with a DSN fails loud as not built yet, and no SQLite file appears", () => {
+    writeConfig(POSTGRES);
+    process.env[DSN_ENV] = DSN;
+    for (const [name, op] of OPERATIONS) {
+      const error = caught(op);
+      expect([name, error instanceof ConfigError]).toEqual([name, true]);
+      expect((error as Error).message).toBe("state.backend is postgres, but this build has no postgres backend yet");
+      expect((error as Error).message).not.toContain("hunter2");
+    }
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+
+  test("closeState forgets the selection, so a changed config.yaml takes effect", () => {
+    expect(stateBackend()).toBe(sqliteBackend);
+    writeConfig(POSTGRES);
+    // Read once per config path: the cached choice stands until closeState.
+    expect(stateBackend()).toBe(sqliteBackend);
+    closeState();
+    expect(caught(() => stateBackend())).toBeInstanceOf(ConfigError);
+  });
+
+  test("a config.yaml that does not parse is a ConfigError, not a quiet SQLite default", () => {
+    writeConfig("state: [unclosed\n");
+    expect(caught(() => readRecords("critic", "tolerant"))).toBeInstanceOf(ConfigError);
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+});

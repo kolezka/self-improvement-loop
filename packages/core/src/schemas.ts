@@ -176,6 +176,22 @@ export const WebConfig = z.object({
   allowed_hosts: z.array(z.string()).default([]),
 });
 
+/** Where loop state lives. The DSN of a postgres backend is never in this
+ * file: the console rewrites it and operators keep it in version control. It
+ * comes from the environment variable named by `dsn_env`. */
+export const STATE_BACKENDS = ["sqlite", "postgres"] as const;
+export type StateBackendKind = (typeof STATE_BACKENDS)[number];
+export const DEFAULT_STATE_DSN_ENV = "SIL_STATE_DATABASE_DSN";
+
+export const StateConfig = z.object({
+  backend: z.enum(STATE_BACKENDS).default("sqlite"),
+  dsn_env: z
+    .string()
+    .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "must be an environment variable name")
+    .default(DEFAULT_STATE_DSN_ENV),
+});
+export type StateConfig = z.infer<typeof StateConfig>;
+
 export const Config = z.object({
   version: z.number().int().default(1),
   worlds: z.array(World).default(() => [World.parse({ name: "default" })]),
@@ -183,6 +199,7 @@ export const Config = z.object({
   worker: WorkerConfig.default(() => WorkerConfig.parse({})),
   web: WebConfig.default(() => WebConfig.parse({})),
   alias_semantic: AliasSemanticConfig.default(() => AliasSemanticConfig.parse({})),
+  state: StateConfig.default(() => StateConfig.parse({})),
 }).superRefine((cfg, ctx) => {
   // Queue entries, the worker and the hook snapshot key worlds by name, so a
   // repeated name makes ownership ambiguous. Refuse it instead of guessing.
@@ -704,5 +721,6 @@ export const HookSnapshot = z.object({
   worlds: z.array(HookWorld),
   worker: WorkerConfig,
   plugin_root: z.string(),
+  state_backend: z.enum(STATE_BACKENDS),
 });
 export type HookSnapshot = z.infer<typeof HookSnapshot>;

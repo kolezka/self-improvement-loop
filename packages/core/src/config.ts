@@ -107,6 +107,20 @@ export function isBuiltinTarget(world: World): boolean {
   return world.target === null;
 }
 
+// --- loop state backend -------------------------------------------------
+
+export type StateBackendChoice = { backend: "sqlite" } | { backend: "postgres"; dsn: string };
+
+/** The configured loop-state backend. `postgres` needs its DSN in the
+ * variable `state.dsn_env` names; without one this is a ConfigError, never a
+ * fall back to SQLite. The message names the variable, never its value. */
+export function stateBackendChoice(cfg: Config, env: NodeJS.ProcessEnv = process.env): StateBackendChoice {
+  if (cfg.state.backend === "sqlite") return { backend: "sqlite" };
+  const dsn = env[cfg.state.dsn_env]?.trim();
+  if (!dsn) throw new ConfigError(`state.backend is postgres, but ${cfg.state.dsn_env} is not set; export the loop-state database DSN`);
+  return { backend: "postgres", dsn };
+}
+
 // --- llm.yaml -----------------------------------------------------------
 
 export function loadLlm(world?: World | null, path?: string): LlmConfig {
@@ -239,6 +253,7 @@ export function writeHookSnapshot(cfg: Config = loadConfig()): string {
     }),
     worker: cfg.worker,
     plugin_root: paths.pluginRoot(),
+    state_backend: cfg.state.backend,
   };
   const p = paths.hookSnapshotFile();
   writeJson(p, snap);

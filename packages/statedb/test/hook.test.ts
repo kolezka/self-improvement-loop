@@ -16,7 +16,8 @@ import {
   SPILL_SEAL_BYTES,
   spillWrite,
 } from "../src/hook.ts";
-import { closeState, openState, readRecords, type Stream, STREAMS } from "../src/index.ts";
+import { closeState, readRecords, type Stream, STREAMS } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};

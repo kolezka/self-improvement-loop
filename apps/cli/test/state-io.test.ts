@@ -6,7 +6,8 @@ import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rea
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fsx, paths } from "@sil/core";
-import { closeState, type ImportIo, migrateLegacy, openState, readRecords, setImportIoForTest, stateStatus } from "@sil/statedb";
+import { closeState, type ImportIo, migrateLegacy, readRecords, setImportIoForTest, stateStatus } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import { run } from "../src/main.ts";
 
 let tmp: string;

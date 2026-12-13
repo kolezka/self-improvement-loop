@@ -1,50 +1,53 @@
-export { readAliases, replaceAliases } from "./aliases.ts";
-export { type DocMode, readDoc, saveDoc } from "./docs.ts";
-export {
-  ensureImported,
-  importAll,
-  type ImportAllResult,
-  type ImportFailure,
-  type ImportIo,
-  type ImportOutcome,
-  reasonOf,
-  setImportIoForTest,
-} from "./import.ts";
-export { MIGRATIONS, SCHEMA_VERSION } from "./migrations.ts";
-export { closeState, openState } from "./open.ts";
-export { deleteRecordIds, nudgeFireTrimCandidates, streamWorlds, TRIM_CHUNK_ROWS, trimStream, usageCompactionCandidates } from "./retention.ts";
-export { readReflectionIndex, type ReflectionIndexRow, type ReflectionIndexUpsert, updateReflectionIndex } from "./reflection-index.ts";
-export { emptySyncState, type PullRecord, readSyncState, type SyncErrors, type SyncState, type SyncStep, writeSyncState } from "./sync-state.ts";
-export { listSpillSegments, openSpillPath, SPILL_MAX_SEGMENTS, SPILL_SEAL_BYTES } from "./spill.ts";
-export {
-  type BackupCheck,
-  dropQuarantine,
-  exportLegacy,
-  type ExportLegacyResult,
-  type GlobalStream,
-  listQuarantine,
-  type QuarantineEntry,
-  migrateLegacy,
-  stateStatus,
-  type StateStatus,
-  type StatusDoc,
-  type StatusImport,
-  type StatusStream,
-} from "./status.ts";
+// The public face of @sil/statedb. Operations come from api.ts, which hands
+// each call to the configured StateBackend. The raw SQLite handle is not
+// here: tests take it from @sil/statedb/testing.
+
 export {
   appendRecord,
+  closeState,
   countQuarantined,
+  deleteRecordIds,
+  dropQuarantine,
+  ensureImported,
   exportJsonl,
-  logStateLineOnce,
-  type ReadMode,
-  type ReadResult,
+  exportLegacy,
+  importAll,
+  listQuarantine,
+  migrateLegacy,
+  nudgeFireTrimCandidates,
+  readAliases,
+  readDoc,
   readRecords,
+  readReflectionIndex,
   readRowsAfter,
+  replaceAliases,
   replaceStream,
-  type ReplaceResult,
-  type Stream,
-  STREAMS,
-} from "./streams.ts";
+  saveDoc,
+  stateStatus,
+  streamWorlds,
+  trimStream,
+  updateReflectionIndex,
+  usageCompactionCandidates,
+} from "./api.ts";
+export type { Capability, StateBackend } from "./backend.ts";
+export type { DocMode } from "./docs.ts";
+export { type ImportAllResult, type ImportFailure, type ImportIo, type ImportOutcome, reasonOf, setImportIoForTest } from "./import.ts";
+export { MIGRATIONS, SCHEMA_VERSION } from "./migrations.ts";
+export { TRIM_CHUNK_ROWS } from "./retention.ts";
+export type { ReflectionIndexRow, ReflectionIndexUpsert } from "./reflection-index.ts";
+export { emptySyncState, type PullRecord, readSyncState, type SyncErrors, type SyncState, type SyncStep, writeSyncState } from "./sync-state.ts";
+export { listSpillSegments, openSpillPath, SPILL_MAX_SEGMENTS, SPILL_SEAL_BYTES } from "./spill.ts";
+export type {
+  BackupCheck,
+  ExportLegacyResult,
+  GlobalStream,
+  QuarantineEntry,
+  StateStatus,
+  StatusDoc,
+  StatusImport,
+  StatusStream,
+} from "./status.ts";
+export { logStateLineOnce, type ReadMode, type ReadResult, type ReplaceResult, type Stream, STREAMS } from "./streams.ts";
 export {
   type DocName,
   legacyWorlds,

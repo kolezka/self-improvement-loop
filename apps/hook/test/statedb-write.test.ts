@@ -9,7 +9,8 @@ import { readJsonl } from "@sil/core/fsx";
 import { openSpillPath } from "@sil/statedb/hook";
 import { serializeSpool, SPOOL_FILE_NAME, SPOOL_VERSION } from "@sil/core/spool";
 import type { SpoolAppend } from "@sil/core/spool";
-import { closeState, openState, readRecords } from "@sil/statedb";
+import { closeState, readRecords } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import { cleanupHookEnv, MAIN_TS, makeHookEnv, runHook } from "./helpers.ts";
 import type { HookEnv } from "./helpers.ts";
 

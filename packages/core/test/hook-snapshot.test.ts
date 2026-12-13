@@ -25,7 +25,7 @@ function world(name: string, repos: string[]): HookWorld {
 }
 
 function snapshot(worlds: HookWorld[]): HookSnapshot {
-  return { version: 1, worlds, worker: { ...DEFAULT_WORKER }, plugin_root: "/plugin" };
+  return { version: 1, worlds, worker: { ...DEFAULT_WORKER }, plugin_root: "/plugin", state_backend: "sqlite" };
 }
 
 describe("defaultWorldFor", () => {

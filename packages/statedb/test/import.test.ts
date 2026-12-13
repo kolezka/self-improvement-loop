@@ -16,7 +16,8 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fsx, paths, StateReadError } from "@sil/core";
-import { appendRecord, closeState, importAll, type ImportIo, openState, readRecords, setImportIoForTest, type Stream, STREAMS } from "../src/index.ts";
+import { appendRecord, closeState, importAll, type ImportIo, readRecords, setImportIoForTest, type Stream, STREAMS } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};

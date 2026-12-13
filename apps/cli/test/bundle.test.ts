@@ -6,7 +6,8 @@ import { Config, type HumanFeedback, loadConfig, StateReadError, World } from "@
 import { loadPayloadCorpus } from "@sil/curriculum";
 import { listHuman } from "@sil/feedback";
 import { loadAliases, loadAliasesStrict, saveAliases } from "@sil/store";
-import { appendRecord, closeState, openState, readRecords } from "@sil/statedb";
+import { appendRecord, closeState, readRecords } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import { exportBundle, humanBytes, importBundle, isArchivePath, portableConfig } from "../src/bundle.ts";
 import { run } from "../src/main.ts";
 

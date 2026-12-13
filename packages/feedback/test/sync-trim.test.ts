@@ -6,7 +6,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AliasSemanticConfig, StateWriteError, type Config, type World } from "@sil/core";
-import { appendRecord, closeState, openState, replaceStream, saveDoc, type Stream } from "@sil/statedb";
+import { appendRecord, closeState, replaceStream, saveDoc, type Stream } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import { compactUsageEvents, trimStreams } from "../src/index.ts";
 import { setTrimBoundsForTest } from "@sil/feedback/testing";
 import { restoreEnv, setSilDirs } from "../../transcript/test/fixture.ts";
@@ -50,7 +51,7 @@ function world(name: string, synced: boolean): World {
 
 function cfg(worlds: World[]): Config {
   return { version: 1, worlds, promotion: { threshold: 3, per_run_cap: 3, max_rule_chars: 500,
-    max_total_rule_chars: 12000, auto_merge: false, retire_after_days: 45, observe_min_sessions: 8, observe_max_days: 14, max_rewords: 2, escalate_ratio: 0.9 }, worker: { idle_minutes: 10, curriculum_interval_minutes: 60, curriculum_max_patterns: 6, curriculum_max_minutes: 15, reflect_max_sessions: 8, reflect_max_minutes: 20, min_tool_uses: 6, auto_kick: false }, web: { port: 8766, host: "127.0.0.1", allowed_hosts: [] }, alias_semantic: AliasSemanticConfig.parse({}) };
+    max_total_rule_chars: 12000, auto_merge: false, retire_after_days: 45, observe_min_sessions: 8, observe_max_days: 14, max_rewords: 2, escalate_ratio: 0.9 }, worker: { idle_minutes: 10, curriculum_interval_minutes: 60, curriculum_max_patterns: 6, curriculum_max_minutes: 15, reflect_max_sessions: 8, reflect_max_minutes: 20, min_tool_uses: 6, auto_kick: false }, web: { port: 8766, host: "127.0.0.1", allowed_hosts: [] }, alias_semantic: AliasSemanticConfig.parse({}), state: { backend: "sqlite", dsn_env: "SIL_STATE_DATABASE_DSN" } };
 }
 
 /** Append `n` records and return their row ids, oldest first. */

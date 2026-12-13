@@ -5,7 +5,8 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fsx, paths } from "@sil/core";
-import { closeState, ensureImported, openState, readAliases, readDoc, setImportIoForTest, stateStatus, type StoreName, STORES } from "../src/index.ts";
+import { closeState, ensureImported, readAliases, readDoc, setImportIoForTest, stateStatus, type StoreName, STORES } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 import { ImportError } from "../src/import.ts";
 import { legacyWorlds } from "../src/stores.ts";
 

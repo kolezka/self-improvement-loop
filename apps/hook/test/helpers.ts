@@ -6,7 +6,8 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closeState, openState } from "@sil/statedb";
+import { closeState } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 
 export const REPO_ROOT = new URL("../../../", import.meta.url).pathname;
 export const MAIN_TS = join(REPO_ROOT, "apps/hook/src/main.ts");

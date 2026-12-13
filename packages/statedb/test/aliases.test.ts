@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paths, StateReadError, StateWriteError, ValidationError } from "@sil/core";
-import { closeState, openState, readAliases, replaceAliases } from "../src/index.ts";
+import { closeState, readAliases, replaceAliases } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};

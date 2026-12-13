@@ -4,7 +4,7 @@
 // bundle that serves sil web.
 
 import { parentPort } from "node:worker_threads";
-import { closeState } from "@sil/statedb";
+import { closeState, withStatePin } from "@sil/statedb";
 import type { OpReply, OpRequest } from "./op-thread.ts";
 import { buildRoutes, handleOp } from "./routes.ts";
 
@@ -16,7 +16,8 @@ async function run(req: Extract<OpRequest, { kind: "op" }>): Promise<OpReply> {
   if (route === undefined) return { id: req.id, ok: false, message: `the op thread has no route for ${url.pathname}` };
   const request = new Request(url, { method: req.method, headers: req.headers, body: req.body });
   // handleOp maps every op error to a response itself, as in the server thread.
-  const response = await handleOp(request, route, url);
+  // One backend for the whole op, as in the server thread.
+  const response = await withStatePin(() => handleOp(request, route, url));
   return { id: req.id, ok: true, status: response.status, headers: [...response.headers], body: await response.arrayBuffer() };
 }
 

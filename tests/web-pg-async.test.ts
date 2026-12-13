@@ -6,6 +6,7 @@
 // SIL_TEST_STATE_PG_DSN set.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -263,24 +264,61 @@ describe.skipIf(pgDsn === null)("sil web on postgres while a state call waits on
     const done = await pending;
     console.log(`timing: /api/ops ${ops.ms.toFixed(1)} ms after the mid-request switch`);
     expect({ status: ops.status, fast: ops.ms < UNBLOCKED_MS }).toEqual({ status: 200, fast: true });
-    // The op that was dispatched on SQLite is refused before it connects, never run on postgres here.
-    expect({ status: done.status, detail: JSON.parse(done.body).detail }).toEqual({
-      status: 503,
-      detail: "state.backend changed to postgres while this request ran in the web server thread; nothing was sent, retry it",
-    });
+    // The op keeps the backend it started on; the switch applies from the next op.
+    expect({ status: done.status, body: JSON.parse(done.body) }).toEqual({ status: 200, body: { "a-two": "b-two" } });
   }, 30_000);
 
-  test.each(cases)("from %s: switching back to sqlite releases the op thread's postgres session", async (_kind, command) => {
+  const releaseCases = cases.flatMap(([kind, command]) =>
+    ["/api/aliases/get?world=default", "/api/health/build"].map((probe) => [kind, probe, command] as [string, string, string[]]),
+  );
+  test.each(releaseCases)("from %s: switching back to sqlite releases the op thread's postgres session on the next %s", async (_kind, probe, command) => {
     const before = new Set(await stateSessionPids());
     const base = await startServer(command);
     expect(await timed(setAliases(base, { "a-one": "b-one" }))).toMatchObject({ status: 200 });
     const ours = (await stateSessionPids()).filter((pid) => !before.has(pid));
     expect(ours.length).toBe(1);
     writeFileSync(join(tmp, "config", "config.yaml"), "state:\n  backend: sqlite\n");
-    expect(await timed(() => fetch(`${base}/api/aliases/get?world=default`, { headers }))).toMatchObject({ status: 200 });
+    expect(await timed(() => fetch(`${base}${probe}`, { headers }))).toMatchObject({ status: 200 });
     // Well inside the backend's own 60 s idle release.
     const gone = await eventually(async () => !(await stateSessionPids()).includes(ours[0]!), 5000);
     expect(gone).toBe(true);
+  }, 30_000);
+
+  test.each(cases)("from %s: an op on the op thread keeps its postgres backend when config.yaml switches to sqlite mid-op", async (_kind, command) => {
+    const base = await startServer(command);
+    expect(await timed(setAliases(base, { "a-one": "b-one" }))).toMatchObject({ status: 200 });
+    held = separateConnection();
+    await held.unsafe(`BEGIN; SELECT pg_advisory_xact_lock(${writerLockKey(schema)})`);
+    const pending = timed(setAliases(base, { "a-two": "b-two" }));
+    expect(await eventually(stateSessionWaitsOnLock)).toBe(true);
+    // The write is under way on postgres; its read-back comes after the switch.
+    writeFileSync(join(tmp, "config", "config.yaml"), "state:\n  backend: sqlite\n");
+    await held.unsafe("COMMIT");
+    const done = await pending;
+    expect({ status: done.status, body: JSON.parse(done.body) }).toEqual({ status: 200, body: { "a-two": "b-two" } });
+    // The switch applies from the next op on: sqlite holds no aliases.
+    const next = await timed(() => fetch(`${base}/api/aliases/get?world=default`, { headers }));
+    expect({ status: next.status, body: JSON.parse(next.body) }).toEqual({ status: 200, body: {} });
+  }, 30_000);
+
+  test.each(cases)("from %s: an op on the server thread keeps its sqlite backend when config.yaml switches to postgres mid-op", async (_kind, command) => {
+    writeFileSync(join(tmp, "config", "config.yaml"), "state:\n  backend: sqlite\n");
+    const base = await startServer(command);
+    expect(await timed(setAliases(base, { "a-one": "b-one" }))).toMatchObject({ status: 200 });
+    // Hold the SQLite write lock so the op's write waits (busy_timeout 2 s).
+    const db = new Database(join(tmp, "state", "loop-state.sqlite"));
+    try {
+      db.run("BEGIN IMMEDIATE");
+      const pending = timed(setAliases(base, { "a-two": "b-two" }));
+      await Bun.sleep(300);
+      writeFileSync(join(tmp, "config", "config.yaml"), pgConfigYaml(schema));
+      await Bun.sleep(100);
+      db.run("ROLLBACK");
+      const done = await pending;
+      expect({ status: done.status, body: JSON.parse(done.body) }).toEqual({ status: 200, body: { "a-two": "b-two" } });
+    } finally {
+      db.close();
+    }
   }, 30_000);
 
   test.each(cases)("from %s: health.build reports the server process's own start on postgres", async (_kind, command) => {

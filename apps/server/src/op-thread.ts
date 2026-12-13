@@ -6,18 +6,19 @@
 // in the server's own thread, as before.
 //
 // Which thread runs an op is decided when its headers arrive, and config.yaml
-// can change before the op reaches state. So the server thread does not rely
-// on that decision: while it runs an op, statedb refuses postgres there
-// (setStateBackendGuard), and the op fails with a ConfigError instead of
-// blocking. A switch back to SQLite tells the thread to close its postgres
-// session.
+// can change before the op reaches state. Each op runs in withStatePin: its
+// first state call picks the backend and the rest of the op keeps it, so a
+// switch applies from the next op. The server thread also refuses postgres
+// outright (setStateBackendGuard), as a backstop: a state call there fails
+// with a ConfigError instead of blocking. A dispatch that finds config.yaml
+// off postgres tells the thread to close its postgres session.
 //
 // The thread runs the same handleOp as the server thread: the error mapping,
 // status codes and web.log traces cannot differ between the two paths.
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { ConfigError } from "@sil/core";
-import { configuredBackendKind, setStateBackendGuard } from "@sil/statedb";
+import { ConfigError, fsx, paths } from "@sil/core";
+import { configuredBackendKind, setStateBackendGuard, withStatePin } from "@sil/statedb";
 import { handleOp, mapError, type RouteEntry } from "./routes.ts";
 
 export type OpRequest =
@@ -39,12 +40,15 @@ export class OpThreadError extends Error {
  * server_stale) and never touch state: always in the server thread. */
 export const SERVER_THREAD_OPS: ReadonlySet<string> = new Set(["health.build"]);
 
-/** No reply after this long means the thread is wedged. Above the backend's
- * own worst case (45 s per state call) and above a model call (an endpoint's
- * timeout_s defaults to 240 s): review.revise and artifacts.verify run here too. */
+/** How long a request waits for its reply. Above the backend's own worst
+ * case (45 s per state call) and above a model call (an endpoint's timeout_s
+ * defaults to 240 s): review.revise and artifacts.verify run here too. Only
+ * that request fails; the thread and the ops it is running are left alone,
+ * since one of them may hold the review lock across an await. */
 export const OP_DEADLINE_MS = 10 * 60_000;
 
-export const REFUSED_ON_SERVER_THREAD = "state.backend changed to postgres while this request ran in the web server thread; nothing was sent, retry it";
+export const REFUSED_ON_SERVER_THREAD =
+  "state.backend changed to postgres while this request ran in the web server thread; it may have been partly applied, so refresh before retrying";
 
 const onServerThread = new AsyncLocalStorage<true>();
 
@@ -80,8 +84,10 @@ export class OpThread {
   private nextId = 1;
   private readonly deadlineMs: number;
   private readonly createWorker: (url: URL) => Worker;
-  /** An op ran on the thread since its state was last released. */
+  /** An op was sent to the thread since its state was last released. */
   private mayHoldState = false;
+  /** Tests only: release messages tried. */
+  releaseAttempts = 0;
 
   constructor(
     private readonly url: URL = opWorkerUrl(),
@@ -96,7 +102,10 @@ export class OpThread {
     worker.addEventListener("message", (event: MessageEvent<OpReply>) => {
       const reply = event.data;
       const waiting = this.pending.get(reply.id);
-      if (waiting === undefined) return;
+      if (waiting === undefined) {
+        logWeb(`WARN the op thread replied to request ${reply.id} after its deadline; reply dropped`);
+        return;
+      }
       this.pending.delete(reply.id);
       clearTimeout(waiting.timer);
       waiting.resolve(reply);
@@ -127,17 +136,18 @@ export class OpThread {
     const worker = (this.worker ??= this.spawn());
     const id = this.nextId++;
     const message: OpRequest = { kind: "op", id, url: request.url, method: request.method, headers: [...request.headers], body };
-    this.mayHoldState = true;
     const reply = await new Promise<OpReply>((resolve, reject) => {
-      // A missed deadline is never retried: the op may have run, a write included.
-      const timer = setTimeout(
-        () => this.fail(worker, `outcome unknown: no reply from the op thread within ${this.deadlineMs / 1000} s; it was restarted, and the op may or may not have run`),
-        this.deadlineMs,
-      );
+      // A missed deadline is never retried: the op may have run, a write
+      // included, and may still be running.
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        reject(new OpThreadError(`outcome unknown: no reply from the op thread within ${this.deadlineMs / 1000} s; the op may or may not have run, and may still be running`));
+      }, this.deadlineMs);
       (timer as unknown as { unref?: () => void }).unref?.();
       this.pending.set(id, { resolve, reject, timer });
       try {
         worker.postMessage(message, body === null ? [] : [body]);
+        this.mayHoldState = true;
       } catch (error) {
         this.pending.delete(id);
         clearTimeout(timer);
@@ -148,11 +158,18 @@ export class OpThread {
     return new Response(reply.body, { status: reply.status, headers: reply.headers });
   }
 
-  /** Ask the thread to close its state backends, once per stretch of ops. */
+  /** Ask the thread to close its state backends, once per stretch of ops.
+   * A failed send is logged and tried again on the next call; it never fails
+   * the request that triggered it. */
   releaseState(): void {
     if (!this.mayHoldState || this.worker === null) return;
-    this.mayHoldState = false;
-    this.worker.postMessage({ kind: "release" } satisfies OpRequest);
+    this.releaseAttempts += 1;
+    try {
+      this.worker.postMessage({ kind: "release" } satisfies OpRequest);
+      this.mayHoldState = false;
+    } catch (error) {
+      logWeb(`WARN cannot ask the op thread to close its state: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /** Tests only. */
@@ -163,8 +180,12 @@ export class OpThread {
 
 let thread: OpThread | null = null;
 
+function logWeb(line: string): void {
+  fsx.appendLine(paths.logFile("web"), `${fsx.nowIso()} ${line}`);
+}
+
 function onThisThread(request: Request, route: RouteEntry, url: URL): Promise<Response> {
-  return onServerThread.run(true, () => handleOp(request, route, url));
+  return onServerThread.run(true, () => withStatePin(() => handleOp(request, route, url)));
 }
 
 /** Run one op route: on the op thread when config.yaml selects postgres,
@@ -172,17 +193,14 @@ function onThisThread(request: Request, route: RouteEntry, url: URL): Promise<Re
  * here, exactly as before this thread existed: the op reports that error
  * itself, and the guard above keeps postgres off this thread either way. */
 export async function dispatchOp(request: Request, route: RouteEntry, url: URL): Promise<Response> {
-  if (SERVER_THREAD_OPS.has(route.name)) return onThisThread(request, route, url);
   let kind: string;
   try {
     kind = configuredBackendKind();
   } catch {
     return onThisThread(request, route, url);
   }
-  if (kind !== "postgres") {
-    thread?.releaseState();
-    return onThisThread(request, route, url);
-  }
+  if (kind !== "postgres") thread?.releaseState();
+  if (kind !== "postgres" || SERVER_THREAD_OPS.has(route.name)) return onThisThread(request, route, url);
   thread ??= new OpThread();
   try {
     return await thread.run(request);

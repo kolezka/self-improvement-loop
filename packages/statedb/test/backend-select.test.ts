@@ -303,3 +303,25 @@ describe("setStateBackendGuard", () => {
     expect(caught(() => readRecords("usage_events", "tolerant", "default"))).toBe(refusal);
   });
 });
+
+describe("withStatePin", () => {
+  test("keeps the backend it started with across a config.yaml switch; the switch applies to the next run", () => {
+    writeConfig("state:\n  backend: sqlite\n");
+    process.env[DSN_ENV] = REFUSED_DSN;
+    const inside = statedb.withStatePin(() => {
+      appendRecord("usage_events", { ts: "t1", session_id: "s" }, "default");
+      writeConfig(`state:\n  backend: postgres\n  dsn_env: ${DSN_ENV}\n`);
+      return readRecords("usage_events", "tolerant", "default").records.length;
+    });
+    expect(inside).toBe(1);
+    // Outside the pin the switch is live: postgres, which refuses to connect here.
+    expect(caught(() => appendRecord("usage_events", { ts: "t2", session_id: "s" }, "default"))).toBeInstanceOf(StateWriteError);
+  });
+
+  test("a config.yaml that cannot be read at the start is reported by the first state call, not by the pin", () => {
+    writeConfig("state: [not, a, mapping\n");
+    const ran = statedb.withStatePin(() => ({ ok: true, error: caught(() => readRecords("usage_events", "tolerant", "default")) }));
+    expect(ran.ok).toBe(true);
+    expect(ran.error).toBeInstanceOf(ConfigError);
+  });
+});

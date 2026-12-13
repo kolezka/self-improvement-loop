@@ -4,6 +4,11 @@
 // tests/web-pg-async.test.ts.
 
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { paths } from "@sil/core";
+import { Lock } from "@sil/core/worker-lock";
 import { OpThread, OpThreadError, opWorkerUrl } from "../src/op-thread.ts";
 
 const FAILING = new URL("./fixtures/failing-op-worker.ts", import.meta.url);
@@ -29,20 +34,36 @@ describe("OpThread", () => {
     expect(opWorkerUrl("file:///p/dist/cli.js").href).toBe("file:///p/dist/op-worker.js");
   });
 
-  test("a request with no reply by its deadline fails as outcome unknown, with every other request on that thread, and the next one gets a fresh thread", async () => {
-    const thread = new OpThread(FAILING, { deadlineMs: 300 });
-    const settle = (p: Promise<Response>) => p.then(() => null, (error: unknown) => error);
-    const [first, second] = await Promise.all([
-      settle(thread.run(new Request("http://127.0.0.1/api/x?fail=drop"))),
-      settle(thread.run(new Request("http://127.0.0.1/api/x?fail=drop"))),
-    ]);
-    for (const error of [first, second]) {
-      expect(error).toBeInstanceOf(OpThreadError);
-      expect((error as Error).message).toMatch(/^outcome unknown: no reply from the op thread within 0\.3 s/);
+  test("a request past its deadline fails alone as outcome unknown: the thread, and the review lock another op holds, are left alone", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "sil-op-thread-"));
+    const saved = process.env["SIL_STATE_DIR"];
+    process.env["SIL_STATE_DIR"] = join(tmp, "state");
+    try {
+      const thread = new OpThread(FAILING, { deadlineMs: 450 });
+      const settle = (p: Promise<Response>) => p.then(async (r) => ({ status: r.status, body: await r.text() }), (error: unknown) => error);
+      // The late request expires at 450 ms, while the holder has the lock (300 to 700 ms).
+      const lateRun = settle(thread.run(new Request("http://127.0.0.1/api/x?fail=late")));
+      await Bun.sleep(300);
+      const holder = settle(thread.run(new Request("http://127.0.0.1/api/x?fail=lock")));
+      const late = await lateRun;
+      expect(late).toBeInstanceOf(OpThreadError);
+      expect((late as Error).message).toMatch(/^outcome unknown: no reply from the op thread within 0\.45 s/);
+      // The op holding the lock finishes on the same thread and releases it.
+      expect(await holder).toEqual({ status: 200, body: "locked" });
+      const lock = new Lock(paths.workerLockFile());
+      expect(() => lock.acquire()).not.toThrow();
+      lock.release();
+      // The late reply (at 900 ms) is dropped and logged, never delivered to anyone.
+      await Bun.sleep(300);
+      expect(readFileSync(paths.logFile("web"), "utf8")).toMatch(/WARN the op thread replied to request \d+ after its deadline; reply dropped/);
+      const again = await thread.run(new Request("http://127.0.0.1/api/x"));
+      expect({ status: again.status, body: await again.text() }).toEqual({ status: 200, body: "echo" });
+    } finally {
+      if (saved === undefined) delete process.env["SIL_STATE_DIR"];
+      else process.env["SIL_STATE_DIR"] = saved;
+      rmSync(tmp, { recursive: true, force: true });
     }
-    const again = await thread.run(new Request("http://127.0.0.1/api/x"));
-    expect({ status: again.status, body: await again.text() }).toEqual({ status: 200, body: "echo" });
-  }, 3000);
+  }, 5000);
 
   test("a send that throws fails that request and leaves nothing pending", async () => {
     const refusing = { postMessage: () => { throw new DOMException("could not clone", "DataCloneError"); }, addEventListener: () => {}, terminate: () => {}, unref: () => {} };
@@ -61,5 +82,44 @@ describe("OpThread", () => {
     } finally {
       delete process.env["SIL_OPTHREAD_PROBE"];
     }
+  });
+
+  /** A stand-in thread that answers ops and can refuse either kind of send. */
+  function fakeWorker(refuse: { op?: boolean; release?: boolean }) {
+    const sent: string[] = [];
+    let onMessage: ((event: MessageEvent) => void) | null = null;
+    const worker = {
+      postMessage(message: { kind: string; id?: number }) {
+        if (refuse[message.kind as "op" | "release"]) throw new DOMException("could not clone", "DataCloneError");
+        sent.push(message.kind);
+        if (message.kind === "op") {
+          const body = new TextEncoder().encode("echo").buffer;
+          queueMicrotask(() => onMessage?.({ data: { id: message.id, ok: true, status: 200, headers: [], body } } as MessageEvent));
+        }
+      },
+      addEventListener(type: string, fn: (event: MessageEvent) => void) {
+        if (type === "message") onMessage = fn;
+      },
+      terminate() {},
+      unref() {},
+    };
+    return { worker: worker as unknown as Worker, sent };
+  }
+
+  test("a release the thread cannot be sent is logged, never thrown, and tried again next time", async () => {
+    const fake = fakeWorker({ release: true });
+    const thread = new OpThread(FAILING, { createWorker: () => fake.worker });
+    expect((await thread.run(new Request("http://127.0.0.1/api/x"))).status).toBe(200);
+    expect(() => thread.releaseState()).not.toThrow();
+    expect(() => thread.releaseState()).not.toThrow();
+    expect(thread.releaseAttempts).toBe(2);
+  });
+
+  test("an op that was never sent does not mark the thread as holding state", async () => {
+    const fake = fakeWorker({ op: true });
+    const thread = new OpThread(FAILING, { createWorker: () => fake.worker });
+    await thread.run(new Request("http://127.0.0.1/api/x")).catch(() => undefined);
+    thread.releaseState();
+    expect({ sent: fake.sent, attempts: thread.releaseAttempts }).toEqual({ sent: [], attempts: 0 });
   });
 });

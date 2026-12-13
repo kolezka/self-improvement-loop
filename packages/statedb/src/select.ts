@@ -4,6 +4,7 @@
 // and so releases a postgres connection. A backend that is configured but not
 // registered in this build fails loud; nothing falls back to SQLite.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { type Config, ConfigError, loadConfig, paths, type StateBackendKind, stateBackendChoice } from "@sil/core";
@@ -63,10 +64,38 @@ function backendFor(cfg: Config, configure = true): StateBackend {
   return entry.backend;
 }
 
-/** The backend config.yaml selects. Throws ConfigError when config.yaml
- * cannot be read, when postgres has no DSN, and when the selected backend is
- * not part of this build. */
+/** The backend config.yaml selects, or inside withStatePin the one pinned
+ * for that run. Throws ConfigError when config.yaml cannot be read, when
+ * postgres has no DSN, and when the selected backend is not part of this
+ * build. */
 export function stateBackend(): StateBackend {
+  const pin = pins.getStore();
+  if (pin?.backend) return pin.backend;
+  const backend = resolveBackend();
+  if (pin) pin.backend = backend;
+  return backend;
+}
+
+const pins = new AsyncLocalStorage<{ backend: StateBackend | null }>();
+
+/** Run `fn` with one backend for all of it: the backend config.yaml selects
+ * when `fn` starts, kept by every state call inside even if config.yaml
+ * changes meanwhile; a switch takes effect from the next pinned run. sil web
+ * runs each op in one, so an op never writes to one backend and reads back
+ * from another. When no backend can be picked at the start (config.yaml
+ * unreadable, or the guard refuses), the first state call inside picks it,
+ * and raises that error itself: an op that touches no state still runs. */
+export function withStatePin<T>(fn: () => T): T {
+  const pin: { backend: StateBackend | null } = { backend: null };
+  try {
+    pin.backend = resolveBackend();
+  } catch {
+    pin.backend = null;
+  }
+  return pins.run(pin, fn);
+}
+
+function resolveBackend(): StateBackend {
   const configPath = resolve(paths.configFile());
   const stamp = configStamp(configPath);
   if (stamp !== null && selected !== null && selected.configPath === configPath && selected.stamp === stamp) {

@@ -726,17 +726,17 @@ the values taken before, and update the operations notes.
 
 ### Open questions
 
-1. Round trip time from the gateway to its database, the server version, the connection limit, whether
-   the DSN goes through a pooler, and which role the gateway DSN uses.
-2. Own database or a schema in the OpenClaw database (section 4.2).
-3. Does anything on the gateway run Claude Code hooks, and which Bun version is installed there?
-4. Does `DATA/curation/curation.sqlite` exist on the gateway? If not, Phase 7 can start as a guard that
-   refuses to create it on a postgres host.
-5. Where does the second copy of the pre cutover file go, and for how long is it kept?
-6. Does the policy forbid sil from reading OpenClaw's own anchor file with `bun:sqlite`
-   [V packages/openclaw/src/store.ts:75-78]? Avoiding it means getting the schema name another way.
-7. Will anything outside sil read the `sil` schema? It is private: columns and the spill delay can
-   change between releases.
+1. Answered 2026-12-13: a managed PostgreSQL 18, a few milliseconds away, with connection headroom and
+   no transaction pooler. The gateway role may create schemas but not databases.
+2. Decided 2026-12-13: a `sil` schema in the OpenClaw database, with the gateway's DSN.
+3. Answered 2026-12-13: no Claude Code hooks or plugins are enabled for the gateway user; sil runs on
+   Bun 1.4.2.
+4. Answered 2026-12-13: `DATA/curation` does not exist on the gateway.
+5. Decided 2026-12-13: the sealed `loop-state.sqlite.migrated-<stamp>` stays on the gateway, and a
+   checksummed second copy goes to the operator's machine; both are kept 30 days.
+6. Decided 2026-12-13: sil must not read OpenClaw's anchor file. The schema name comes from config
+   (Phase 7).
+7. Decided 2026-12-13: nothing outside sil reads the `sil` schema; it stays private.
 8. Decided 2026-12-13: "last wins" for a duplicated `ref` or `kind` is a declared change on both
    backends (3.2 item 3).
 9. Decided 2026-12-13: `sil web` must not stall on a state call (2.2). No capped stall. Built as an op

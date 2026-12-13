@@ -473,26 +473,27 @@ function importTail(db: ImportDb, ref: StoreRef, row: ImportRow, bytes: Buffer):
  * bytes: more than the sealed segments the hook keeps, plus the open file and P. */
 const RECHECKED_BACKUPS = SPILL_MAX_SEGMENTS + 2;
 
-/** Import whatever a writer appended to a backup past its row's size. A hook
- * opens the open spill file, then writes (appendFileSync): a writer that
- * opened it before the claim rename writes into the claimed inode, and that
- * inode becomes the backup. Inside the caller's write transaction. Only the
- * row's own inode is read, and only when its recorded bytes are still its
- * prefix; anything else is left for `sil state status`, which shows it as
- * changed. Repeats until the size holds still. */
+/** Import what a writer appended to a backup past its row's size, once. A
+ * hook opens the open spill file, then writes (appendFileSync): a writer
+ * that opened it before the claim rename writes into the claimed inode, and
+ * that inode becomes the backup. Inside the caller's write transaction, so
+ * the work under the writer lock is bounded: one stat, and at most one read
+ * of the backup. Growth after that stat is left for the next import pass,
+ * which rechecks the newest backups (sweepBackups, grownBackupRefs). Only
+ * the row's own inode is read, and only when its recorded bytes are still
+ * its prefix; anything else is left for `sil state status`, which shows it
+ * as changed. */
 function importGrownBackup(db: ImportDb, ref: StoreRef, rowId: number, counts: Counts): void {
-  for (;;) {
-    const row = db.importRow(rowId);
-    if (!row.backup_path) return;
-    const at = statOrNull(row.backup_path);
-    if (at === null || at.dev !== row.dev || at.ino !== row.ino || at.size <= row.size) return;
-    const bytes = importIo.readFile(row.backup_path);
-    if (bytes.length <= row.size || sha256(bytes.subarray(0, row.size)) !== row.sha256) return;
-    const more = importTail(db, ref, row, bytes);
-    counts.imported += more.imported;
-    counts.quarantined += more.quarantined;
-    counts.blank += more.blank;
-  }
+  const row = db.importRow(rowId);
+  if (!row.backup_path) return;
+  const at = statOrNull(row.backup_path);
+  if (at === null || at.dev !== row.dev || at.ino !== row.ino || at.size <= row.size) return;
+  const bytes = importIo.readFile(row.backup_path);
+  if (bytes.length <= row.size || sha256(bytes.subarray(0, row.size)) !== row.sha256) return;
+  const more = importTail(db, ref, row, bytes);
+  counts.imported += more.imported;
+  counts.quarantined += more.quarantined;
+  counts.blank += more.blank;
 }
 
 /** The second guard against late writers: bytes a stalled writer put into a
@@ -607,7 +608,8 @@ function finalize(db: ImportDb, ref: StoreRef, target: Claimable, rowId: number,
       if (statOrNull(row.backup_path)) throw new Refused("import backup already exists");
       importIo.rename(claim, row.backup_path);
       // Bytes appended after the size check above, before or after the
-      // rename, sit in the backup now: import them before the commit.
+      // rename, sit in the backup now: one look before the commit takes
+      // what is there; anything later waits for the next import pass.
       importGrownBackup(db, ref, row.id, counts);
       db.commit();
       return row.backup_path;

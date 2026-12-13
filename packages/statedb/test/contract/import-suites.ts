@@ -5,7 +5,7 @@
 
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fsx, paths, StateReadError } from "@sil/core";
 import {
@@ -526,6 +526,55 @@ const spill: ContractSuite = {
       const result = importAll();
       expect(result.failures).toEqual([]);
       expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }, { h: 2 }]);
+    });
+
+    test("a steady writer on a pre-opened descriptor: each locked pass reads the backup at most once, and later passes import every record once", () => {
+      touch();
+      const open = join(spillDirOf(STREAMS.usage_events.legacyPath(null)), "current.jsonl");
+      seedRaw(open, '{"w":0}\n');
+      // Opened before any claim: every write lands in the inode the import renames to its backup.
+      const fd = openSync(open, "a");
+      const total = 20;
+      let written = 1;
+      const write = (): void => {
+        if (written >= total) return;
+        writeSync(fd, `{"w":${written}}\n`);
+        written += 1;
+      };
+      let reads = 0;
+      setImportIoForTest({
+        stat: (path) => {
+          if (path.includes(".imported-")) write();
+          return statSync(path);
+        },
+        readFile: (path) => {
+          if (path.includes(".imported-")) {
+            reads += 1;
+            write();
+          }
+          return readFileSync(path);
+        },
+        rename: (from, to) => renameSync(from, to),
+      });
+      const perPass: number[] = [];
+      try {
+        readRecords("usage_events", "strict");
+        perPass.push(reads);
+        // The writer keeps writing on every look at its file; explicit passes take the rest.
+        for (let pass = 0; pass < 3 * total; pass++) {
+          reads = 0;
+          const result = importAll();
+          perPass.push(reads);
+          if (written >= total && result.outcomes.length === 0) break;
+        }
+      } finally {
+        setImportIoForTest(null);
+        closeSync(fd);
+      }
+      expect(written).toBe(total);
+      // The bound on work under the lock: one restat and at most one tail read per pass.
+      expect(Math.max(...perPass)).toBeLessThanOrEqual(1);
+      expect(readRecords("usage_events", "strict").records).toEqual(Array.from({ length: total }, (_, w) => ({ w })));
     });
 
     test("a backup recheck that fails reports nothing it rolled back", () => {

@@ -10,7 +10,7 @@
 // window and events come from the same snapshot. The DSN never reaches a log
 // or an error message.
 
-import { readFileSync } from "node:fs";
+import { CLIENT_ONLY_PARAMS, driverUrl, type PgTls, scrubDsn, tlsOption as sharedTlsOption } from "@sil/core/pg-url";
 import { SQL } from "bun";
 import {
   decodeSessionRows,
@@ -62,67 +62,18 @@ export function requireDsn(agentId: string, schema: string, env: NodeJS.ProcessE
   return dsn;
 }
 
-/** TLS for Bun.SQL. A mode in the `tls` option beats the URL's sslmode, so
- * a DSN with sslmode=require (encrypt, never verify) is verified unless the
- * operator opts out. sslmode=disable is honoured: no TLS at all. */
-export function tlsOption(dsn: string, env: NodeJS.ProcessEnv): false | "require" | { rejectUnauthorized: true; ca?: string } {
-  let sslmode: string | null = null;
-  try {
-    sslmode = new URL(dsn).searchParams.get("sslmode");
-  } catch {
-    throw new StoreUnavailableError(`${dsnEnvName(env)} is not a postgres:// URL`);
-  }
-  if (env[TLS_INSECURE_ENV] === "1") return "require";
-  const caFile = env[CA_FILE_ENV]?.trim();
-  if (caFile) {
-    let ca: string;
-    try {
-      ca = readFileSync(caFile, "utf8");
-    } catch (err) {
-      throw new StoreUnavailableError(`${CA_FILE_ENV}: cannot read ${caFile}: ${(err as Error).message}`);
-    }
-    return { rejectUnauthorized: true, ca };
-  }
-  if (sslmode === "disable") return false;
-  return { rejectUnauthorized: true };
+/** TLS for Bun.SQL, from the OpenClaw reader's variables (see @sil/core/pg-url). */
+export function tlsOption(dsn: string, env: NodeJS.ProcessEnv): PgTls {
+  return sharedTlsOption(dsn, {
+    dsnName: dsnEnvName(env),
+    insecure: env[TLS_INSECURE_ENV] === "1",
+    caFile: env[CA_FILE_ENV],
+    caFileName: CA_FILE_ENV,
+    fail: (message) => new StoreUnavailableError(message),
+  });
 }
 
-/** Remove the DSN and its password from a driver message before it travels. */
-export function scrubDsn(message: string, dsn: string): string {
-  let out = message.split(dsn).join("<dsn>");
-  try {
-    const password = new URL(dsn).password;
-    if (password) {
-      for (const p of new Set([password, decodeURIComponent(password)])) if (p) out = out.split(p).join("<redacted>");
-    }
-  } catch {
-    // not a URL: the whole-string replacement above is all we can do
-  }
-  return out;
-}
-
-/** URL query parameters that only node-pg understands. Bun.SQL sends unknown
- * parameters to the server at startup, which refuses them, so OpenClaw's own
- * DSN (`uselibpqcompat=true`) could not connect. */
-export const CLIENT_ONLY_PARAMS = ["uselibpqcompat"] as const;
-
-/** The DSN Bun.SQL gets: the same URL without node-pg-only parameters. */
-export function driverUrl(dsn: string): string {
-  let url: URL;
-  try {
-    url = new URL(dsn);
-  } catch {
-    return dsn;
-  }
-  let changed = false;
-  for (const name of CLIENT_ONLY_PARAMS) {
-    if (url.searchParams.has(name)) {
-      url.searchParams.delete(name);
-      changed = true;
-    }
-  }
-  return changed ? url.toString() : dsn;
-}
+export { CLIENT_ONLY_PARAMS, driverUrl, scrubDsn };
 
 export const connectPg: PgConnect = async (dsn, env) => {
   const sql = new SQL({

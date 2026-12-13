@@ -75,7 +75,7 @@ function cfg(worlds: World[]): Config {
       auto_kick: true,
     },
     web: { port: 8766, host: "127.0.0.1", allowed_hosts: [] },
-    alias_semantic: AliasSemanticConfig.parse({}), state: { backend: "sqlite", dsn_env: "SIL_STATE_DATABASE_DSN" },
+    alias_semantic: AliasSemanticConfig.parse({}), state: { backend: "sqlite", dsn_env: "SIL_STATE_DATABASE_DSN", schema: "sil" },
   };
 }
 

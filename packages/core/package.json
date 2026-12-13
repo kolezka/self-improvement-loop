@@ -29,7 +29,8 @@
     "./redact": "./src/redact.ts",
     "./control-protocol": "./src/control-protocol.ts",
     "./control-mutation": "./src/control-mutation.ts",
-    "./lesson-curation-wire": "./src/lesson-curation-wire.ts"
+    "./lesson-curation-wire": "./src/lesson-curation-wire.ts",
+    "./pg-url": "./src/pg-url.ts"
   },
   "dependencies": {
     "yaml": "^2.9.1",

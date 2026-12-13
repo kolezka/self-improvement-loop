@@ -450,7 +450,7 @@ describe("aliases in loop state", () => {
     const dest = await exportAliasesFromHostA();
     const bundleConfig = join(dest, "config", "config.yaml");
     const { ConfigError, paths, saveConfig } = await import("@sil/core");
-    saveConfig({ ...loadConfig(bundleConfig), state: { backend: "postgres", dsn_env: "SIL_TEST_BUNDLE_DSN" } }, bundleConfig);
+    saveConfig({ ...loadConfig(bundleConfig), state: { backend: "postgres", dsn_env: "SIL_TEST_BUNDLE_DSN", schema: "sil" } }, bundleConfig);
     expect(loadConfig(bundleConfig).state.backend).toBe("postgres");
     useRoots("hostB");
     delete process.env["SIL_TEST_BUNDLE_DSN"];

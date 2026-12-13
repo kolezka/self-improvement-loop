@@ -91,7 +91,8 @@ parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: Shared
       throw error;
     }
     const state = rows[0]?.["backend_state"];
-    if (state !== READY) throw new NotReady(`backend_state is ${state === null || state === undefined ? "unset" : JSON.stringify(state)}, not ready`);
+    const accepted = init.acceptState ?? READY;
+    if (state !== accepted) throw new NotReady(`backend_state is ${state === null || state === undefined ? "unset" : JSON.stringify(state)}, not ${accepted}`);
     const version = storedVersion(rows[0]?.["schema_version"]);
     if (version === PG_SCHEMA_VERSION) return;
     await c.unsafe(writeOpener(init.schema));

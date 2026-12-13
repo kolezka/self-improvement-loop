@@ -14,6 +14,9 @@ export interface BridgeInit {
   /** The worker releases its reservation after this long without a request. */
   idleReleaseMs: number;
   connectTimeoutS: number;
+  /** The meta.backend_state a handle works in. Only migrate-backend's
+   * verifier sets it, to read a schema it is filling or draining. */
+  acceptState?: string;
 }
 
 export interface Step {

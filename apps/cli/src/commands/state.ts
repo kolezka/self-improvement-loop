@@ -14,6 +14,7 @@ import {
   stateStatus,
   STREAMS,
 } from "@sil/statedb";
+import { MigrateError, migrateBackend } from "@sil/statedb/migrate-backend";
 
 // Per-world streams have their own block, one line per world.
 const STREAM_NAMES = (Object.keys(STREAMS) as Stream[]).filter((stream) => !STREAMS[stream].perWorld) as GlobalStream[];
@@ -143,6 +144,38 @@ export function cmdStateQuarantine(opts: { drop?: string; world?: string }): num
   }
   for (const e of entries) {
     console.log(`${named(e.store, e.world).padEnd(16)} line ${String(e.lineNo ?? "?").padStart(6)}  ${e.reason}  (${e.source})`);
+  }
+  return 0;
+}
+
+export async function cmdStateMigrateBackend(opts: { to?: string; dryRun?: boolean; resume?: boolean; json?: boolean }): Promise<number> {
+  if (opts.to !== "postgres" && opts.to !== "sqlite") {
+    console.error("error: --to must be postgres or sqlite");
+    return 2;
+  }
+  let result: Awaited<ReturnType<typeof migrateBackend>>;
+  try {
+    result = await migrateBackend({ to: opts.to, dryRun: opts.dryRun === true, resume: opts.resume === true });
+  } catch (error) {
+    if (!(error instanceof MigrateError)) throw error;
+    if (opts.json) console.log(JSON.stringify({ ok: false, error: error.message }, null, 2));
+    else console.error(`error: ${error.message}`);
+    return 1;
+  }
+  if (opts.json) {
+    console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+    return 0;
+  }
+  console.log(result.message);
+  const p = result.parity;
+  if (p !== null) {
+    for (const [table, side] of Object.entries(p.source)) console.log(`  ${table.padEnd(16)} ${String(side.rows).padStart(7)} rows  sha256 ${side.sha256.slice(0, 16)}`);
+    console.log(`  readers compared: ${p.readers ?? "skipped (dry run)"}, positive controls: ${p.positiveControls}`);
+  }
+  if (result.reportPath !== null) console.log(`parity report: ${result.reportPath}`);
+  if (result.restart.length > 0) {
+    console.log("next:");
+    for (const line of result.restart) console.log(`  ${line}`);
   }
   return 0;
 }

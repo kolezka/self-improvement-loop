@@ -7,7 +7,7 @@ import { dirname, resolve } from "node:path";
 import { fsx, paths, StateWriteError } from "@sil/core";
 import { probeFilesystem } from "@sil/core/fs-probe";
 import { type ImportAllResult, importAllOn, isBusy } from "./import.ts";
-import { MIGRATIONS, SCHEMA_VERSION } from "./migrations.ts";
+import { MIGRATIONS, migratedAt, migratedError, SCHEMA_VERSION } from "./migrations.ts";
 
 const BUSY_TIMEOUT_MS = 2000;
 
@@ -103,7 +103,7 @@ export function recordProbe(db: Database, probe: Probe): void {
 const unsupported = (reason: string): StateWriteError => new StateWriteError(`loop state: unsupported filesystem (${reason})`);
 
 /** Probe the STATE dir itself and keep its device as of the probe. */
-function probeDir(dir: string): Probe {
+export function probeDir(dir: string): Probe {
   const dev = statSync(dir).dev;
   const fsClass = probeFilesystem(dir);
   if (fsClass !== "local") throw unsupported(fsClass);
@@ -127,11 +127,25 @@ export function connect(path: string, busyMs = BUSY_TIMEOUT_MS): Database {
 export function prepare(db: Database, busyMs = BUSY_TIMEOUT_MS): void {
   const version = userVersion(db);
   if (version > SCHEMA_VERSION) throw newerSchema(version);
+  const migrated = migratedAt(db);
+  if (migrated !== null) throw migratedError(migrated);
   configure(db, busyMs);
   migrate(db);
 }
 
 const OPEN_RETRY_PAUSE_MS = 10;
+
+export const GUARD_DIR_REFUSAL =
+  "loop state: loop-state.sqlite is the guard directory sil state migrate-backend left after moving loop state to postgres; set state.backend: postgres in config.yaml, or run sil state migrate-backend --to sqlite";
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
 
 interface Opened {
   db: Database;
@@ -142,6 +156,8 @@ function openAt(path: string): Opened {
   const dir = dirname(path);
   try {
     fsx.ensureDir(dir);
+    // migrate-backend leaves a directory in the file's place (design 3.5).
+    if (isDirectory(path)) throw new StateWriteError(GUARD_DIR_REFUSAL);
     const probe = probeDir(dir);
     checkSameDevice(dir, probe);
     createFile(path);

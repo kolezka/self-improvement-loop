@@ -1,6 +1,7 @@
 // Alias maps in the aliases table, one row per pair and world. replaceAliases
 // is the single place an alias write checks the one-hop rule.
 
+import type { Database } from "bun:sqlite";
 import { assertOneHop, isSlug, StateWriteError, ValidationError } from "@sil/core";
 import { type DocMode, readStore, storeRef } from "./docs.ts";
 import { ensureImported, reasonOf } from "./import.ts";
@@ -10,14 +11,17 @@ import { STORES } from "./stores.ts";
 /** A world's aliases sorted by alias; {} when it has none (or on any failure in tolerant mode). */
 export function readAliases(world: string, mode: DocMode): Record<string, string> {
   const ref = storeRef("aliases", world);
-  return readStore<Record<string, string>>(ref, mode, {}, (db) => {
-    const rows = db.query("SELECT alias, canonical FROM aliases WHERE world = ? ORDER BY alias").all(ref.world) as {
-      alias: string;
-      canonical: string;
-    }[];
-    // fromEntries defines own keys, so a "__proto__" row is not lost to the setter.
-    return Object.fromEntries(rows.map((row) => [row.alias, row.canonical]));
-  });
+  return readStore<Record<string, string>>(ref, mode, {}, (db) => readAliasesOn(db, ref.world));
+}
+
+/** What readAliases reads, on `db` inside the caller's transaction. `world` is NFC. */
+export function readAliasesOn(db: Database, world: string | null): Record<string, string> {
+  const rows = db.query("SELECT alias, canonical FROM aliases WHERE world = ? ORDER BY alias").all(world) as {
+    alias: string;
+    canonical: string;
+  }[];
+  // fromEntries defines own keys, so a "__proto__" row is not lost to the setter.
+  return Object.fromEntries(rows.map((row) => [row.alias, row.canonical]));
 }
 
 /** Replace every alias of a world. Every key and value must be a pattern

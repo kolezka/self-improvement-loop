@@ -98,6 +98,16 @@ export function strictImportError(stream: Stream, error: unknown, world: string 
 
 const EMPTY = (): ReadResult => ({ records: [], quarantined: 0 });
 
+/** What readRecords reads, on `db` inside the caller's transaction: the
+ * rows in id order and the quarantine count. No import, no mode. */
+export function readRecordsOn(db: Database, ref: StoreRef): ReadResult {
+  const rowsAt = rowsWhere(ref);
+  const quarantineAt = quarantineWhere(ref);
+  const rows = db.query(`SELECT body FROM log_records WHERE ${rowsAt.sql} ORDER BY id`).all(...rowsAt.args) as { body: string }[];
+  const { n } = db.query(`SELECT count(*) AS n FROM quarantine WHERE ${quarantineAt.sql}`).get(...quarantineAt.args) as { n: number };
+  return { records: rows.map((row) => JSON.parse(row.body) as Record<string, unknown>), quarantined: n };
+}
+
 /** Read a stream in append order; a per-world stream reads the rows of
  * `world`. The pending check and import run before the read's snapshot; the
  * rows and the quarantine count come from one snapshot. */
@@ -117,12 +127,8 @@ export function readRecords(stream: Stream, mode: ReadMode, world?: string): Rea
     const db = openState();
     db.run("BEGIN");
     try {
-      const rowsAt = rowsWhere(ref);
-      const quarantineAt = quarantineWhere(ref);
-      const rows = db.query(`SELECT body FROM log_records WHERE ${rowsAt.sql} ORDER BY id`).all(...rowsAt.args) as { body: string }[];
-      const { n } = db.query(`SELECT count(*) AS n FROM quarantine WHERE ${quarantineAt.sql}`).get(...quarantineAt.args) as { n: number };
+      result = readRecordsOn(db, ref);
       db.run("COMMIT");
-      result = { records: rows.map((row) => JSON.parse(row.body) as Record<string, unknown>), quarantined: n };
     } finally {
       if (db.inTransaction) db.run("ROLLBACK");
     }

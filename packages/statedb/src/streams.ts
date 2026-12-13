@@ -4,6 +4,7 @@
 import type { Database } from "bun:sqlite";
 import { fsx, paths, StateReadError, StateWriteError } from "@sil/core";
 import { capRaw, ensureImported, ImportError, reasonOf } from "./import.ts";
+import { insertLogRow, StoredRecord, withDeletePermit } from "./log-row.ts";
 import { openState } from "./open.ts";
 import type { StoreRef } from "./stores.ts";
 import { type Stream, STREAMS } from "./stream-table.ts";
@@ -46,28 +47,6 @@ function quarantineWhere(ref: StoreRef): { sql: string; args: (string | null)[] 
   return ref.world === null ? { sql: "store = ?", args: [ref.store] } : { sql: "store = ? AND world IS ?", args: [ref.store, ref.world] };
 }
 
-/** The one insert for rows a process writes itself (not a legacy import). A
- * record's own string `world` wins unless `pinWorld`; else the row gets `fallbackWorld`. */
-function insertRecord(
-  db: Database,
-  stream: Stream,
-  record: Record<string, unknown>,
-  body: string,
-  recordedAt: string,
-  fallbackWorld: string | null,
-  pinWorld = false,
-): void {
-  const ts = typeof record["ts"] === "string" ? record["ts"] : null;
-  const world = pinWorld || typeof record["world"] !== "string" ? fallbackWorld : record["world"].normalize("NFC");
-  db.query("INSERT INTO log_records (stream, ts, world, body, recorded_at, import_id) VALUES (?, ?, ?, ?, ?, NULL)").run(
-    stream,
-    ts,
-    world,
-    body,
-    recordedAt,
-  );
-}
-
 /** Append one record. `world` is required for a per-world stream and ignored
  * otherwise. Any failure throws StateWriteError starting with the stream's label. */
 export function appendRecord(stream: Stream, record: Record<string, unknown>, world?: string): void {
@@ -76,8 +55,9 @@ export function appendRecord(stream: Stream, record: Record<string, unknown>, wo
   const { ref, label } = target;
   try {
     if (record === null || typeof record !== "object" || Array.isArray(record)) throw new StateWriteError(`${label} cannot be written (not a JSON object)`);
+    const stored = StoredRecord.fromRecord(record);
     ensureImported(ref);
-    insertRecord(openState(), stream, record, JSON.stringify(record), new Date().toISOString(), ref.world);
+    insertLogRow(openState(), stream, stored, new Date().toISOString(), null, ref.world);
   } catch (error) {
     if (error instanceof StateWriteError && error.message.startsWith(label)) throw error;
     throw new StateWriteError(`${label} cannot be written (${reasonOf(error)})`);
@@ -246,9 +226,6 @@ export interface ReplaceResult {
   quarantined: number;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-
 /** Load a bundle's JSONL as the whole stream (one world of a per-world
  * stream), never appended to host rows. A stream that already has rows or
  * quarantine rows is left alone unless `force`, which replaces both in one
@@ -273,7 +250,7 @@ export function replaceStream(stream: Stream, jsonl: string, source: string, for
         db.run("ROLLBACK");
         return { written: false, imported: 0, quarantined: 0 };
       }
-      db.query(`DELETE FROM log_records WHERE ${rowsAt.sql}`).run(...rowsAt.args);
+      withDeletePermit(db, () => db.query(`DELETE FROM log_records WHERE ${rowsAt.sql}`).run(...rowsAt.args));
       db.query(`DELETE FROM quarantine WHERE ${quarantineAt.sql}`).run(...quarantineAt.args);
       const now = new Date().toISOString();
       const quarantine = db.query(
@@ -285,18 +262,13 @@ export function replaceStream(stream: Stream, jsonl: string, source: string, for
         const piece = pieces[i]!;
         const text = piece.trim();
         if (!text) continue;
-        let value: unknown;
-        try {
-          value = JSON.parse(text);
-        } catch {
-          value = undefined;
-        }
-        if (isRecord(value)) {
+        const stored = StoredRecord.fromText(text);
+        if (typeof stored !== "string") {
           // A bundle file's world comes from its path, so a per-world line lands there whatever it names.
-          insertRecord(db, stream, value, text, now, ref.world, STREAMS[stream].perWorld);
+          insertLogRow(db, stream, stored, now, null, ref.world, STREAMS[stream].perWorld);
           result.imported += 1;
         } else {
-          quarantine.run(stream, ref.world, source, i + 1, value === undefined ? "not JSON" : "not a JSON object", capRaw(piece), now);
+          quarantine.run(stream, ref.world, source, i + 1, stored, capRaw(piece), now);
           result.quarantined += 1;
         }
       }

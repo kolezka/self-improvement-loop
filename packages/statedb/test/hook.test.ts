@@ -159,9 +159,9 @@ describe("openForHook returns null and the hook spills", () => {
       fresh();
       withRaw((db) => db.run("PRAGMA user_version = 2"));
     }],
-    ["user_version 5", () => {
+    ["user_version 6", () => {
       fresh();
-      withRaw((db) => db.run("PRAGMA user_version = 5"));
+      withRaw((db) => db.run("PRAGMA user_version = 6"));
     }],
     ["meta.fs_dev is another device", () => {
       fresh();

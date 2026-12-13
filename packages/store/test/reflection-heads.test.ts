@@ -282,14 +282,14 @@ describe("index unavailable", () => {
     listReflectionHeads(W);
     closeState();
     const db = new Database(paths.loopStateDb());
-    db.run("PRAGMA user_version = 5");
+    db.run("PRAGMA user_version = 6");
     db.close();
     writeFileSync(join(paths.reflectionsDir(W), "c.md"), raw("c"));
     expect(ids(listReflectionHeads(W))).toEqual(["c", "r3", "r2", "r1"]);
     expect(ids(listReflectionHeadsStrict(W))).toEqual(["c", "r3", "r2", "r1"]);
     expectOneFallbackLine();
     const check = new Database(paths.loopStateDb(), { readonly: true });
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 6 });
     expect(check.query("SELECT count(*) AS n FROM reflection_index").get()).toEqual({ n: 3 });
     check.close();
   });

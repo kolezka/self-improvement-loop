@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AliasSemanticConfig, fsx, paths, StateReadError, type Config, type UsageEvent, type World } from "@sil/core";
 import { appendRecord, closeState, readRecords, type Stream } from "@sil/statedb";
-import { openState } from "@sil/statedb/testing";
+import { insertLogRow, openState, StoredRecord } from "@sil/statedb/testing";
 import * as feedback from "../src/index.ts";
 import { appendUsage, compactUsageEvents, scorecards } from "../src/index.ts";
 import { CHAR_NOW, KOLEZKA, seedLegacyUsage } from "./usage-fixture.ts";
@@ -75,11 +75,10 @@ const caught = (fn: () => unknown): unknown => {
 /** Rows for a big fixture in one transaction, shaped like appendRecord's insert. */
 function bulkInsert(stream: Stream, records: Record<string, unknown>[], world: (r: Record<string, unknown>) => string | null = (r) => (typeof r["world"] === "string" ? r["world"] : null)): void {
   const db = openState();
-  const insert = db.query("INSERT INTO log_records (stream, ts, world, body, recorded_at, import_id) VALUES (?, ?, ?, ?, ?, NULL)");
   const at = new Date().toISOString();
   db.run("BEGIN IMMEDIATE");
   try {
-    for (const r of records) insert.run(stream, typeof r["ts"] === "string" ? r["ts"] : null, world(r), JSON.stringify(r), at);
+    for (const r of records) insertLogRow(db, stream, StoredRecord.fromRecord(r), at, null, world(r), true);
     db.run("COMMIT");
   } finally {
     if (db.inTransaction) db.run("ROLLBACK");

@@ -17,6 +17,7 @@ import { driverUrl, type PgTls, tlsOption } from "@sil/core/pg-url";
 import type { Capability, StateBackend } from "./backend.ts";
 import { type DocMode, quarantinedMessage, storeRef } from "./docs.ts";
 import { capRaw } from "./import.ts";
+import { type Derived, deriveColumns, StoredRecord } from "./log-row.ts";
 import { BridgeFailure, PgBridge, WorkerError } from "./pg-bridge.ts";
 import type { Step, StepResult } from "./pg-protocol.ts";
 import { checkSchemaName, writeOpener } from "./pg-schema.ts";
@@ -161,32 +162,12 @@ const b64 = (value: string | null): string | null => (value === null ? null : Bu
 const unb64 = (expr: string): string => `convert_from(decode(${expr}, 'base64'), 'UTF8')`;
 
 const NUL = "\u0000";
-const textOrNull = (value: unknown): string | null => (typeof value === "string" ? value : null);
 
 /** int8 and numeric arrive as strings. An id past 2^53 would be rounded, so it is refused. */
 function safeInt(value: unknown, what: string): number {
   const n = typeof value === "number" ? value : Number(value);
   if (!Number.isSafeInteger(n)) throw new StateReadError(`${what} ${String(value)} is not an integer below 2^53`);
   return n;
-}
-
-/** The columns a writer derives from a record in JS (design 3.2 item 3): the
- * last value of a duplicated key wins, a non-string value is null. */
-interface Derived {
-  ts: string | null;
-  world: string | null;
-  ref: string | null;
-  kind: string | null;
-}
-
-function derive(record: Record<string, unknown>, fallbackWorld: string | null, pinWorld: boolean): Derived {
-  const ownWorld = textOrNull(record["world"]);
-  return {
-    ts: textOrNull(record["ts"]),
-    world: pinWorld || ownWorld === null ? fallbackWorld : ownWorld.normalize("NFC"),
-    ref: textOrNull(record["ref"]),
-    kind: textOrNull(record["kind"]),
-  };
 }
 
 /** Postgres text refuses a NUL character (design 3.2 item 5). */
@@ -379,12 +360,19 @@ export class PostgresBackend implements StateBackend {
     const { ref, label } = target;
     this.write(label, () => {
       if (!isRecord(record)) throw new StateWriteError(`${label} cannot be written (not a JSON object)`);
-      const d = derive(record, ref.world, false);
+      let stored: StoredRecord;
+      try {
+        stored = StoredRecord.fromRecord(record);
+      } catch (error) {
+        // fromRecord names the reason: not an object, or the serializer's own message.
+        throw new StateWriteError(`${label} cannot be written (${(error as Error).message})`);
+      }
+      const d = deriveColumns(stored, ref.world, false);
       if (holdsNul(d)) throw new StateWriteError(`${label} cannot be written (ts, world, ref or kind holds a NUL character)`);
       this.one(
         `INSERT INTO ${this.t("log_records")} (stream, ts, world, body, recorded_at, import_id, ref, kind)
          VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)`,
-        [stream, d.ts, d.world, JSON.stringify(record), new Date().toISOString(), d.ref, d.kind],
+        [stream, d.ts, d.world, stored.body, new Date().toISOString(), d.ref, d.kind],
       );
     });
   }
@@ -449,18 +437,13 @@ export class PostgresBackend implements StateBackend {
       const piece = pieces[i]!;
       const text = piece.trim();
       if (!text) continue;
-      let value: unknown;
-      try {
-        value = JSON.parse(text);
-      } catch {
-        value = undefined;
-      }
-      const d = isRecord(value) ? derive(value, ref.world, perWorld) : null;
+      const stored = StoredRecord.fromText(text);
+      const d = typeof stored === "string" ? null : deriveColumns(stored, ref.world, perWorld);
       if (d !== null && !holdsNul(d)) {
         batch.push({ t: "r", ts: b64(d.ts), world: b64(d.world), ref: b64(d.ref), kind: b64(d.kind), body: b64(text) });
         imported += 1;
       } else {
-        const reason = value === undefined ? "not JSON" : d === null ? "not a JSON object" : "ts, world, ref or kind holds a NUL character";
+        const reason = typeof stored === "string" ? stored : "ts, world, ref or kind holds a NUL character";
         batch.push({ t: "q", line: i + 1, reason, raw: Buffer.from(capRaw(piece), "utf8").toString("base64") });
         quarantined += 1;
       }

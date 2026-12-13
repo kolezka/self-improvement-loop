@@ -2,6 +2,8 @@
 // in order, and PRAGMA user_version records the last one applied.
 
 import type { Database } from "bun:sqlite";
+import { StateWriteError } from "@sil/core/errors";
+import { deriveUnderived, hasUnderived } from "./log-row.ts";
 
 export interface Migration {
   version: number;
@@ -77,11 +79,47 @@ CREATE TABLE reflection_index (
 CREATE INDEX reflection_index_world ON reflection_index (dir_world, world, pattern);
 `;
 
+// Phase 5 (design 3.2 item 3, open question 8): ref and kind become columns
+// derived in JS, so a duplicated key resolves to its last value and a
+// non-string one to null, as on PostgreSQL. The usage index moves to the
+// column. `cols` marks a derived row; a schema 4 writer still holding a handle
+// leaves it NULL, and readers of the columns derive such rows first. Such a
+// process would also compact by json_extract (first key wins), so deletes are
+// fenced: only a connection holding the delete permit (log-row.ts) may delete.
+const V5 = `
+ALTER TABLE log_records ADD COLUMN ref TEXT;
+ALTER TABLE log_records ADD COLUMN kind TEXT;
+ALTER TABLE log_records ADD COLUMN cols INTEGER;
+DROP INDEX log_records_usage_ref;
+CREATE INDEX log_records_usage_ref ON log_records (stream, world, ref, ts);
+CREATE INDEX log_records_underived ON log_records (stream, id) WHERE cols IS NULL;
+CREATE TABLE delete_permit (id INTEGER PRIMARY KEY CHECK (id = 1));
+CREATE TRIGGER log_records_delete_fence BEFORE DELETE ON log_records
+WHEN NOT EXISTS (SELECT 1 FROM delete_permit)
+BEGIN SELECT RAISE(ABORT, 'log_records delete needs schema v5 or newer'); END;
+`;
+
+const V5_REFUSED = "loop state: cannot migrate to schema 5";
+
+/** Derive every existing row inside the migration's one write transaction,
+ * then refuse to commit if any row is still underived. */
+function backfillRefKind(db: Database): void {
+  deriveUnderived(db, V5_REFUSED);
+  if (hasUnderived(db)) throw new StateWriteError(`${V5_REFUSED} (a row is still underived after the backfill)`);
+}
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, up: (db) => db.run(V1) },
   { version: 2, up: (db) => db.run(V2) },
   { version: 3, up: (db) => db.run(V3) },
   { version: 4, up: (db) => db.run(V4) },
+  {
+    version: 5,
+    up: (db) => {
+      db.run(V5);
+      backfillRefKind(db);
+    },
+  },
 ];
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;

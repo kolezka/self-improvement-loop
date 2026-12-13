@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paths, StateReadError } from "@sil/core";
 import { appendRecord, closeState, dropQuarantine, exportLegacy, listQuarantine, replaceAliases, saveDoc, stateStatus } from "../src/index.ts";
-import { openState } from "../src/testing.ts";
+import { insertLogRow, openState, StoredRecord } from "../src/testing.ts";
 // A namespace import, so a missing export fails the test, not the module link.
 import * as statedb from "../src/index.ts";
 
@@ -281,9 +281,8 @@ describe("documents and aliases in status and quarantine", () => {
 describe("payload samples in status", () => {
   test("worldStreams lists each world from rows and legacy files, with counts and pending", () => {
     const db = openState();
-    db.run(
-      `INSERT INTO log_records (stream, ts, world, body, recorded_at) VALUES ('payload_samples', 't', 'beta', '{"world":"beta"}', 'r'), ('critic', 't', 'gamma', '{"world":"gamma"}', 'r')`,
-    );
+    insertLogRow(db, "payload_samples", StoredRecord.fromRecord({ world: "beta" }), "r", null, null);
+    insertLogRow(db, "critic", StoredRecord.fromRecord({ world: "gamma" }), "r", null, null);
     db.run("INSERT INTO quarantine (store, source, reason, raw, quarantined_at, world) VALUES ('payload_samples', '/x', 'not JSON', 'oops', 'q', 'beta')");
     const legacy = paths.payloadSamplesFile("alpha");
     mkdirSync(dirname(legacy), { recursive: true });
@@ -325,7 +324,7 @@ describe("payload samples status edge worlds", () => {
   });
 
   test("a spill path that cannot be listed fails status as StateReadError", () => {
-    openState().run(`INSERT INTO log_records (stream, ts, world, body, recorded_at) VALUES ('payload_samples', 't', 'sp', '{"world":"sp"}', 'r')`);
+    insertLogRow(openState(), "payload_samples", StoredRecord.fromRecord({ world: "sp" }), "r", null, null);
     const spill = `${paths.payloadSamplesFile("sp")}.spill`;
     mkdirSync(dirname(spill), { recursive: true });
     writeFileSync(spill, "not a dir");

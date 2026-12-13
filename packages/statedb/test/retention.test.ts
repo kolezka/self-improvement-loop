@@ -16,7 +16,7 @@ import {
   trimStream,
   usageCompactionCandidates,
 } from "../src/index.ts";
-import { openState } from "../src/testing.ts";
+import { insertLogRow, openState, StoredRecord } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};
@@ -44,14 +44,12 @@ afterEach(() => {
 /** Insert `n` rows in one transaction and return their ids, ascending. */
 function seed(stream: Stream, n: number, body: (i: number) => Record<string, unknown> = () => ({})): number[] {
   const db = openState();
-  const insert = db.query("INSERT INTO log_records (stream, ts, world, body, recorded_at) VALUES (?, ?, ?, ?, '2026-01-01T00:00:00Z') RETURNING id");
   const ids: number[] = [];
   db.transaction(() => {
     for (let i = 0; i < n; i++) {
       const record = body(i);
-      const ts = typeof record["ts"] === "string" ? record["ts"] : null;
-      const world = typeof record["world"] === "string" ? record["world"] : null;
-      ids.push((insert.get(stream, ts, world, JSON.stringify(record)) as { id: number }).id);
+      insertLogRow(db, stream, StoredRecord.fromRecord(record), "2026-01-01T00:00:00Z", null, null);
+      ids.push((db.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id);
     }
   })();
   return ids;

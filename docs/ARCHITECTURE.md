@@ -133,8 +133,23 @@ Each log is a stream of rows in one table, `log_records`:
 | `payload_samples` | `usage/payloads/<world>.jsonl`, one per world | PreToolUse in the hook, `sil import payloads` |
 
 The last four are written by hooks and arrived in 1.4 (schema 3, which also
-adds the index `log_records_usage_ref` on `(stream, world, json_extract(body,
-'$.ref'), ts)`). `payload_samples` is the one per-world stream: for hook writes and legacy file
+adds the index `log_records_usage_ref`, on `(stream, world, ref, ts)` since
+schema 5). Since schema 5 every row also carries `ref` and `kind` columns,
+derived in JS from the parsed body by the one insert every writer goes through
+(`packages/statedb/src/log-row.ts`), the same derivation PostgreSQL uses: a
+duplicated key takes its last value, and a non-string value is null. Both read
+the body as stored, so a `toJSON` that rewrites a field is indexed as written.
+Usage compaction groups and filters on those columns, never on `json_extract`,
+which takes the first of a duplicated key. A `cols` marker is set on every
+derived row; a schema 4 process that opened its handle before the migration
+still inserts rows without it, and compaction derives those usage rows first,
+in short bounded transactions and only when a read finds any, instead of
+refusing the old writer. If such a writer still races in before the third
+snapshot, that run compacts nothing and the next one carries on. Such a process would also compact by `json_extract`,
+so schema 5 fences deletes: a trigger aborts any `log_records` delete unless the
+connection holds the `delete_permit` row, which every schema 5 delete inserts
+and removes inside its own write transaction. Retention stops, deleting
+nothing, when a row id is beyond 2^53 either way. `payload_samples` is the one per-world stream: for hook writes and legacy file
 imports a row's `world` is the record's own `world` field, else the world of the
 file it came from. A bundle restore of `payloads/<w>.jsonl` is the exception: it
 sets the row's `world` to `w` whatever the body says, because the file's path
@@ -161,9 +176,11 @@ only and keeps `bun:sqlite` out of `@sil/core` and the browser bundles.
 `openState()` is the one opener and the only thing that creates the file. Every
 non-hook connection runs WAL, `synchronous=FULL`, a 2 s busy timeout and foreign
 keys on.
-`PRAGMA user_version` is the schema version (4: version 1 added the logs,
+`PRAGMA user_version` is the schema version (5: version 1 added the logs,
 version 2 the `docs` and `aliases` tables, version 3 the hook streams' index,
-version 4 the reflections index); a newer one raises instead of being read.
+version 4 the reflections index, version 5 the `ref`, `kind` and `cols`
+columns, backfilled from each existing body in the migration's one write
+transaction); a newer one raises instead of being read.
 
 Hooks use their own opener, `@sil/statedb/hook`. `openForHook` opens an existing
 file read-write with a 25 ms busy timeout and `synchronous=NORMAL`, and returns

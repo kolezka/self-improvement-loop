@@ -10,7 +10,7 @@ import type { PgTls } from "@sil/core/pg-url";
 import * as statedb from "../src/index.ts";
 import { appendRecord, closeState, readRecords } from "../src/index.ts";
 import { sqliteBackend } from "../src/sqlite-backend.ts";
-import { NotOnPostgres, PgStateReadError, PgStateWriteError } from "../src/pg-backend.ts";
+import { PgStateReadError, PgStateWriteError } from "../src/pg-backend.ts";
 import { postgresBackend, stateBackend } from "../src/testing.ts";
 
 const DSN_ENV = "SIL_TEST_STATE_DSN_SELECT";
@@ -131,16 +131,28 @@ describe("state.backend selection", () => {
     writeConfig(POSTGRES);
     process.env[DSN_ENV] = REFUSED_DSN;
     const tolerant = new Set(["readRecords", "readDoc", "readAliases"]);
-    const phase4 = new Set(["ensureImported", "importAll", "stateStatus", "listQuarantine", "dropQuarantine", "exportLegacy", "migrateLegacy"]);
-    const writes = new Set(["appendRecord", "replaceStream", "saveDoc", "replaceAliases", "updateReflectionIndex", "deleteRecordIds", "trimStream", "writeSyncState"]);
+    // Nothing is pending, so no import has a statement to send.
+    const nothingPending = new Set(["ensureImported"]);
+    // Reported per store as failures, as when SQLite cannot open.
+    const reported = new Set(["importAll", "migrateLegacy"]);
+    const writes = new Set(["appendRecord", "replaceStream", "saveDoc", "replaceAliases", "updateReflectionIndex", "deleteRecordIds", "trimStream", "writeSyncState", "dropQuarantine"]);
     for (const [name, op] of OPERATIONS) {
       const error = caught(op);
-      if (tolerant.has(name)) {
+      if (tolerant.has(name) || nothingPending.has(name)) {
         expect([name, error]).toEqual([name, null]);
         continue;
       }
-      if (phase4.has(name)) {
-        expect([name, error instanceof NotOnPostgres]).toEqual([name, true]);
+      if (reported.has(name)) {
+        expect([name, error]).toEqual([name, null]);
+        const result = op() as { outcomes: unknown[]; failures: { message: string }[] };
+        expect([name, result.outcomes, result.failures.length > 0]).toEqual([name, [], true]);
+        expect(result.failures.every((f) => f.message.includes("cannot connect to postgres") && !f.message.includes("hunter2"))).toBe(true);
+        continue;
+      }
+      if (name === "exportLegacy") {
+        expect([name, error instanceof StateWriteError]).toEqual([name, true]);
+        expect((error as Error).message).toStartWith("loop state export cannot start (cannot connect to postgres");
+        expect((error as Error).message).not.toContain("hunter2");
         continue;
       }
       const kind = writes.has(name) ? PgStateWriteError : PgStateReadError;

@@ -462,9 +462,11 @@ function restore(root: string, source: string, manifest: BundleManifest, opts: I
   const fresh = !fsx.exists(paths.configFile());
   const cfg = fresh ? { ...bundleCfg, worlds: [...worlds] } : loadConfig();
   const addedWorlds = fresh ? worlds.length : mergeWorlds(cfg, worlds);
-  // State rows land wherever config.yaml selects, and a fresh host saves the
-  // bundle's config only at the end. Refuse a backend it cannot serve first.
+  // State rows land wherever the saved config.yaml selects. Refuse a backend
+  // this build cannot serve, then let a fresh host save the bundle's config
+  // before the first row, or the rows would land in the SQLite default.
   checkStateBackend(cfg);
+  if (fresh) saveConfig(cfg);
 
   const stats = blank();
   const warnings: string[] = [];

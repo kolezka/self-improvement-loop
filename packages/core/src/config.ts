@@ -109,7 +109,7 @@ export function isBuiltinTarget(world: World): boolean {
 
 // --- loop state backend -------------------------------------------------
 
-export type StateBackendChoice = { backend: "sqlite" } | { backend: "postgres"; dsn: string };
+export type StateBackendChoice = { backend: "sqlite" } | { backend: "postgres"; dsn: string; dsnEnv: string; schema: string };
 
 /** The configured loop-state backend. `postgres` needs its DSN in the
  * variable `state.dsn_env` names; without one this is a ConfigError, never a
@@ -120,7 +120,7 @@ export function stateBackendChoice(cfg: Config, env: NodeJS.ProcessEnv = process
   const raw = Object.hasOwn(env, cfg.state.dsn_env) ? env[cfg.state.dsn_env] : undefined;
   const dsn = typeof raw === "string" ? raw.trim() : "";
   if (!dsn) throw new ConfigError(`state.backend is postgres, but ${cfg.state.dsn_env} is not set; export the loop-state database DSN`);
-  return { backend: "postgres", dsn };
+  return { backend: "postgres", dsn, dsnEnv: cfg.state.dsn_env, schema: cfg.state.schema };
 }
 
 // --- llm.yaml -----------------------------------------------------------

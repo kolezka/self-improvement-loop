@@ -8,7 +8,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { checkBundleSize, checkForbiddenModuleImports, DIST, MAX_HOOK_MODULE_BYTES, sourceHash } from "../scripts/build.ts";
+import { checkBundleSize, checkForbiddenModuleImports, checkNoPostgresClient, DIST, MAX_HOOK_MODULE_BYTES, sourceHash } from "../scripts/build.ts";
 
 const built = existsSync(join(DIST, ".srchash"));
 if (!built) console.warn("dist/ not built: drift checks skipped, run `bun run build`");
@@ -19,8 +19,16 @@ describe.skipIf(!built)("dist/", () => {
     expect(recorded).toBe(sourceHash());
   });
 
-  test.each(["hook.js", "cli.js", "server.js", "gate-runner.js", "hook-module.js"])("dist/%s exists", (name) => {
+  test.each(["hook.js", "cli.js", "server.js", "gate-runner.js", "hook-module.js", "pg-worker.js"])("dist/%s exists", (name) => {
     expect(existsSync(join(DIST, name))).toBe(true);
+  });
+
+  // The hook never talks to postgres (design 2.4). Positive controls: the
+  // worker bundle and the CLI, which spawns it, both trip the same check.
+  test("dist/hook.js carries neither Bun.SQL nor the postgres worker", () => {
+    expect(() => checkNoPostgresClient(readFileSync(join(DIST, "hook.js"), "utf8"), "dist/hook.js")).not.toThrow();
+    expect(() => checkNoPostgresClient(readFileSync(join(DIST, "pg-worker.js"), "utf8"), "dist/pg-worker.js")).toThrow("contains the postgres client");
+    expect(() => checkNoPostgresClient(readFileSync(join(DIST, "cli.js"), "utf8"), "dist/cli.js")).toThrow("contains the postgres client");
   });
 
   test("dist/web/index.html exists", () => {
@@ -129,6 +137,16 @@ describe("checkForbiddenModuleImports", () => {
 
   test("does not throw on clean code", () => {
     expect(() => checkForbiddenModuleImports("export function register() {}", "test")).not.toThrow();
+  });
+});
+
+describe("checkNoPostgresClient", () => {
+  test.each(['import { SQL } from "bun";', "import { serve, SQL as Pg } from 'bun';", "var {SQL } = globalThis.Bun;", "new Bun.SQL(url)", "new URL(`./pg-worker.${ext}`, base)"])("throws on %s", (snippet) => {
+    expect(() => checkNoPostgresClient(snippet, "test")).toThrow("contains the postgres client");
+  });
+
+  test("does not throw on the hook's own bun imports", () => {
+    expect(() => checkNoPostgresClient('import { Database } from "bun:sqlite";\nconst SQL_LIMIT = 3;', "test")).not.toThrow();
   });
 });
 

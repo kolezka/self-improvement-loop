@@ -568,7 +568,7 @@ export const FIELD_DOCS: FieldDoc[] = [
     type: "sqlite | postgres",
     defaultValue: "sqlite",
     summary: "Where loop state lives.",
-    detail: "sqlite is the local loop-state.sqlite file. postgres is not built yet: selecting it makes every state command fail, and nothing falls back to SQLite.",
+    detail: "sqlite is the local loop-state.sqlite file. postgres is the database named by state.dsn_env, in schema state.schema; it refuses to work until sil state migrate-backend has prepared it, and nothing falls back to SQLite.",
     readBy: "every sil command, the worker, sil web",
     caution: "Changing it does not move any data.",
   },
@@ -578,6 +578,14 @@ export const FIELD_DOCS: FieldDoc[] = [
     defaultValue: "SIL_STATE_DATABASE_DSN",
     summary: "The variable that holds the postgres DSN.",
     detail: "The DSN itself never goes in config.yaml. With backend postgres and this variable unset, loading state is a config error.",
+    readBy: "every sil command, the worker, sil web",
+  },
+  {
+    path: "state.schema",
+    type: "SQL identifier",
+    defaultValue: "sil",
+    summary: "The postgres schema that holds loop state.",
+    detail: "Only used with backend postgres. Lower case letters, digits and underscores, starting with a letter or underscore.",
     readBy: "every sil command, the worker, sil web",
   },
 ];

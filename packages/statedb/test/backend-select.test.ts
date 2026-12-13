@@ -5,14 +5,18 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfigError, paths } from "@sil/core";
+import { ConfigError, paths, StateReadError, StateWriteError } from "@sil/core";
+import type { PgTls } from "@sil/core/pg-url";
 import * as statedb from "../src/index.ts";
 import { appendRecord, closeState, readRecords } from "../src/index.ts";
 import { sqliteBackend } from "../src/sqlite-backend.ts";
-import { stateBackend } from "../src/testing.ts";
+import { NotOnPostgres, PgStateReadError, PgStateWriteError } from "../src/pg-backend.ts";
+import { postgresBackend, stateBackend } from "../src/testing.ts";
 
 const DSN_ENV = "SIL_TEST_STATE_DSN_SELECT";
 const DSN = "postgres://sil_state:hunter2@db.example:5432/sil";
+// Nothing listens on port 1, so a connect fails at once instead of after the connect timeout.
+const REFUSED_DSN = "postgres://sil_state:hunter2@127.0.0.1:1/sil?sslmode=disable";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};
@@ -23,8 +27,10 @@ beforeEach(() => {
     saved[k] = process.env[k];
     process.env[k] = join(tmp, k.toLowerCase());
   }
-  saved[DSN_ENV] = process.env[DSN_ENV];
-  delete process.env[DSN_ENV];
+  for (const k of [DSN_ENV, "SIL_STATE_PG_CA_FILE"]) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
 });
 
 afterEach(() => {
@@ -114,16 +120,128 @@ describe("state.backend selection", () => {
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
 
-  test("postgres with a DSN fails loud as not built yet, and no SQLite file appears", () => {
+  test("postgres with a DSN selects the postgres backend without connecting", () => {
     writeConfig(POSTGRES);
     process.env[DSN_ENV] = DSN;
+    expect(stateBackend()).toBe(postgresBackend);
+    expect(postgresBackend.bridgeForTest()).toBeNull();
+  });
+
+  test("an unreachable postgres fails every operation loud as not sent, never names the password, and no SQLite file appears", () => {
+    writeConfig(POSTGRES);
+    process.env[DSN_ENV] = REFUSED_DSN;
+    const tolerant = new Set(["readRecords", "readDoc", "readAliases"]);
+    const phase4 = new Set(["ensureImported", "importAll", "stateStatus", "listQuarantine", "dropQuarantine", "exportLegacy", "migrateLegacy"]);
+    const writes = new Set(["appendRecord", "replaceStream", "saveDoc", "replaceAliases", "updateReflectionIndex", "deleteRecordIds", "trimStream", "writeSyncState"]);
     for (const [name, op] of OPERATIONS) {
       const error = caught(op);
-      expect([name, error instanceof ConfigError]).toEqual([name, true]);
-      expect((error as Error).message).toBe("state.backend is postgres, but this build has no postgres backend yet");
+      if (tolerant.has(name)) {
+        expect([name, error]).toEqual([name, null]);
+        continue;
+      }
+      if (phase4.has(name)) {
+        expect([name, error instanceof NotOnPostgres]).toEqual([name, true]);
+        continue;
+      }
+      const kind = writes.has(name) ? PgStateWriteError : PgStateReadError;
+      expect([name, error instanceof kind, (error as PgStateReadError).outcome]).toEqual([name, true, "not_sent"]);
+      expect((error as Error).message).toContain("cannot connect to postgres");
       expect((error as Error).message).not.toContain("hunter2");
+      expect((error as Error).message).not.toContain(REFUSED_DSN);
     }
     expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+
+  test("a DSN that is not postgres:// is a ConfigError at selection, and no database file appears", () => {
+    writeConfig(POSTGRES);
+    const file = join(tmp, "not-postgres.db");
+    for (const dsn of [`sqlite://${file}`, `file://${file}`, `mysql://u:hunter2@127.0.0.1/x`]) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
+      const error = caught(() => appendRecord("critic", { a: 1 }));
+      expect([dsn, error instanceof ConfigError]).toEqual([dsn, true]);
+      expect((error as Error).message).toBe(`${DSN_ENV} is not a postgres:// or postgresql:// URL`);
+      expect(existsSync(file)).toBe(false);
+    }
+    closeState();
+    process.env[DSN_ENV] = "postgresql://sil_state:hunter2@db.example:5432/sil";
+    expect(stateBackend()).toBe(postgresBackend);
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+
+  test("a postgres URL without an endpoint or with a bad shape is a ConfigError at selection", () => {
+    writeConfig(POSTGRES);
+    const cases: [string, string][] = [
+      ["postgres://", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgresql://", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgres:///sil", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgres:///sil?host=db.example", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgres:///sil?path=relative.sock", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgres:badshape", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["not a url", `${DSN_ENV} is not a postgres:// or postgresql:// URL`],
+    ];
+    for (const [dsn, message] of cases) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
+      const error = caught(() => stateBackend());
+      expect([dsn, error instanceof ConfigError, (error as Error | null)?.message]).toEqual([dsn, true, message]);
+    }
+    // Positive controls: a host and port, and both unix socket forms.
+    for (const dsn of ["postgres://sil_state:hunter2@db.example:5432/sil", "postgres:///sil?path=/run/postgresql/.s.PGSQL.5432", "postgresql:///sil?host=/run/postgresql"]) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
+      expect([dsn, stateBackend() === postgresBackend]).toEqual([dsn, true]);
+    }
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+
+  // libpq never uses TLS over a unix socket, and a server listening there
+  // refuses an SSL request. TCP keeps verify-by-default.
+  test("TLS is off over a unix socket unless sslmode says otherwise, and verified over TCP by default", () => {
+    writeConfig(POSTGRES);
+    const cases: [string, PgTls, string | null][] = [
+      ["postgres://sil_state:hunter2@db.example:5432/sil", { rejectUnauthorized: true }, null],
+      ["postgres://sil_state:hunter2@db.example:5432/sil?sslmode=require", { rejectUnauthorized: true }, null],
+      ["postgres://sil_state:hunter2@db.example:5432/sil?sslmode=disable", false, null],
+      ["postgresql:///sil?host=/run/postgresql", false, "/run/postgresql"],
+      ["postgres:///sil?path=/run/postgresql/.s.PGSQL.5432", false, "/run/postgresql/.s.PGSQL.5432"],
+      ["postgres:///sil?host=/run/postgresql&sslmode=disable", false, "/run/postgresql"],
+      ["postgres:///sil?host=/run/postgresql&sslmode=allow", false, "/run/postgresql"],
+      ["postgres:///sil?path=/run/postgresql/.s.PGSQL.5432&sslmode=prefer", false, "/run/postgresql/.s.PGSQL.5432"],
+    ];
+    for (const [dsn, tls, socketPath] of cases) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
+      expect(stateBackend()).toBe(postgresBackend);
+      expect([dsn, postgresBackend.driverOptionsForTest()]).toEqual([dsn, { tls, socketPath }]);
+    }
+  });
+
+  // Bun 1.4.4 connects over the socket without TLS and 1.4.2 refuses, so a
+  // mode that demands TLS would be a promise nothing keeps.
+  test.each(["require", "verify-ca", "verify-full"])("sslmode=%s over a unix socket is a ConfigError at selection", (mode) => {
+    writeConfig(POSTGRES);
+    for (const dsn of [`postgres:///sil?host=/run/postgresql&sslmode=${mode}`, `postgres:///sil?sslmode=${mode}&path=/run/postgresql/.s.PGSQL.5432`]) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
+      const error = caught(() => stateBackend());
+      expect([dsn, error instanceof ConfigError, (error as Error | null)?.message]).toEqual([dsn, true, `sslmode=${mode} cannot be enforced over a unix socket`]);
+    }
+    // The same mode over TCP stays a verified TLS connection.
+    closeState();
+    process.env[DSN_ENV] = `postgres://sil_state:hunter2@db.example:5432/sil?sslmode=${mode}`;
+    expect(stateBackend()).toBe(postgresBackend);
+    expect(postgresBackend.driverOptionsForTest()).toEqual({ tls: { rejectUnauthorized: true }, socketPath: null });
+  });
+
+  test("a CA file that cannot be read is a ConfigError at selection, before any connect", () => {
+    writeConfig(POSTGRES);
+    process.env[DSN_ENV] = DSN;
+    process.env["SIL_STATE_PG_CA_FILE"] = join(tmp, "missing-ca.pem");
+    const error = caught(() => stateBackend());
+    expect(error).toBeInstanceOf(ConfigError);
+    expect((error as Error).message).toStartWith("SIL_STATE_PG_CA_FILE: cannot read");
+    expect((error as Error).message).not.toContain("hunter2");
   });
 
   test("a config.yaml saved by a running process takes effect on its next operation", () => {
@@ -131,9 +249,10 @@ describe("state.backend selection", () => {
     appendRecord("critic", { a: 1 });
     expect(stateBackend()).toBe(sqliteBackend);
     writeConfig(POSTGRES);
-    process.env[DSN_ENV] = DSN;
-    expect(caught(() => appendRecord("critic", { a: 2 }))).toBeInstanceOf(ConfigError);
-    expect(caught(() => readRecords("critic", "tolerant"))).toBeInstanceOf(ConfigError);
+    process.env[DSN_ENV] = REFUSED_DSN;
+    expect(stateBackend()).toBe(postgresBackend);
+    expect(caught(() => appendRecord("critic", { a: 2 }))).toBeInstanceOf(StateWriteError);
+    expect(caught(() => readRecords("critic", "strict"))).toBeInstanceOf(StateReadError);
     // Back to sqlite: the rows written before are still there.
     writeConfig("state:\n  backend: sqlite\n");
     expect(readRecords("critic", "tolerant").records).toEqual([{ a: 1 }]);

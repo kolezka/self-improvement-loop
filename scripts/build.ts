@@ -19,6 +19,9 @@ export const BUNDLES: Array<{ entry: string; out: string; target?: "bun" | "brow
   { entry: "apps/server/src/main.ts", out: "server.js" },
   // Gate evaluation runs out of process under a timeout; see @sil/nudges gate-runner.
   { entry: "packages/nudges/src/gate-runner.ts", out: "gate-runner.js" },
+  // The postgres state backend's worker thread. pg-bridge.ts loads it by URL
+  // from next to the bundle that spawns it, so only that worker carries Bun.SQL.
+  { entry: "packages/statedb/src/pg-worker.ts", out: "pg-worker.js" },
   // Claude Code's function-hooks module sandbox has no Node and no Bun
   // globals. "browser" does not refuse a "node:" import at bundle time: it
   // inlines a full polyfill for it instead (confirmed empirically: a
@@ -57,6 +60,19 @@ export function checkForbiddenModuleImports(code: string, label: string): void {
 // entrypoint's own code) and wants a look; checkForbiddenModuleImports and the
 // source import-closure test are the actual guards against node: code.
 export const MAX_HOOK_MODULE_BYTES = 320 * 1024;
+
+// What marks the postgres client in a bundle: Bun.SQL imported from "bun"
+// (bundled as a destructure of globalThis.Bun) or reached as Bun.SQL, and
+// the worker the state backend spawns, named by its file stem.
+const POSTGRES_CLIENT_RE =
+  /\{[^}]*\bSQL\b[^}]*\}\s*(?:from\s*["']bun["']|=\s*globalThis\.Bun\b)|\bBun\.SQL\b|pg-worker\./;
+
+/** Throws when `code` carries the postgres client or its worker. dist/hook.js
+ * runs under a 25 ms budget and must never open a database connection. */
+export function checkNoPostgresClient(code: string, label: string): void {
+  const hit = POSTGRES_CLIENT_RE.exec(code);
+  if (hit) throw new Error(`${label} contains the postgres client: ${hit[0]}`);
+}
 
 /** Throws when `bytes` exceeds `MAX_HOOK_MODULE_BYTES`. */
 export function checkBundleSize(bytes: number, label: string): void {
@@ -113,6 +129,7 @@ async function bundle(): Promise<void> {
       for (const log of result.logs) console.error(String(log));
       throw new Error(`bundle failed: ${b.entry}`);
     }
+    if (b.out === "hook.js") checkNoPostgresClient(readFileSync(join(DIST, b.out), "utf8"), `dist/${b.out}`);
     if (b.target === "browser") {
       const outPath = join(DIST, b.out);
       checkForbiddenModuleImports(readFileSync(outPath, "utf8"), `dist/${b.out}`);

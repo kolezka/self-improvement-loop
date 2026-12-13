@@ -737,13 +737,15 @@ An aliases file's backup stays in the data dir, next to where the file was.
 
 ```yaml
 state:
-  backend: sqlite                    # default; postgres is not built yet
+  backend: sqlite                    # default; postgres: see "The postgres backend" below
   dsn_env: SIL_STATE_DATABASE_DSN    # variable holding the postgres DSN
+  schema: sil                        # postgres schema that holds loop state
 ```
 
-`backend: postgres` without that variable set is a config error, and with it
-every state command fails with "this build has no postgres backend yet". Neither
-case falls back to the SQLite file. The DSN never goes in `config.yaml`.
+`backend: postgres` without that variable set, or with a DSN that is not a
+`postgres://` or `postgresql://` URL, is a config error. With a DSN, every state
+command refuses until the database is ready (see below). Neither case falls back
+to the SQLite file. The DSN never goes in `config.yaml`.
 
 Nothing to do by hand. The first `sil` command, worker pass or `sil web` that
 reads or writes one of these imports the old file and renames it to
@@ -997,6 +999,43 @@ The other tables are
 `quarantine`, `legacy_imports` (one row per import or export, with size, sha256
 and, once the file has been moved aside, its backup path) and `meta`. Do not
 write to the file by hand.
+
+### The postgres backend (not usable yet)
+
+`state.backend: postgres` selects a PostgreSQL database instead of the file:
+the DSN comes from the variable `state.dsn_env` names (default
+`SIL_STATE_DATABASE_DSN`), the tables live in schema `state.schema` (default
+`sil`), and `SIL_STATE_PG_CA_FILE` names a CA file when the server uses a
+private CA. Every handle refuses to work until `meta.backend_state` is
+`ready`, which only the coming `sil state migrate-backend` writes, so no host
+can switch over yet. Import, `sil state status` and quarantine are not on this
+backend yet either.
+
+### Testing the postgres backend
+
+The postgres tests run only when `SIL_TEST_STATE_PG_DSN` names a server they
+may create and drop schemas on; without it they are skipped. CI runs them
+against a `postgres:17` service container. Locally:
+
+```sh
+docker run -d --name sil-pg-test -e POSTGRES_PASSWORD=<pick one> -p 127.0.0.1:55432:5432 postgres:17
+export SIL_TEST_STATE_PG_DSN='postgres://postgres:<pick one>@127.0.0.1:55432/postgres?sslmode=disable'
+bun test packages/statedb
+docker rm -f sil-pg-test
+```
+
+`packages/statedb/test/pg-socket.test.ts` connects over a unix socket and runs
+only when `SIL_TEST_STATE_PG_SOCKET_DIR` names the server's socket directory.
+Under Colima the host cannot connect to a socket shared out of the VM, so run it
+from a Linux container that shares the server's socket directory and network:
+start the server with `-v /tmp/pgsock:/var/run/postgresql`, then
+`docker run --rm --network container:sil-pg-test -v /tmp/pgsock:/var/run/postgresql -v "$PWD":/repo:ro -w /repo -e SIL_TEST_STATE_PG_DSN=... -e SIL_TEST_STATE_PG_SOCKET_DIR=/var/run/postgresql oven/bun bun test packages/statedb/test/pg-socket.test.ts`.
+
+A postgres DSN for a socket names it as `?host=/directory` or `?path=/socket`.
+TLS is always off over a socket, as with libpq: `sslmode` `disable`, `allow` or
+`prefer` is accepted there, and `require`, `verify-ca` or `verify-full` is a
+config error, since nothing could enforce it. Over TCP, no `sslmode` means a
+verified TLS connection.
 
 ## Logs
 

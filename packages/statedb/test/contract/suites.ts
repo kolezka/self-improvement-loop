@@ -175,6 +175,11 @@ const reflectionIndex: ContractSuite = {
       expect(readReflectionIndex("beta").map((r) => r.path)).toEqual(["/q/c.md"]);
     });
 
+    test("an inode above 2^53 reads back as the number it was written as", () => {
+      updateReflectionIndex("alpha", [row("/r/big.md", { ino: 9007199254740996 })], []);
+      expect(readReflectionIndex("alpha").map((r) => r.ino)).toEqual([9007199254740996]);
+    });
+
     test("a delete only removes a row still carrying the indexedAt the caller read", () => {
       updateReflectionIndex("alpha", [row("/r/a.md"), row("/r/b.md")], []);
       const [a, b] = readReflectionIndex("alpha");

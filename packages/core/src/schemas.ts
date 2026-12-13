@@ -182,6 +182,7 @@ export const WebConfig = z.object({
 export const STATE_BACKENDS = ["sqlite", "postgres"] as const;
 export type StateBackendKind = (typeof STATE_BACKENDS)[number];
 export const DEFAULT_STATE_DSN_ENV = "SIL_STATE_DATABASE_DSN";
+export const DEFAULT_STATE_SCHEMA = "sil";
 
 export const StateConfig = z.object({
   backend: z.enum(STATE_BACKENDS).default("sqlite"),
@@ -189,6 +190,12 @@ export const StateConfig = z.object({
     .string()
     .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "must be an environment variable name")
     .default(DEFAULT_STATE_DSN_ENV),
+  // The postgres schema that holds loop state. Spliced into SQL, so only a
+  // plain lower case identifier passes.
+  schema: z
+    .string()
+    .regex(/^[a-z_][a-z0-9_]{0,62}$/, "must be a plain lower case SQL identifier")
+    .default(DEFAULT_STATE_SCHEMA),
 });
 export type StateConfig = z.infer<typeof StateConfig>;
 

@@ -16,6 +16,20 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The postgres state backend's tests run only when SIL_TEST_STATE_PG_DSN
+    # is set; this throwaway server is what they create and drop schemas on.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: sil-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v4
 
@@ -55,3 +69,5 @@ jobs:
 
       - name: test
         run: bun test
+        env:
+          SIL_TEST_STATE_PG_DSN: postgres://postgres:sil-ci-only@127.0.0.1:5432/postgres?sslmode=disable

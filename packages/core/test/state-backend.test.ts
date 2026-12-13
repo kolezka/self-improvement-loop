@@ -44,7 +44,7 @@ const postgres = (dsnEnv = "SIL_TEST_STATE_DSN"): Config => Config.parse({ state
 
 describe("state.backend in config.yaml", () => {
   test("defaults to sqlite, with the proposed DSN variable", () => {
-    expect(Config.parse({}).state).toEqual({ backend: "sqlite", dsn_env: DEFAULT_STATE_DSN_ENV });
+    expect(Config.parse({}).state).toEqual({ backend: "sqlite", dsn_env: DEFAULT_STATE_DSN_ENV, schema: "sil" });
     expect(DEFAULT_STATE_DSN_ENV).toBe("SIL_STATE_DATABASE_DSN");
     writeConfig("state:\n  backend: postgres\n");
     expect(loadConfig().state.backend).toBe("postgres");
@@ -58,6 +58,15 @@ describe("state.backend in config.yaml", () => {
     expect(error).toBeInstanceOf(ConfigError);
     // readConfig names the file and a count, never the content.
     expect((error as Error).message).not.toContain("pw@host");
+  });
+
+  test("state.schema defaults to sil and must be a plain lower case identifier", () => {
+    writeConfig("state:\n  backend: postgres\n  schema: loop_state\n");
+    expect(loadConfig().state.schema).toBe("loop_state");
+    for (const bad of ['"sil; drop schema x"', "Sil", '"a.b"', '"1abc"', '""', `${"a".repeat(64)}`]) {
+      writeConfig(`state:\n  backend: postgres\n  schema: ${bad}\n`);
+      expect(caught(() => loadConfig())).toBeInstanceOf(ConfigError);
+    }
   });
 });
 
@@ -76,7 +85,7 @@ describe("stateBackendChoice", () => {
 
   test("postgres reads the DSN from the variable dsn_env names, not from another one", () => {
     const dsn = "postgres://sil_state:secret@db.example/sil";
-    expect(stateBackendChoice(postgres(), { SIL_TEST_STATE_DSN: dsn })).toEqual({ backend: "postgres", dsn });
+    expect(stateBackendChoice(postgres(), { SIL_TEST_STATE_DSN: dsn })).toEqual({ backend: "postgres", dsn, dsnEnv: "SIL_TEST_STATE_DSN", schema: "sil" });
     expect(caught(() => stateBackendChoice(postgres(), { [DEFAULT_STATE_DSN_ENV]: dsn }))).toBeInstanceOf(ConfigError);
   });
 

@@ -1,6 +1,6 @@
 # Loop state in PostgreSQL: design
 
-Status: proposal, 2026-12-11. Phases 1, 1b and 2 are merged (#149, #148, #151); the rest is not implemented.
+Status: proposal, 2026-12-11. Merged: Phases 1, 1b, 2, 3, 3b, 4 and the SQLite last-wins change (#149, #148, #151, #152, #154, #155, #153). Phase 5 is in progress; Phases 6 and 7 are not implemented.
 Base: `origin/main` at `95c86e1` (1.11.0). The first gateway deployment this targets runs 1.10.1 [P].
 
 ## Evidence legend
@@ -392,7 +392,7 @@ drop the CHECK and rely on the writers, which all serialize or parse first.
    JS and stores them as plain columns. That changes one behavior: for a duplicated key SQLite's
    `json_extract` returns the first value, `JSON.parse` and PostgreSQL return the last [S]. Compaction
    today groups by `json_extract` [V feedback/index.ts:690-702], so it is first wins, while the world
-   lookup next to it already uses `JSON.parse` [V feedback/index.ts:671-676]. Proposed: last wins on
+   lookup next to it already uses `JSON.parse` [V feedback/index.ts:671-676]. Done in #153: last wins on
    both backends. Schema version 5 adds the `ref` and `kind` columns to SQLite too, filled by the same
    JS on insert and backfilled by the migration, and compaction reads the columns. That is a declared
    behavior change for records with a duplicated `ref` or `kind`, which no sil writer produces [I].
@@ -656,7 +656,7 @@ list of synchronous callers (2.2).
   that runs the behavior suites once per registered backend, with only SQLite registered. A config test:
   `postgres` without a DSN is a `ConfigError`.
 
-**Phase 3. PostgreSQL backend, core.** Bridge, connection, TLS, ladder, streams, documents, aliases,
+**Phase 3. PostgreSQL backend, core.** Done in #152, with the sil web op thread in #154. Bridge, connection, TLS, ladder, streams, documents, aliases,
 reflection index, sync state, the writer lock trigger, error mapping. New bundle entry for the worker
 [V scripts/build.ts:16-29].
 - Tests, run in CI against a service container. Today PostgreSQL tests only run when
@@ -682,7 +682,7 @@ reflection index, sync state, the writer lock trigger, error mapping. New bundle
   `StateReadError` or `StateWriteError`, and no DSN or password reaches a message.
 - Closure: `dist/hook.js` contains neither the worker nor `Bun.SQL`.
 
-**Phase 4. Import, spill, export, status, quarantine on PostgreSQL. Hooks spill only.**
+**Phase 4. Import, spill, export, status, quarantine on PostgreSQL. Hooks spill only.** Done in #155.
 - Tests: the import, spill, finalize race and status suites through the harness. Every crash point of
   the import protocol through `setImportIoForTest` [V import.ts:40-42]. A hook with
   `state_backend: postgres` opens no socket and no database file and its record arrives after the next

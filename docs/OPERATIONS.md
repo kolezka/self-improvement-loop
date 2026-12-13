@@ -762,9 +762,13 @@ sil state export --legacy-paths [--force]
 ```
 
 `status` re-reads every backup. `backup ok` means it still matches what was
-imported. `backup grew after import: N bytes not in the DB` means an older
-process appended N bytes to the file after the import. Those bytes are only in
-that backup, unchanged; no reader, migrate or export uses them.
+imported. `backup grew after import: N bytes not in the DB` means a process
+appended N bytes to the file after the import. Each import pass (`sil state
+migrate`, a process's first access) rechecks the 10 newest backups per stream
+and world. If the recorded bytes are still an exact prefix, it imports the
+tail once. Growth in an older backup, or in any backup while an export has
+suspended imports, stays only in that backup and shows as `grew`. A backup
+whose recorded bytes changed is never imported.
 
 The `documents:` block lists each document and each aliases world, with its
 rows (1 for a document, the pair count for aliases), quarantined entries and

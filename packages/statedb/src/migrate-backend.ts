@@ -20,7 +20,7 @@ import { SUSPENDED_KEY } from "./import.ts";
 import { deriveColumns, insertLogRowWithId, StoredRecord } from "./log-row.ts";
 import { MIGRATED_KEY, migratedAt } from "./migrations.ts";
 import { connect, prepare, probeDir, recordProbe } from "./open.ts";
-import { pgConnection, PostgresBackend } from "./pg-backend.ts";
+import { pgConnection, PostgresBackend, type PgTlsMode, tlsMode } from "./pg-backend.ts";
 import { checkSchemaName, ladderSql, PG_SCHEMA_VERSION, READY } from "./pg-schema.ts";
 import { readReflectionIndexOn } from "./reflection-index.ts";
 import { closeState } from "./select.ts";
@@ -74,6 +74,8 @@ export interface MigrateResult {
   parity: ParityReport | null;
   reportPath: string | null;
   restart: string[];
+  /** The postgres connection's TLS, once one was opened. */
+  tls?: PgTlsMode;
 }
 
 // --- table layout ------------------------------------------------------------
@@ -378,6 +380,7 @@ class Pg {
     private readonly conn: Reserved,
     private readonly secrets: string[],
     readonly schema: string,
+    readonly tls: PgTlsMode,
   ) {}
 
   static async open(choice: { dsn: string; dsnEnv: string; schema: string }, env: NodeJS.ProcessEnv): Promise<Pg> {
@@ -392,7 +395,7 @@ class Pg {
       connection: { application_name: "sil-migrate", lock_timeout: "10s" },
     });
     try {
-      return new Pg(pool, await pool.reserve(), secrets, c.schema);
+      return new Pg(pool, await pool.reserve(), secrets, c.schema, tlsMode(c.tls));
     } catch (error) {
       await pool.close({ timeout: 1 }).catch(() => undefined);
       throw new MigrateError(`cannot connect to postgres: ${scrubAll(error, secrets)}`);
@@ -801,9 +804,9 @@ function restoreConfig(saved: SavedConfig, cfg: Config, source: Target): void {
 
 // --- the command -------------------------------------------------------------
 
-function writeReport(stamp: string, to: Target, schema: string, report: ParityReport): string {
+function writeReport(stamp: string, to: Target, pg: Pg, report: ParityReport): string {
   const path = resolve(paths.stateDir(), `migrate-backend-report-${stamp}.json`);
-  fsx.atomicWrite(path, `${JSON.stringify({ to, stamp, schema, ...report }, null, 2)}\n`);
+  fsx.atomicWrite(path, `${JSON.stringify({ to, stamp, schema: pg.schema, tls: pg.tls, ...report }, null, 2)}\n`);
   chmodSync(path, 0o600);
   return path;
 }
@@ -863,7 +866,8 @@ export async function migrateBackend(opts: MigrateOptions): Promise<MigrateResul
     const stamp = opts.resume && journal !== null ? journal.stamp : newStamp();
     const fresh: Journal = { version: 1, to: opts.to, stamp, started_at: new Date().toISOString(), status: "running", steps: [] };
     const ctx: Ctx = { cfg, cfgPath, choice, pg, opts, stamp, journalFor: () => (opts.dryRun ? null : opts.resume && journal !== null ? { ...journal, status: "running" } : fresh), fault };
-    return opts.to === "postgres" ? await toPostgres(ctx) : await toSqlite(ctx);
+    const result = opts.to === "postgres" ? await toPostgres(ctx) : await toSqlite(ctx);
+    return { ...result, tls: pg.tls };
   } finally {
     await pg?.close();
     lock.release();
@@ -964,7 +968,7 @@ async function toPostgres(ctx: Ctx): Promise<MigrateResult> {
     } finally {
       verifier?.close();
     }
-    const reportPath = writeReport(ctx.stamp, "postgres", pg.schema, report);
+    const reportPath = writeReport(ctx.stamp, "postgres", pg, report);
     if (opts.dryRun) {
       await pg.rollback();
       db.run("ROLLBACK");
@@ -1157,7 +1161,7 @@ async function toSqlite(ctx: Ctx): Promise<MigrateResult> {
       verifier?.close();
       if (handle.inTransaction) handle.run("ROLLBACK");
     }
-    const reportPath = writeReport(ctx.stamp, "sqlite", pg.schema, report);
+    const reportPath = writeReport(ctx.stamp, "sqlite", pg, report);
     if (!report.ok) throw parityFailure(report, reportPath);
     db.run("PRAGMA wal_checkpoint(TRUNCATE)");
     db.close();

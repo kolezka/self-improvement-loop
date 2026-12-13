@@ -35,9 +35,18 @@ export const PG_CAPABILITIES: readonly Capability[] = ["streams", "docs", "alias
 
 export { type PgFailure, type PgOutcome, PgStateReadError, PgStateWriteError } from "./pg-errors.ts";
 
-/** PEM file with the CA of the state database's server certificate. The state
- * login can write, so there is no switch to skip verification (design 4.3). */
+/** PEM file with the CA of the state database's server certificate. */
 export const STATE_PG_CA_FILE_ENV = "SIL_STATE_PG_CA_FILE";
+
+/** "1" encrypts without verifying the server certificate, for a gateway whose
+ * CA is unavailable (design 4.3). Any other value keeps verification on, the
+ * same rule as SIL_OPENCLAW_PG_TLS_INSECURE. */
+export const STATE_PG_TLS_INSECURE_ENV = "SIL_STATE_PG_TLS_INSECURE";
+
+/** What `sil state status` and migrate-backend's report say about TLS. */
+export type PgTlsMode = "verified" | "unverified" | "off";
+
+export const tlsMode = (tls: PgTls): PgTlsMode => (tls === false ? "off" : tls === "require" ? "unverified" : "verified");
 
 export interface PgTuning {
   /** Release the reservation after this long without a call (design 2.3). */
@@ -154,10 +163,17 @@ export function pgConnection(choice: { dsn: string; dsnEnv: string; schema: stri
   if (url.hostname === "" && socketPath === null) {
     throw new ConfigError(`${choice.dsnEnv} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`);
   }
+  const insecure = Object.hasOwn(env, STATE_PG_TLS_INSECURE_ENV) && env[STATE_PG_TLS_INSECURE_ENV] === "1";
+  const caFile = Object.hasOwn(env, STATE_PG_CA_FILE_ENV) ? env[STATE_PG_CA_FILE_ENV] : undefined;
+  // Both set reads as "verified against my CA" while nothing is verified.
+  if (insecure && caFile?.trim()) {
+    throw new ConfigError(`${STATE_PG_TLS_INSECURE_ENV} and ${STATE_PG_CA_FILE_ENV} are both set: unset one (the CA file is never checked without verification)`);
+  }
+  // The insecure flag beats sslmode in the DSN, sslmode=disable included: TLS stays on.
   const verified = tlsOption(choice.dsn, {
     dsnName: choice.dsnEnv,
-    insecure: false,
-    caFile: Object.hasOwn(env, STATE_PG_CA_FILE_ENV) ? env[STATE_PG_CA_FILE_ENV] : undefined,
+    insecure,
+    caFile,
     caFileName: STATE_PG_CA_FILE_ENV,
     fail: (message) => new ConfigError(message),
   });
@@ -859,7 +875,7 @@ export class PostgresBackend implements StateBackend {
   }
 
   stateStatus(): StateStatus {
-    return stateStatusWith(this.sql(), `postgres schema ${this.s.schema}`);
+    return { ...stateStatusWith(this.sql(), `postgres schema ${this.s.schema}`), tls: tlsMode(this.s.tls) };
   }
 
   listQuarantine(store?: StoreName): QuarantineEntry[] {

@@ -27,7 +27,7 @@ beforeEach(() => {
     saved[k] = process.env[k];
     process.env[k] = join(tmp, k.toLowerCase());
   }
-  for (const k of [DSN_ENV, "SIL_STATE_PG_CA_FILE"]) {
+  for (const k of [DSN_ENV, "SIL_STATE_PG_CA_FILE", "SIL_STATE_PG_TLS_INSECURE"]) {
     saved[k] = process.env[k];
     delete process.env[k];
   }

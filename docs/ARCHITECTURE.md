@@ -144,11 +144,12 @@ which takes the first of a duplicated key. A `cols` marker is set on every
 derived row; a schema 4 process that opened its handle before the migration
 still inserts rows without it, and compaction derives those usage rows first,
 in short bounded transactions and only when a read finds any, instead of
-refusing the old writer. Such a process would also compact by `json_extract`,
+refusing the old writer. If such a writer still races in before the third
+snapshot, that run compacts nothing and the next one carries on. Such a process would also compact by `json_extract`,
 so schema 5 fences deletes: a trigger aborts any `log_records` delete unless the
 connection holds the `delete_permit` row, which every schema 5 delete inserts
 and removes inside its own write transaction. Retention stops, deleting
-nothing, when a row id is above 2^53. `payload_samples` is the one per-world stream: for hook writes and legacy file
+nothing, when a row id is beyond 2^53 either way. `payload_samples` is the one per-world stream: for hook writes and legacy file
 imports a row's `world` is the record's own `world` field, else the world of the
 file it came from. A bundle restore of `payloads/<w>.jsonl` is the exception: it
 sets the row's `world` to `w` whatever the body says, because the file's path

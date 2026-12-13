@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendRecord, closeState, readRecords, replaceStream, STREAMS, usageCompactionCandidates } from "../src/index.ts";
+import { REPAIR_ROWS_PER_TXN } from "../src/retention.ts";
 import { closeHookDb, hookWrite } from "../src/hook.ts";
 import { deriveColumns, StoredRecord } from "../src/log-row.ts";
 import { openState } from "../src/testing.ts";
@@ -98,20 +99,34 @@ test("rows a schema 4 writer adds after the migration count by their own ref in 
   expect(rows.map((r) => r.ref)).toEqual(["skill:a", "skill:b", "skill:a"]);
 });
 
-test("a schema 4 writer racing in before every snapshot is derived under the write lock on the last attempt", () => {
+test("a schema 4 backlog past the repair bound at the last snapshot skips compaction; the next run completes it", () => {
   appendRecord("usage_events", { ts: "2026-01-01T00:00:00Z", world: "alpha", ref: "skill:a" });
   const db = openState();
   const old = db.query(V4_INSERT);
+  const oldRow = (day: number): void => {
+    const record = { ts: `2026-01-${String(day).padStart(2, "0")}T00:00:00Z`, world: "alpha", ref: "skill:a" };
+    old.run("usage_events", record.ts, record.world, JSON.stringify(record), "r");
+  };
+  const pending = (): number => (db.query("SELECT count(*) AS n FROM log_records WHERE cols IS NULL").get() as { n: number }).n;
   const run = db.run;
-  let raced = 0;
-  // Before each read snapshot opens, an old writer adds a newer skill:a row.
+  let snapshots = 0;
+  let before = 0;
+  let largestRepair = 0;
+  // Before each read snapshot an old writer adds rows: one, one, then a
+  // backlog past the repair bound. Each write transaction is measured.
   db.run = ((sql: string, ...args: unknown[]) => {
     if (sql === "BEGIN") {
-      raced += 1;
-      const record = { ts: `2026-01-0${raced + 1}T00:00:00Z`, world: "alpha", ref: "skill:a" };
-      old.run("usage_events", record.ts, record.world, JSON.stringify(record), "r");
+      snapshots += 1;
+      if (snapshots <= 2) oldRow(snapshots + 1);
+      else if (snapshots === 3) for (let i = 0; i < REPAIR_ROWS_PER_TXN * 5; i++) oldRow(3);
     }
-    return (run as (...a: unknown[]) => unknown).call(db, sql, ...args);
+    if (sql === "BEGIN IMMEDIATE") before = pending();
+    const out = (run as (...a: unknown[]) => unknown).call(db, sql, ...args);
+    if (sql === "COMMIT" && before > 0) {
+      largestRepair = Math.max(largestRepair, before - pending());
+      before = 0;
+    }
+    return out;
   }) as typeof db.run;
   let candidates: number[];
   try {
@@ -119,9 +134,13 @@ test("a schema 4 writer racing in before every snapshot is derived under the wri
   } finally {
     db.run = run;
   }
+  // Skipped: nothing to delete this run, and no write transaction repaired past the bound.
+  expect(candidates).toEqual([]);
+  expect(largestRepair).toBeLessThanOrEqual(REPAIR_ROWS_PER_TXN);
+  expect(snapshots).toBe(3);
+  expect(pending()).toBe(REPAIR_ROWS_PER_TXN * 5);
+  // The next run, with no writer racing, repairs in bounded batches and completes.
   const ids = (db.query("SELECT id FROM log_records ORDER BY id").all() as { id: number }[]).map((r) => r.id);
-  expect(candidates).toEqual(ids.slice(0, -1));
-  // Each of the three snapshots saw an underived row; the third attempt read under the lock.
-  expect(raced).toBe(3);
-  expect(db.query("SELECT count(*) AS n FROM log_records WHERE cols IS NULL").get()).toEqual({ n: 0 });
+  expect(usageCompactionCandidates("2026-06-01T00:00:00Z", new Map())).toEqual(ids.slice(0, -1));
+  expect(pending()).toBe(0);
 });

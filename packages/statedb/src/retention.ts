@@ -74,7 +74,8 @@ ORDER BY id`;
  * migrate or import. */
 export function usageCompactionCandidates(cutoff: string, floors: ReadonlyMap<string, number>): number[] {
   const db = openState();
-  return withDerivedUsage(db, () => {
+  // Skipped runs delete nothing: the next run carries on from the marker.
+  return withDerivedUsage(db, [], () => {
     refuseUnsafeIds(db);
     return floors.size === 0
       ? (db.query(compactCandidatesSql("id")).all(cutoff) as { id: number }[]).map((r) => r.id)
@@ -82,16 +83,17 @@ export function usageCompactionCandidates(cutoff: string, floors: ReadonlyMap<st
   });
 }
 
-/** Ids are JS numbers here. Past 2^53 one would be rounded onto a neighbor,
- * and a floor or a delete by id would hit the wrong row, so retention stops
- * before it reads any. */
+/** Ids are JS numbers here. Past 2^53 either way one would be rounded onto
+ * a neighbor, and a floor or a delete by id would hit the wrong row, so
+ * retention stops before it reads any. */
 function refuseUnsafeIds(db: Database): void {
-  if (db.query(`SELECT 1 FROM log_records WHERE id > ${Number.MAX_SAFE_INTEGER} LIMIT 1`).get() !== null) {
-    throw new StateReadError("loop state: a log_records id is above 2^53, so retention stops");
+  const max = Number.MAX_SAFE_INTEGER;
+  if (db.query(`SELECT 1 FROM log_records WHERE id > ${max} OR id < -${max} LIMIT 1`).get() !== null) {
+    throw new StateReadError("loop state: a log_records id is above 2^53 in magnitude, so retention stops");
   }
 }
 
-/** Snapshot attempts before the read runs under the write lock instead. */
+/** Snapshots tried before compaction gives up on this run. */
 const DERIVE_ATTEMPTS = 3;
 
 /** Most usage rows one repair transaction derives, so a hook waits on one batch. */
@@ -103,9 +105,11 @@ export const REPAIR_ROWS_PER_TXN = 1000;
  * no write lock, so with nothing to repair compaction stays a plain read, as
  * in schema 4. Otherwise only usage rows are derived, REPAIR_ROWS_PER_TXN per
  * BEGIN IMMEDIATE (the marker makes it resumable), and the snapshot is taken
- * again. If such a writer keeps racing in, the last attempt derives and reads
- * under one write lock. Old writers are never refused: hooks must not block. */
-function withDerivedUsage<T>(db: Database, read: () => T): T {
+ * again. If such a writer still races in before the last snapshot, the run
+ * returns `skipped` rather than repair or read under the write lock: no write
+ * transaction ever does more than one bounded batch, and the next run
+ * continues. Old writers are never refused: hooks must not block. */
+function withDerivedUsage<T>(db: Database, skipped: T, read: () => T): T {
   const what = "the usage log cannot be compacted";
   for (let attempt = 1; ; attempt++) {
     // A deferred BEGIN: the first SELECT fixes the snapshot `read` sees too (WAL).
@@ -120,17 +124,7 @@ function withDerivedUsage<T>(db: Database, read: () => T): T {
     } finally {
       if (db.inTransaction) db.run("ROLLBACK");
     }
-    if (attempt >= DERIVE_ATTEMPTS) {
-      db.run("BEGIN IMMEDIATE");
-      try {
-        deriveUnderived(db, what, "usage_events");
-        const out = read();
-        db.run("COMMIT");
-        return out;
-      } finally {
-        if (db.inTransaction) db.run("ROLLBACK");
-      }
-    }
+    if (attempt >= DERIVE_ATTEMPTS) return skipped;
     for (;;) {
       let derived: number;
       db.run("BEGIN IMMEDIATE");

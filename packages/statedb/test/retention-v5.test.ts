@@ -165,3 +165,27 @@ test("retention refuses, deleting nothing, when a row id is past 2^53", () => {
   expect(rowCount(db, "nudge_fires")).toBe(3);
   expect(rowCount(db, "usage_events")).toBe(2);
 });
+
+test("retention refuses, deleting nothing, when a row id is below -2^53", () => {
+  for (let i = 0; i < 3; i++) appendRecord("nudge_fires", { world: "w", i });
+  appendRecord("usage_events", { ts: "2026-01-01T00:00:00Z", world: "w", ref: "a" });
+  appendRecord("usage_events", { ts: "2026-01-02T00:00:00Z", world: "w", ref: "a" });
+  const db = openState();
+  const first = (db.query("SELECT min(id) AS id FROM log_records WHERE stream = 'nudge_fires'").get() as { id: number }).id;
+  db.run(`UPDATE log_records SET id = -9007199254740993 WHERE id = ${first}`);
+  const caught = (fn: () => unknown): unknown => {
+    try {
+      fn();
+    } catch (error) {
+      return error;
+    }
+    return null;
+  };
+  const nudge = caught(() => nudgeFireTrimCandidates(0, new Map()));
+  expect(nudge).toBeInstanceOf(StateReadError);
+  expect((nudge as Error).message).toContain("2^53");
+  const usage = caught(() => usageCompactionCandidates(CUTOFF, new Map()));
+  expect(usage).toBeInstanceOf(StateReadError);
+  expect(rowCount(db, "nudge_fires")).toBe(3);
+  expect(rowCount(db, "usage_events")).toBe(2);
+});

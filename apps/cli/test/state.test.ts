@@ -345,8 +345,11 @@ describe("sil state", () => {
     expect(sil("state", "export", "--legacy-paths").code).toBe(0);
     expect(sil("state", "export", "--legacy-paths", "--force").code).toBe(0);
     const s = status();
-    expect(s.imports.find((row) => row.backupPath === olderBackup)?.backupCheck).toBe("grew");
+    // The late line in the older backup was imported by the next pass, so
+    // that backup matches its grown row again.
+    expect(s.imports.find((row) => row.backupPath === olderBackup)?.backupCheck).toBe("ok");
     expect(s.imports.find((row) => row.backupPath === newerBackup)?.backupCheck).toBe("ok");
+    expect(s.streams["critic"]?.rows).toBe(3);
     expect(s.imports.filter((row) => row.store === "critic" && row.backupPath === null)).toHaveLength(1);
     const db = new Database(s.dbPath, { readonly: true });
     try {

@@ -27,8 +27,19 @@ export function driverUrl(dsn: string): string {
   return changed ? url.toString() : dsn;
 }
 
+/** A query key as a driver reads it: percent-decoded, lower case. */
+function decodedKey(raw: string): string {
+  const spaced = raw.replace(/\+/g, " ");
+  try {
+    return decodeURIComponent(spaced).toLowerCase();
+  } catch {
+    return spaced.toLowerCase();
+  }
+}
+
 /** Every form a DSN's password can take in a message: the userinfo password
- * and each `password` query parameter, both as written and decoded. */
+ * and each query parameter whose key decodes to `password` in any case,
+ * both as written and decoded. */
 function passwordsOf(dsn: string): string[] {
   const out = new Set<string>();
   const add = (value: string): void => {
@@ -47,11 +58,16 @@ function passwordsOf(dsn: string): string[] {
     return [];
   }
   add(url.password);
+  // Drivers read the key decoded and in any case (Bun takes Password and
+  // %50assword), so the match does too.
   for (const pair of url.search.replace(/^\?/, "").split("&")) {
     const eq = pair.indexOf("=");
-    if (eq > 0 && pair.slice(0, eq) === "password") add(pair.slice(eq + 1));
+    if (eq > 0 && decodedKey(pair.slice(0, eq)) === "password") {
+      const value = pair.slice(eq + 1);
+      add(value);
+      add(value.replace(/\+/g, " "));
+    }
   }
-  for (const value of url.searchParams.getAll("password")) if (value) out.add(value);
   // Longest first, so a password that contains another is replaced whole.
   return [...out].sort((a, b) => b.length - a.length);
 }

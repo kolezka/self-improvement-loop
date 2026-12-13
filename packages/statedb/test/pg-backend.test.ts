@@ -28,7 +28,7 @@ import {
 } from "../src/index.ts";
 import { PgStateReadError, PgStateWriteError } from "../src/pg-backend.ts";
 import { sqliteBackend } from "../src/sqlite-backend.ts";
-import { postgresBackend, stateBackend, writerLockKey } from "../src/testing.ts";
+import { PG_SCHEMA_VERSION, postgresBackend, stateBackend, writerLockKey } from "../src/testing.ts";
 import { admin, dropSchema, eventually, freshSchema, PG_DSN_ENV, pgConfigYaml, pgDsn, separateConnection, sessionOf, setBackendState } from "./pg/fixture.ts";
 
 const ENV_KEYS = ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR", PG_DSN_ENV] as const;
@@ -364,20 +364,18 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
     });
   });
 
-  test("a password in the query string is scrubbed too", () => {
+  test.each(["password", "Password", "PASSWORD", "%50assword"])("a password in the query string under the key %s is scrubbed too", (key) => {
     const url = new URL(pgDsn!);
     const password = url.password;
-    url.password = "";
-    url.searchParams.set("password", password);
     // The database name repeats the password, so a server that gets that far echoes it.
-    url.pathname = `/${password}`;
-    process.env[PG_DSN_ENV] = url.toString();
-    writeConfig(pgConfigYaml(schema) + "# query password\n");
+    const dsn = `postgres://${url.username}@${url.host}/${password}?sslmode=disable&${key}=${password}`;
+    process.env[PG_DSN_ENV] = dsn;
+    writeConfig(pgConfigYaml(schema) + `# query password ${key}\n`);
     for (const op of [() => readRecords("critic", "strict"), () => appendRecord("critic", { a: 1 })]) {
       const error = caught(op) as Error;
       expect(error).toBeInstanceOf(Error);
       expect(error.message).not.toContain(password);
-      expect(error.message).not.toContain(url.toString());
+      expect(error.message).not.toContain(dsn);
       // Bun 1.4.4 sends the query password and reaches the database check; 1.4.2 fails authentication first.
       if (error.message.includes("does not exist")) expect(error.message).toContain("<redacted>");
     }
@@ -421,6 +419,34 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
         const error = caught(op);
         expect([name, error instanceof PgStateReadError]).toEqual([name, true]);
         expect((error as Error).message).toContain("postgres loop state is not ready: backend_state is \"draining\"");
+      }
+    });
+
+    test("a malformed or newer schema_version is a refusal in every read mode, never a ladder run or empty state", async () => {
+      await admin().unsafe(`INSERT INTO ${q("log_records")} (stream, body, recorded_at) VALUES ('critic', '{"known":1}', 'now')`);
+      const setVersion = async (value: string): Promise<void> => {
+        closeState();
+        await admin().unsafe(`UPDATE ${q("meta")} SET value = $1 WHERE key = 'schema_version'`, [value]);
+      };
+      const future = String(PG_SCHEMA_VERSION + 1);
+      for (const [value, reason] of [
+        ["", 'schema_version "" is not a version'],
+        ["-1", 'schema_version "-1" is not a version'],
+        ["abc", 'schema_version "abc" is not a version'],
+        ["0", 'schema_version "0" is not a version'],
+        [future, `schema_version ${future} is newer than this build (${PG_SCHEMA_VERSION})`],
+      ] as const) {
+        await setVersion(value);
+        for (const mode of ["strict", "tolerant"] as const) {
+          const error = caught(() => readRecords("critic", mode));
+          expect([value, mode, error instanceof PgStateReadError && error.refused]).toEqual([value, mode, true]);
+          expect((error as Error).message).toBe(`the critic feedback log cannot be read (postgres loop state is not ready: ${reason})`);
+        }
+        // Nothing was laddered over the existing tables.
+        expect([...(await admin().unsafe(`SELECT value FROM ${q("meta")} WHERE key = 'schema_version'`))][0]!["value"]).toBe(value);
+        // Positive control on the same fixture: the known version reads the known row.
+        await setVersion(String(PG_SCHEMA_VERSION));
+        expect(readRecords("critic", "strict").records).toEqual([{ known: 1 }]);
       }
     });
 

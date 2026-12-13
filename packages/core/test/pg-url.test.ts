@@ -21,6 +21,18 @@ describe("scrubDsn", () => {
     expect(scrubDsn(`${dsn} first1 second2`, dsn)).toBe("<dsn> <redacted> <redacted>");
   });
 
+  test.each(["Password", "PASSWORD", "PaSsWoRd", "%50assword", "pass%77ord", "%70%61%73%73%77%6F%72%64"])("redacts a password whose key is spelled %s", (key) => {
+    const dsn = `postgres://u@h:5432/db?sslmode=disable&${key}=s%3Fcr3t%21x`;
+    const out = scrubDsn("database s?cr3t!x, or s%3Fcr3t%21x, does not exist", dsn);
+    expect(out).not.toContain("cr3t");
+    expect(out).toBe("database <redacted>, or <redacted>, does not exist");
+  });
+
+  test("keeps a parameter that only contains the word password", () => {
+    const dsn = "postgres://u@h/db?password_hint=visible1";
+    expect(scrubDsn("hint visible1", dsn)).toBe("hint visible1");
+  });
+
   test("leaves a message without secrets alone", () => {
     expect(scrubDsn("connection refused", "postgres://u@h/db?sslmode=require")).toBe("connection refused");
   });

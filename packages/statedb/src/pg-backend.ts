@@ -21,7 +21,6 @@ import { BridgeFailure, PgBridge, WorkerError } from "./pg-bridge.ts";
 import type { Step, StepResult } from "./pg-protocol.ts";
 import { checkSchemaName, writeOpener } from "./pg-schema.ts";
 import type { ReflectionIndexRow, ReflectionIndexUpsert } from "./reflection-index.ts";
-import { TRIM_CHUNK_ROWS } from "./retention.ts";
 import { type DocName, STORES, type StoreRef, worldKey } from "./stores.ts";
 import { logStateOnce, type ReadMode, type ReadResult, type ReplaceResult } from "./streams.ts";
 import { type Stream, STREAMS } from "./stream-table.ts";
@@ -47,6 +46,9 @@ export class PgStateReadError extends StateReadError implements PgFailure {
     message: string,
     readonly outcome: PgOutcome,
     readonly busy: boolean,
+    /** The handle refused: the schema is not ready (design 3.5). Even a
+     * tolerant read throws this, so a refusal never reads as empty state. */
+    readonly refused = false,
   ) {
     super(message);
   }
@@ -90,6 +92,7 @@ interface Settings {
 
 interface Classified extends PgFailure {
   reason: string;
+  refused?: boolean;
   /** A read may run again on a fresh connection. */
   retry: boolean;
 }
@@ -107,7 +110,7 @@ function classify(error: unknown): Classified {
     if (f.stage === "connect") return { outcome: "not_sent", busy: false, retry: false, reason: `cannot connect to postgres: ${f.message}` };
     if (f.stage === "ready") {
       return f.notReady
-        ? { outcome: "not_sent", busy: false, retry: false, reason: `postgres loop state is not ready: ${f.message}` }
+        ? { outcome: "not_sent", busy: false, retry: false, refused: true, reason: `postgres loop state is not ready: ${f.message}` }
         : { outcome: "not_sent", busy: false, retry: true, reason: `postgres connection lost before the request: ${f.message}` };
     }
     if (f.lost) return { outcome: "unknown", busy: false, retry: true, reason: `outcome unknown, postgres connection lost: ${f.message}` };
@@ -119,6 +122,12 @@ function classify(error: unknown): Classified {
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+
+const isRefusal = (error: unknown): boolean => error instanceof PgStateReadError && error.refused;
+
+/** Bun.SQL picks its driver from the URL scheme: anything else could open a
+ * local SQLite file, the second copy of the truth this backend replaces. */
+const POSTGRES_SCHEMES = new Set(["postgres:", "postgresql:"]);
 
 /** A text column's value as the worker passes it in a JSON batch: base64 of
  * its UTF-8, so no JSON escape (\u0000, a lone surrogate) reaches the
@@ -194,6 +203,13 @@ export class PostgresBackend implements StateBackend {
     } catch (error) {
       throw new ConfigError((error as Error).message);
     }
+    let scheme: string | null = null;
+    try {
+      scheme = new URL(choice.dsn).protocol;
+    } catch {
+      scheme = null;
+    }
+    if (scheme === null || !POSTGRES_SCHEMES.has(scheme)) throw new ConfigError(`${choice.dsnEnv} is not a postgres:// or postgresql:// URL`);
     const tls = tlsOption(choice.dsn, {
       dsnName: choice.dsnEnv,
       insecure: false,
@@ -269,7 +285,7 @@ export class PostgresBackend implements StateBackend {
         if (error instanceof ConfigError) throw error;
         const c = classify(error);
         if (c.retry && attempt === 0) continue;
-        throw new PgStateReadError(`${label} cannot be read (${c.reason})`, c.outcome, c.busy);
+        throw new PgStateReadError(`${label} cannot be read (${c.reason})`, c.outcome, c.busy, c.refused === true);
       }
     }
   }
@@ -340,7 +356,7 @@ export class PostgresBackend implements StateBackend {
         return { records: bodies.map((body) => JSON.parse(body) as Record<string, unknown>), quarantined };
       });
     } catch (error) {
-      if (mode !== "tolerant") throw error;
+      if (mode !== "tolerant" || isRefusal(error)) throw error;
       logStateOnce(logKey(ref), label, (error as Error).message);
       return EMPTY();
     }
@@ -448,7 +464,7 @@ export class PostgresBackend implements StateBackend {
     try {
       out = this.read(label, read);
     } catch (error) {
-      if (mode === "strict") throw error;
+      if (mode === "strict" || isRefusal(error)) throw error;
       logStateOnce(docLogKey(ref), label, (error as Error).message);
       return empty;
     }
@@ -558,7 +574,8 @@ export class PostgresBackend implements StateBackend {
         head: r["head"] as string,
         size: safeInt(r["size"], "size"),
         mtimeMs: Number(r["mtime_ms"]),
-        ino: safeInt(r["ino"], "inode"),
+        // As SQLite returns it: a number, which past 2^53 is the nearest double.
+        ino: Number(r["ino"]),
         indexedAt: r["indexed_at"] as string,
       })),
     );
@@ -673,40 +690,39 @@ export class PostgresBackend implements StateBackend {
     );
   }
 
+  /** One statement, so all of `ids` go or none do. Ids travel as JSON text:
+   * Bun 1.4.2 binds a JS array as "1,3,5", which no array type accepts. */
   deleteRecordIds(stream: Stream, ids: readonly number[]): number {
+    if (ids.length === 0) return 0;
     const label = streamLabel(stream, null);
-    let total = 0;
-    for (let at = 0; at < ids.length; at += TRIM_CHUNK_ROWS) {
-      const chunk = ids.slice(at, at + TRIM_CHUNK_ROWS);
-      total += this.write(label, () => this.one(`DELETE FROM ${this.t("log_records")} WHERE stream = $1 AND id = ANY($2::bigint[])`, [stream, chunk]).count ?? 0);
-    }
-    return total;
+    return this.write(
+      label,
+      () =>
+        this.one(`DELETE FROM ${this.t("log_records")} WHERE stream = $1 AND id IN (SELECT json_array_elements_text($2::text::json)::bigint)`, [
+          stream,
+          JSON.stringify(ids),
+        ]).count ?? 0,
+    );
   }
 
+  /** One statement, so a failure deletes nothing. SQLite chunks its trim so
+   * a hook waits on one chunk at most; no hook writes to postgres. */
   trimStream(stream: Stream, world: string | null, keep: number): number {
     const label = streamLabel(stream, world);
     const lr = this.t("log_records");
     const where = world !== null ? "stream = $1 AND world = $2" : "stream = $1";
     const params = world !== null ? [stream, world, keep] : [stream, keep];
     const bound = world !== null ? "$3" : "$2";
-    let total = 0;
-    for (;;) {
-      const deleted = this.write(
-        label,
-        () =>
-          this.one(
-            `DELETE FROM ${lr} WHERE id IN (
-              SELECT id FROM ${lr} WHERE ${where} AND id NOT IN (
-                SELECT id FROM ${lr} WHERE ${where} ORDER BY id DESC LIMIT ${bound}
-              )
-              ORDER BY id LIMIT ${TRIM_CHUNK_ROWS}
-            )`,
-            params,
-          ).count ?? 0,
-      );
-      if (deleted === 0) return total;
-      total += deleted;
-    }
+    return this.write(
+      label,
+      () =>
+        this.one(
+          `DELETE FROM ${lr} WHERE ${where} AND id NOT IN (
+            SELECT id FROM ${lr} WHERE ${where} ORDER BY id DESC LIMIT ${bound}
+          )`,
+          params,
+        ).count ?? 0,
+    );
   }
 
   streamWorlds(stream: Stream): string[] {

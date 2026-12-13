@@ -63,7 +63,15 @@ export function stateBackend(): StateBackend {
   if (stamp !== null && selected !== null && selected.configPath === configPath && selected.stamp === stamp) return selected.backend;
   const previous = selected;
   selected = null;
-  const backend = backendFor(loadConfig(configPath));
+  let backend: StateBackend;
+  try {
+    backend = backendFor(loadConfig(configPath));
+  } catch (error) {
+    // Nothing is selected now, so nothing may stay open: a postgres session
+    // would otherwise outlive a config.yaml that stopped parsing.
+    previous?.backend.close();
+    throw error;
+  }
   if (previous !== null && previous.backend !== backend) previous.backend.close();
   if (stamp !== null) selected = { configPath, stamp, backend };
   return backend;

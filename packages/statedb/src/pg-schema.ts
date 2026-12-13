@@ -17,9 +17,12 @@ export function checkSchemaName(schema: string): string {
 export const writerLockKey = (schema: string): string => `hashtextextended('sil.writer:' || '${checkSchemaName(schema)}', 0)`;
 
 /** The opener of every multi-statement write, sent as one message: the
- * transaction, today's busy timeout and the writer lock, held to commit. */
+ * transaction, today's busy timeout and the writer lock, held to commit.
+ * READ COMMITTED explicitly: under a repeatable read default the lock
+ * statement would take the snapshot before its wait ends, and the statements
+ * after it would miss what the previous lock holder committed. */
 export const writeOpener = (schema: string): string =>
-  `BEGIN; SET LOCAL lock_timeout = '2s'; SELECT pg_advisory_xact_lock(${writerLockKey(schema)})`;
+  `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '2s'; SELECT pg_advisory_xact_lock(${writerLockKey(schema)})`;
 
 /** Ladder step 1: every table of SQLite version 4. Identity sequences use
  * CACHE 1 so ids come out one at a time after the writer lock; the trigger

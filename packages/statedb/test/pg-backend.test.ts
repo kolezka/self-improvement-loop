@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { paths, StateReadError, StateWriteError } from "@sil/core";
+import { ConfigError, paths, StateReadError, StateWriteError } from "@sil/core";
 import {
   appendRecord,
   closeState,
@@ -152,6 +152,47 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
         ["quarantine_id_seq", 1],
       ]);
     });
+  });
+
+  test("replaceStream without force sees rows committed while it waited for the lock, even under repeatable read", async () => {
+    // A role, database or session may default to repeatable read; the write transaction must not inherit it.
+    postgresBackend.runForTest([{ text: "SET default_transaction_isolation = 'repeatable read'" }]);
+    expect(postgresBackend.runForTest([{ text: "SHOW default_transaction_isolation" }])[0]!.rows).toEqual([{ default_transaction_isolation: "repeatable read" }]);
+    const holder = separateConnection();
+    try {
+      // The holder writes a host row under the writer lock and commits a second later, all server side.
+      const held = holder
+        .unsafe(
+          `BEGIN; SELECT pg_advisory_xact_lock(${writerLockKey(schema)});
+           INSERT INTO ${q("log_records")} (stream, body, recorded_at) VALUES ('reflect_runs', '{"host":true}', 'now');
+           SELECT pg_sleep(1); COMMIT`,
+        )
+        .execute();
+      expect(await eventually(async () => [...(await admin().unsafe("SELECT 1 FROM pg_stat_activity WHERE wait_event = 'PgSleep'"))].length > 0)).toBe(true);
+      const result = replaceStream("reflect_runs", '{"bundle":1}\n', "bundle", false);
+      await held;
+      expect(result).toEqual({ written: false, imported: 0, quarantined: 0 });
+      expect(readRecords("reflect_runs", "strict").records).toEqual([{ host: true }]);
+    } finally {
+      await holder.close();
+    }
+  });
+
+  test("deleteRecordIds and trimStream are all or nothing: a server error on a late row deletes nothing", async () => {
+    await admin().unsafe(
+      `INSERT INTO ${q("log_records")} (stream, body, recorded_at) SELECT 'hook_runs', '{"i":' || g || '}', 'now' FROM generate_series(1, 1500) g`,
+    );
+    await admin().unsafe(`CREATE FUNCTION "${schema}".refuse_late() RETURNS trigger LANGUAGE plpgsql AS $fn$
+      BEGIN IF OLD.body = '{"i":1201}' THEN RAISE EXCEPTION 'late row refused'; END IF; RETURN OLD; END $fn$;
+      CREATE TRIGGER refuse_late BEFORE DELETE ON ${q("log_records")} FOR EACH ROW EXECUTE FUNCTION "${schema}".refuse_late()`);
+    const ids = readRowsAfter("hook_runs", 0, 10_000).map((r) => r.id);
+    expect(ids).toHaveLength(1500);
+    for (const op of [() => deleteRecordIds("hook_runs", ids), () => trimStream("hook_runs", null, 0)]) {
+      const error = caught(op);
+      expect(error).toBeInstanceOf(PgStateWriteError);
+      expect((error as PgStateWriteError).outcome).toBe("rolled_back");
+      expect(readRowsAfter("hook_runs", 0, 10_000)).toHaveLength(1500);
+    }
   });
 
   describe("data that does not survive a naive mapping", () => {
@@ -323,6 +364,25 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
     });
   });
 
+  test("a password in the query string is scrubbed too", () => {
+    const url = new URL(pgDsn!);
+    const password = url.password;
+    url.password = "";
+    url.searchParams.set("password", password);
+    // The database name repeats the password, so a server that gets that far echoes it.
+    url.pathname = `/${password}`;
+    process.env[PG_DSN_ENV] = url.toString();
+    writeConfig(pgConfigYaml(schema) + "# query password\n");
+    for (const op of [() => readRecords("critic", "strict"), () => appendRecord("critic", { a: 1 })]) {
+      const error = caught(op) as Error;
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).not.toContain(password);
+      expect(error.message).not.toContain(url.toString());
+      // Bun 1.4.4 sends the query password and reaches the database check; 1.4.2 fails authentication first.
+      if (error.message.includes("does not exist")) expect(error.message).toContain("<redacted>");
+    }
+  });
+
   describe("readiness (design 3.5)", () => {
     test("a schema whose backend_state is not ready refuses every handle, and nothing is written", async () => {
       for (const state of [null, "backfilling", "draining"]) {
@@ -346,6 +406,21 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
           closeState();
           await dropSchema(other);
         }
+      }
+    });
+
+    test("a refusal throws from tolerant reads too, never an empty result", async () => {
+      await setBackendState(schema, "draining");
+      const ops: [string, () => unknown][] = [
+        ["stream", () => readRecords("critic", "tolerant")],
+        ["per-world stream", () => readRecords("payload_samples", "tolerant", "alpha")],
+        ["document", () => readDoc("worker_status", null, "tolerant")],
+        ["aliases", () => readAliases("alpha", "tolerant")],
+      ];
+      for (const [name, op] of ops) {
+        const error = caught(op);
+        expect([name, error instanceof PgStateReadError]).toEqual([name, true]);
+        expect((error as Error).message).toContain("postgres loop state is not ready: backend_state is \"draining\"");
       }
     });
 
@@ -374,6 +449,15 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
       expect(postgresBackend.bridgeForTest()).toBeNull();
       expect(await eventually(async () => (await sessionOf(pid)).length === 0)).toBe(true);
       expect(existsSync(paths.loopStateDb())).toBe(true);
+    });
+
+    test("a config.yaml that stops parsing closes the postgres backend and ends its session", async () => {
+      appendRecord("critic", { a: 1 });
+      const pid = backendPid();
+      writeConfig("state: [unclosed\n");
+      expect(caught(() => readRecords("critic", "strict"))).toBeInstanceOf(ConfigError);
+      expect(postgresBackend.bridgeForTest()).toBeNull();
+      expect(await eventually(async () => (await sessionOf(pid)).length === 0)).toBe(true);
     });
 
     test("the reservation is released after the idle timeout and taken again on the next call", async () => {

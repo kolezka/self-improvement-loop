@@ -151,6 +151,23 @@ describe("state.backend selection", () => {
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
 
+  test("a DSN that is not postgres:// is a ConfigError at selection, and no database file appears", () => {
+    writeConfig(POSTGRES);
+    const file = join(tmp, "not-postgres.db");
+    for (const dsn of [`sqlite://${file}`, `file://${file}`, `mysql://u:hunter2@127.0.0.1/x`]) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
+      const error = caught(() => appendRecord("critic", { a: 1 }));
+      expect([dsn, error instanceof ConfigError]).toEqual([dsn, true]);
+      expect((error as Error).message).toBe(`${DSN_ENV} is not a postgres:// or postgresql:// URL`);
+      expect(existsSync(file)).toBe(false);
+    }
+    closeState();
+    process.env[DSN_ENV] = "postgresql://sil_state:hunter2@db.example:5432/sil";
+    expect(stateBackend()).toBe(postgresBackend);
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+
   test("a CA file that cannot be read is a ConfigError at selection, before any connect", () => {
     writeConfig(POSTGRES);
     process.env[DSN_ENV] = DSN;

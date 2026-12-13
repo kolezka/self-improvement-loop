@@ -737,13 +737,15 @@ An aliases file's backup stays in the data dir, next to where the file was.
 
 ```yaml
 state:
-  backend: sqlite                    # default; postgres is not built yet
+  backend: sqlite                    # default; postgres: see "The postgres backend" below
   dsn_env: SIL_STATE_DATABASE_DSN    # variable holding the postgres DSN
+  schema: sil                        # postgres schema that holds loop state
 ```
 
-`backend: postgres` without that variable set is a config error, and with it
-every state command fails with "this build has no postgres backend yet". Neither
-case falls back to the SQLite file. The DSN never goes in `config.yaml`.
+`backend: postgres` without that variable set, or with a DSN that is not a
+`postgres://` or `postgresql://` URL, is a config error. With a DSN, every state
+command refuses until the database is ready (see below). Neither case falls back
+to the SQLite file. The DSN never goes in `config.yaml`.
 
 Nothing to do by hand. The first `sil` command, worker pass or `sil web` that
 reads or writes one of these imports the old file and renames it to

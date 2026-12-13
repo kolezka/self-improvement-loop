@@ -168,6 +168,57 @@ describe("state.backend selection", () => {
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
 
+  test("a postgres URL without an endpoint or with a bad shape is a ConfigError at selection", () => {
+    writeConfig(POSTGRES);
+    const cases: [string, string][] = [
+      ["postgres://", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgresql://", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgres:///sil", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgres:///sil?host=db.example", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgres:///sil?path=relative.sock", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["postgres:badshape", `${DSN_ENV} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`],
+      ["not a url", `${DSN_ENV} is not a postgres:// or postgresql:// URL`],
+    ];
+    for (const [dsn, message] of cases) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
+      const error = caught(() => stateBackend());
+      expect([dsn, error instanceof ConfigError, (error as Error | null)?.message]).toEqual([dsn, true, message]);
+    }
+    // Positive controls: a host and port, and both unix socket forms.
+    for (const dsn of ["postgres://sil_state:hunter2@db.example:5432/sil", "postgres:///sil?path=/run/postgresql/.s.PGSQL.5432", "postgresql:///sil?host=/run/postgresql"]) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
+      expect([dsn, stateBackend() === postgresBackend]).toEqual([dsn, true]);
+    }
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+
+  // Bun 1.4.2 ignores ?host=/directory and falls back to TCP on localhost,
+  // so the backend hands Bun.SQL the socket itself.
+  test.each([
+    ["?host=", (dir: string) => `postgresql:///sil?host=${dir}`],
+    ["?path=", (dir: string) => `postgres:///sil?path=${dir}/.s.PGSQL.5432`],
+  ])("a unix socket given as %s is where the worker connects, never TCP", async (_form, dsnFor) => {
+    const dir = mkdtempSync("/tmp/sil-sock-");
+    const accepted: string[] = [];
+    const listener = Bun.listen({ unix: join(dir, ".s.PGSQL.5432"), socket: { open: (s) => { accepted.push("socket"); s.end(); }, data: () => {} } });
+    try {
+      writeConfig(POSTGRES);
+      process.env[DSN_ENV] = dsnFor(dir);
+      expect(stateBackend()).toBe(postgresBackend);
+      postgresBackend.setTuningForTest({ connectTimeoutS: 1, callMs: 5000 });
+      const error = caught(() => readRecords("critic", "strict"));
+      expect(error).toBeInstanceOf(PgStateReadError);
+      await Bun.sleep(50);
+      expect(accepted.length).toBeGreaterThan(0);
+    } finally {
+      postgresBackend.setTuningForTest(null);
+      listener.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a CA file that cannot be read is a ConfigError at selection, before any connect", () => {
     writeConfig(POSTGRES);
     process.env[DSN_ENV] = DSN;

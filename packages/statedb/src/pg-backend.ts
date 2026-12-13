@@ -88,6 +88,27 @@ interface Settings {
   dsnEnv: string;
   schema: string;
   tls: PgTls;
+  socketPath: string | null;
+}
+
+/** The unix socket a DSN names: ?path= (a socket file, or a directory) or,
+ * libpq style, ?host= with an absolute directory. Null for TCP. */
+function socketOf(url: URL): string | null {
+  const path = url.searchParams.get("path");
+  if (path !== null && path.startsWith("/")) return path;
+  const host = url.searchParams.get("host");
+  if (host !== null && host.startsWith("/")) return host;
+  return null;
+}
+
+/** What Bun.SQL gets: driverUrl, minus the socket parameters the worker passes as an option. */
+function connectUrl(dsn: string, socketPath: string | null): string {
+  const cleaned = driverUrl(dsn);
+  if (socketPath === null) return cleaned;
+  const url = new URL(cleaned);
+  url.searchParams.delete("path");
+  url.searchParams.delete("host");
+  return url.toString();
 }
 
 interface Classified extends PgFailure {
@@ -203,13 +224,19 @@ export class PostgresBackend implements StateBackend {
     } catch (error) {
       throw new ConfigError((error as Error).message);
     }
-    let scheme: string | null = null;
+    let url: URL | null = null;
     try {
-      scheme = new URL(choice.dsn).protocol;
+      url = new URL(choice.dsn);
     } catch {
-      scheme = null;
+      url = null;
     }
-    if (scheme === null || !POSTGRES_SCHEMES.has(scheme)) throw new ConfigError(`${choice.dsnEnv} is not a postgres:// or postgresql:// URL`);
+    if (url === null || !POSTGRES_SCHEMES.has(url.protocol)) throw new ConfigError(`${choice.dsnEnv} is not a postgres:// or postgresql:// URL`);
+    // Bun.SQL quietly fills a missing host with localhost:5432, which may be
+    // some other server. Only a host or an explicit unix socket passes.
+    const socketPath = socketOf(url);
+    if (url.hostname === "" && socketPath === null) {
+      throw new ConfigError(`${choice.dsnEnv} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`);
+    }
     const tls = tlsOption(choice.dsn, {
       dsnName: choice.dsnEnv,
       insecure: false,
@@ -217,7 +244,7 @@ export class PostgresBackend implements StateBackend {
       caFileName: STATE_PG_CA_FILE_ENV,
       fail: (message) => new ConfigError(message),
     });
-    const next: Settings = { dsn: choice.dsn, dsnEnv: choice.dsnEnv, schema, tls };
+    const next: Settings = { dsn: choice.dsn, dsnEnv: choice.dsnEnv, schema, tls, socketPath };
     const prev = this.settings;
     if (prev !== null && prev.dsn === next.dsn && prev.schema === next.schema && JSON.stringify(prev.tls) === JSON.stringify(next.tls)) return;
     this.close();
@@ -259,7 +286,7 @@ export class PostgresBackend implements StateBackend {
   private run(steps: Step[], tx: boolean): StepResult[] {
     const s = this.s;
     this.bridge ??= new PgBridge(
-      { url: driverUrl(s.dsn), dsn: s.dsn, tls: s.tls, schema: s.schema, idleReleaseMs: this.tuning.idleReleaseMs, connectTimeoutS: this.tuning.connectTimeoutS },
+      { url: connectUrl(s.dsn, s.socketPath), dsn: s.dsn, tls: s.tls, socketPath: s.socketPath, schema: s.schema, idleReleaseMs: this.tuning.idleReleaseMs, connectTimeoutS: this.tuning.connectTimeoutS },
       { startupMs: this.tuning.startupMs, callMs: this.tuning.callMs, closeMs: this.tuning.closeMs },
     );
     return this.bridge.run(steps, tx);

@@ -8,6 +8,8 @@ export interface BridgeInit {
   /** The DSN as configured, only so the worker can scrub it from messages. */
   dsn: string;
   tls: PgTls;
+  /** A unix socket (file, or directory for .s.PGSQL.<port>), or null for TCP. */
+  socketPath: string | null;
   schema: string;
   /** The worker releases its reservation after this long without a request. */
   idleReleaseMs: number;

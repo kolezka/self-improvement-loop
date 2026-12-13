@@ -15,6 +15,17 @@ type Reserved = Awaited<ReturnType<SQL["reserve"]>>;
 /** A handle that must not be used: the schema is missing, not ready, or newer. */
 class NotReady extends Error {}
 
+/** meta.schema_version of a ready schema: a positive integer this build
+ * knows. Anything else is a refusal, never a ladder run: a ready schema
+ * already has its tables, so a ladder from a bad number only fails. */
+function storedVersion(raw: unknown): number {
+  if (raw === null || raw === undefined) throw new NotReady("schema_version is missing");
+  const version = typeof raw === "string" && /^[1-9][0-9]{0,8}$/.test(raw) ? Number(raw) : null;
+  if (version === null) throw new NotReady(`schema_version ${JSON.stringify(raw)} is not a version`);
+  if (version > PG_SCHEMA_VERSION) throw new NotReady(`schema_version ${version} is newer than this build (${PG_SCHEMA_VERSION})`);
+  return version;
+}
+
 const errorFields = (error: unknown): { sqlstate: string | null; code: string | null; message: string } => {
   const e = error as { errno?: unknown; code?: unknown; message?: unknown } | null;
   const code = typeof e?.code === "string" ? e.code : null;
@@ -70,13 +81,11 @@ parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: Shared
     }
     const state = rows[0]?.["backend_state"];
     if (state !== READY) throw new NotReady(`backend_state is ${state === null || state === undefined ? "unset" : JSON.stringify(state)}, not ready`);
-    const version = Number(rows[0]?.["schema_version"]);
-    if (!Number.isSafeInteger(version)) throw new NotReady("schema_version is missing");
-    if (version > PG_SCHEMA_VERSION) throw new NotReady(`schema_version ${version} is newer than this build (${PG_SCHEMA_VERSION})`);
+    const version = storedVersion(rows[0]?.["schema_version"]);
     if (version === PG_SCHEMA_VERSION) return;
     await c.unsafe(writeOpener(init.schema));
     try {
-      const again = Number([...(await c.unsafe(readinessSql(init.schema)))][0]?.["schema_version"]);
+      const again = storedVersion([...(await c.unsafe(readinessSql(init.schema)))][0]?.["schema_version"]);
       if (again < PG_SCHEMA_VERSION) await c.unsafe(ladderSql(init.schema, again));
       await c.unsafe("COMMIT");
     } catch (error) {
@@ -90,6 +99,8 @@ parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: Shared
       try {
         sql = new SQL({
           url: init.url,
+          // A unix socket, handed over explicitly: Bun 1.4.2 ignores ?host=/dir in the URL.
+          ...(init.socketPath === null ? {} : { path: init.socketPath }),
           max: 1,
           tls: init.tls,
           connectionTimeout: init.connectTimeoutS,

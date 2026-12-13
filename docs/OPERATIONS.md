@@ -1032,8 +1032,10 @@ start the server with `-v /tmp/pgsock:/var/run/postgresql`, then
 `docker run --rm --network container:sil-pg-test -v /tmp/pgsock:/var/run/postgresql -v "$PWD":/repo:ro -w /repo -e SIL_TEST_STATE_PG_DSN=... -e SIL_TEST_STATE_PG_SOCKET_DIR=/var/run/postgresql oven/bun bun test packages/statedb/test/pg-socket.test.ts`.
 
 A postgres DSN for a socket names it as `?host=/directory` or `?path=/socket`.
-TLS is off over a socket unless the DSN sets `sslmode`, as with libpq; over TCP,
-no `sslmode` means a verified TLS connection.
+TLS is always off over a socket, as with libpq: `sslmode` `disable`, `allow` or
+`prefer` is accepted there, and `require`, `verify-ca` or `verify-full` is a
+config error, since nothing could enforce it. Over TCP, no `sslmode` means a
+verified TLS connection.
 
 ## Logs
 

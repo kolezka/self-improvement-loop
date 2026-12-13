@@ -150,6 +150,9 @@ const isRefusal = (error: unknown): boolean => error instanceof PgStateReadError
  * local SQLite file, the second copy of the truth this backend replaces. */
 const POSTGRES_SCHEMES = new Set(["postgres:", "postgresql:"]);
 
+/** sslmodes that demand TLS. Over a unix socket none of them can hold. */
+const SOCKET_REFUSED_SSLMODES = new Set(["require", "verify-ca", "verify-full"]);
+
 /** A text column's value as the worker passes it in a JSON batch: base64 of
  * its UTF-8, so no JSON escape (\u0000, a lone surrogate) reaches the
  * server's JSON parser. */
@@ -245,8 +248,14 @@ export class PostgresBackend implements StateBackend {
       fail: (message) => new ConfigError(message),
     });
     // libpq never uses TLS over a unix socket, and a server there refuses the
-    // SSL request. Only an explicit sslmode asks for it; TCP verifies by default.
-    const tls = socketPath !== null && !url.searchParams.has("sslmode") ? false : verified;
+    // SSL request; TCP verifies by default. A mode that demands TLS cannot be
+    // kept over a socket (Bun 1.4.4 connects without it, 1.4.2 refuses), so it
+    // is refused here rather than quietly dropped.
+    const sslmode = url.searchParams.get("sslmode");
+    if (socketPath !== null && sslmode !== null && SOCKET_REFUSED_SSLMODES.has(sslmode)) {
+      throw new ConfigError(`sslmode=${sslmode} cannot be enforced over a unix socket`);
+    }
+    const tls = socketPath !== null ? false : verified;
     const next: Settings = { dsn: choice.dsn, dsnEnv: choice.dsnEnv, schema, tls, socketPath };
     const prev = this.settings;
     if (prev !== null && prev.dsn === next.dsn && prev.schema === next.schema && prev.socketPath === next.socketPath && JSON.stringify(prev.tls) === JSON.stringify(next.tls)) return;

@@ -51,22 +51,23 @@ describe("scrubDsn", () => {
   // Not a list of spellings: any byte string, percent-encoded as the query
   // password, is gone from a message carrying what the URL parser decodes.
   test("property: a random byte string as the query password never survives in its decoded form", () => {
-    let seed = 0x5eed;
-    const next = (): number => {
-      seed = (seed * 1103515245 + 12345) >>> 0;
-      return seed >>> 16;
-    };
     const keys = ["password", "Password", "%50assword", "PASSWORD"];
-    for (let i = 0; i < 2000; i++) {
-      // At least 6 bytes, so a decoded value cannot be a piece of "<redacted>" itself.
-      const bytes = Array.from({ length: 6 + (next() % 11) }, () => next() % 256);
+    const runs = 2000;
+    const seen = new Set<string>();
+    for (let i = 0; i < runs; i++) {
+      // 6 to 16 bytes: at least 6, so a decoded value cannot be a piece of "<redacted>" itself.
+      const raw = crypto.getRandomValues(new Uint8Array(17));
+      const bytes = [...raw.subarray(1, 7 + (raw[0]! % 11))];
       const encoded = bytes.map((b) => `%${b.toString(16).padStart(2, "0")}`).join("");
+      seen.add(encoded);
       const key = keys[i % keys.length]!;
       const dsn = `postgres://u@h/db?sslmode=disable&${key}=${encoded}`;
       const decoded = new URL(dsn).searchParams.get(decodeURIComponent(key))!;
       const out = scrubDsn(`server said: ${decoded} end`, dsn);
       if (out.includes(decoded)) throw new Error(`bytes ${encoded} under ${key} survived: ${JSON.stringify(out)}`);
     }
+    // The generator must not repeat itself: each run is a new byte string.
+    expect(seen.size).toBeGreaterThanOrEqual(runs - 2);
   });
 
   test("keeps a parameter that only contains the word password", () => {

@@ -205,8 +205,9 @@ describe("state.backend selection", () => {
       ["postgres://sil_state:hunter2@db.example:5432/sil?sslmode=disable", false, null],
       ["postgresql:///sil?host=/run/postgresql", false, "/run/postgresql"],
       ["postgres:///sil?path=/run/postgresql/.s.PGSQL.5432", false, "/run/postgresql/.s.PGSQL.5432"],
-      ["postgres:///sil?host=/run/postgresql&sslmode=require", { rejectUnauthorized: true }, "/run/postgresql"],
       ["postgres:///sil?host=/run/postgresql&sslmode=disable", false, "/run/postgresql"],
+      ["postgres:///sil?host=/run/postgresql&sslmode=allow", false, "/run/postgresql"],
+      ["postgres:///sil?path=/run/postgresql/.s.PGSQL.5432&sslmode=prefer", false, "/run/postgresql/.s.PGSQL.5432"],
     ];
     for (const [dsn, tls, socketPath] of cases) {
       closeState();
@@ -214,6 +215,23 @@ describe("state.backend selection", () => {
       expect(stateBackend()).toBe(postgresBackend);
       expect([dsn, postgresBackend.driverOptionsForTest()]).toEqual([dsn, { tls, socketPath }]);
     }
+  });
+
+  // Bun 1.4.4 connects over the socket without TLS and 1.4.2 refuses, so a
+  // mode that demands TLS would be a promise nothing keeps.
+  test.each(["require", "verify-ca", "verify-full"])("sslmode=%s over a unix socket is a ConfigError at selection", (mode) => {
+    writeConfig(POSTGRES);
+    for (const dsn of [`postgres:///sil?host=/run/postgresql&sslmode=${mode}`, `postgres:///sil?sslmode=${mode}&path=/run/postgresql/.s.PGSQL.5432`]) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
+      const error = caught(() => stateBackend());
+      expect([dsn, error instanceof ConfigError, (error as Error | null)?.message]).toEqual([dsn, true, `sslmode=${mode} cannot be enforced over a unix socket`]);
+    }
+    // The same mode over TCP stays a verified TLS connection.
+    closeState();
+    process.env[DSN_ENV] = `postgres://sil_state:hunter2@db.example:5432/sil?sslmode=${mode}`;
+    expect(stateBackend()).toBe(postgresBackend);
+    expect(postgresBackend.driverOptionsForTest()).toEqual({ tls: { rejectUnauthorized: true }, socketPath: null });
   });
 
   test("a CA file that cannot be read is a ConfigError at selection, before any connect", () => {

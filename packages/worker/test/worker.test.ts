@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
 import { appendRecord, closeState, readRecords } from "@sil/statedb";
-import { openState } from "@sil/statedb/testing";
+import { insertLogRow, openState, StoredRecord } from "@sil/statedb/testing";
 import { setTrimBoundsForTest } from "@sil/feedback/testing";
 import { entryPath, listQueue, loadEntry, setQueueCleared, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
@@ -488,9 +488,8 @@ describe("runOnce usage events", () => {
   test("trims hook runs past their bound and logs the counts", async () => {
     prepareEnv();
     const db = openState();
-    const insert = db.query("INSERT INTO log_records (stream, ts, world, body, recorded_at) VALUES ('hook_runs', NULL, NULL, ?, 'r')");
     db.run("BEGIN IMMEDIATE");
-    for (let i = 0; i < 40002; i++) insert.run(JSON.stringify({ i }));
+    for (let i = 0; i < 40002; i++) insertLogRow(db, "hook_runs", StoredRecord.fromRecord({ i }), "r", null, null);
     db.run("COMMIT");
 
     await runOnce(cfg(), { reflect: false, curriculum: false, chat: goodChat });

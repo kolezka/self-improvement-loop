@@ -17,7 +17,7 @@
 // weaker order is accepted, not enforced.
 
 import { type StateReadError, StateWriteError } from "@sil/core";
-import { capRaw, type Counts, DB_REJECTED, type ImportLine, type ImportRow, SUSPENDED_KEY } from "./import.ts";
+import { capRaw, type Counts, DB_REJECTED, type ImportLine, type ImportRow, storedCheck, SUSPENDED_KEY } from "./import.ts";
 import { deriveColumns } from "./log-row.ts";
 import { classify, PgStateReadError, PgStateWriteError, serverSqlstate, sessionGone } from "./pg-errors.ts";
 import type { Step, StepResult } from "./pg-protocol.ts";
@@ -237,25 +237,43 @@ export class PgStateSql implements StatusDb {
       imported: items.filter((i) => i.t === "r").length,
       quarantined: items.filter((i) => i.t === "q").length,
     });
+    /** Rows and quarantine rows one batch statement stored. */
+    const stored = (result: StepResult): { rows: number; quarantined: number } => ({
+      rows: Number(result.rows[0]!["rows"]),
+      quarantined: Number(result.rows[0]!["quarantined"]),
+    });
     if (items.length === 0) return counted();
+    let batch: StepResult | null = null;
     try {
-      this.exec([{ text: "SAVEPOINT sil_import_batch" }, this.batchStep(ref, importId, source, items, now), { text: "RELEASE SAVEPOINT sil_import_batch" }]);
-      return counted();
+      batch = this.exec([{ text: "SAVEPOINT sil_import_batch" }, this.batchStep(ref, importId, source, items, now), { text: "RELEASE SAVEPOINT sil_import_batch" }])[1]!;
     } catch (error) {
       if (!contentRejected(serverSqlstate((error as { cause?: unknown }).cause))) throw error;
+    }
+    if (batch !== null) {
+      const want = counted();
+      const got = stored(batch);
+      storedCheck("rows", got.rows, want.imported);
+      storedCheck("quarantine rows", got.quarantined, want.quarantined);
+      return want;
     }
     this.exec([{ text: "ROLLBACK TO SAVEPOINT sil_import_batch" }, { text: "RELEASE SAVEPOINT sil_import_batch" }]);
     // Row by row: only the lines the database refuses are quarantined.
     const counts = { imported: 0, quarantined: 0 };
+    const got = { rows: 0, quarantined: 0 };
+    const add = (result: StepResult): void => {
+      const one = stored(result);
+      got.rows += one.rows;
+      got.quarantined += one.quarantined;
+    };
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
       if (item.t === "q") {
-        this.exec([this.batchStep(ref, importId, source, [item], now)]);
+        add(this.exec([this.batchStep(ref, importId, source, [item], now)])[0]!);
         counts.quarantined += 1;
         continue;
       }
       try {
-        this.exec([{ text: "SAVEPOINT sil_import_row" }, this.batchStep(ref, importId, source, [item], now), { text: "RELEASE SAVEPOINT sil_import_row" }]);
+        add(this.exec([{ text: "SAVEPOINT sil_import_row" }, this.batchStep(ref, importId, source, [item], now), { text: "RELEASE SAVEPOINT sil_import_row" }])[1]!);
         counts.imported += 1;
         continue;
       } catch (error) {
@@ -264,9 +282,11 @@ export class PgStateSql implements StatusDb {
       this.exec([{ text: "ROLLBACK TO SAVEPOINT sil_import_row" }, { text: "RELEASE SAVEPOINT sil_import_row" }]);
       const line = lines[i]!;
       const rejected: BatchItem = { t: "q", line: line.lineNo, reason: DB_REJECTED, raw: Buffer.from(capRaw(line.piece), "utf8").toString("base64") };
-      this.exec([this.batchStep(ref, importId, source, [rejected], now)]);
+      add(this.exec([this.batchStep(ref, importId, source, [rejected], now)])[0]!);
       counts.quarantined += 1;
     }
+    storedCheck("rows", got.rows, counts.imported);
+    storedCheck("quarantine rows", got.quarantined, counts.quarantined);
     return counts;
   }
 

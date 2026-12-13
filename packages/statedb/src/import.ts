@@ -163,6 +163,13 @@ export interface ImportLine {
 /** What a database rejected a line with: the line is quarantined under this reason. */
 export const DB_REJECTED = "rejected by the database";
 
+/** The refusal when the database stored fewer rows than it was sent and
+ * raised nothing (a trigger that skips a row): the ledger must never count
+ * rows the table does not hold. */
+export function storedCheck(what: string, stored: number, sent: number): void {
+  if (stored !== sent) throw new StateWriteError(`the database stored ${stored} of ${sent} ${what}`);
+}
+
 /** The statements the import protocol runs, on one backend. Every method but
  * begin, commit and rollback runs inside the write transaction begin opened. */
 export interface ImportDb {
@@ -242,10 +249,12 @@ export function sqliteImportDb(db: Database): ImportDb {
       // has none, a per-world stream's gets the world of the file.
       const quarantine = db.query(quarantineSql);
       const counts = { imported: 0, quarantined: 0 };
+      let storedRows = 0;
+      let storedQuarantine = 0;
       for (const line of lines) {
         if (line.record !== null) {
           try {
-            insertLogRow(db, stream, line.record, now, importId, ref.world);
+            storedRows += insertLogRow(db, stream, line.record, now, importId, ref.world);
             counts.imported += 1;
             continue;
           } catch (error) {
@@ -253,9 +262,11 @@ export function sqliteImportDb(db: Database): ImportDb {
             if (!sqliteCode(error).startsWith("SQLITE_CONSTRAINT")) throw error;
           }
         }
-        quarantine.run(stream, ref.world, source, importId, line.lineNo, line.reason ?? DB_REJECTED, capRaw(line.piece), now);
+        storedQuarantine += quarantine.run(stream, ref.world, source, importId, line.lineNo, line.reason ?? DB_REJECTED, capRaw(line.piece), now).changes;
         counts.quarantined += 1;
       }
+      storedCheck("rows", storedRows, counts.imported);
+      storedCheck("quarantine rows", storedQuarantine, counts.quarantined);
       return counts;
     },
     quarantineFile: (ref, importId, source, reason, raw, now) => {

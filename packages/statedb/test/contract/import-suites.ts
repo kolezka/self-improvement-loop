@@ -172,6 +172,33 @@ const protocol: ContractSuite = {
       expect(backups(p)).toEqual([]);
     });
 
+    test("a line the database skips without an error fails the file: the ledger never counts rows it does not have", () => {
+      touch();
+      probe().skipBodies("skipme");
+      const p = critic();
+      seedRaw(p, '{"n":1}\n{"n":2,"x":"skipme"}\n{"n":3}\n');
+      const error = caught(() => readRecords("critic", "strict"));
+      expect(error).toBeInstanceOf(StateReadError);
+      expect((error as Error).message).toBe("the critic feedback log cannot be read (the database stored 2 of 3 rows)");
+      expect(probe().rowCount("critic")).toBe(0);
+      expect(probe().importRows("critic").map((r) => [r.state, r.failure])).toEqual([["failed", "the database stored 2 of 3 rows"]]);
+      expect(existsSync(claimOf(p))).toBe(true);
+    });
+
+    test("the same check holds when a refused line sends the file through the row-by-row path", () => {
+      touch();
+      probe().rejectBodies("poison");
+      probe().skipBodies("skipme");
+      const p = critic();
+      seedRaw(p, '{"n":1}\n{"n":2,"x":"poison"}\n{"n":3,"x":"skipme"}\n');
+      const error = caught(() => readRecords("critic", "strict"));
+      expect(error).toBeInstanceOf(StateReadError);
+      expect((error as Error).message).toBe("the critic feedback log cannot be read (the database stored 1 of 2 rows)");
+      expect(probe().rowCount("critic")).toBe(0);
+      expect(probe().quarantineRows()).toEqual([]);
+      expect(existsSync(claimOf(p))).toBe(true);
+    });
+
     test("a crash after the claim rename leaves P.importing, imported once on the next read", () => {
       touch();
       const claim = claimOf(critic());

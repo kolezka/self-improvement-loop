@@ -266,6 +266,12 @@ added first.
 
 The second is the safer default. Decided 2026-12-13: the async path (open question 9).
 
+Implemented differently in #154: with PostgreSQL selected, every op route runs on one worker thread, so a
+lock wait blocks that thread and not the server thread. Same outcome (no stall, no cap), smaller diff: 28
+of 65 ops reach state indirectly through 95 functions in 24 files, and an async path would need an async
+twin of each and would still miss dynamic dispatch. Cost: one op thread, so an op that does not touch state
+can wait behind one that does, up to `lock_timeout` (2 s).
+
 ### 2.3 Connection handling
 
 - One connection per process, reserved for the life of the handle, as `pgstore.ts:128-138` does. The
@@ -733,5 +739,5 @@ the values taken before, and update the operations notes.
    change between releases.
 8. Decided 2026-12-13: "last wins" for a duplicated `ref` or `kind` is a declared change on both
    backends (3.2 item 3).
-9. Decided 2026-12-13: `sil web` gets an async path for its state backed handlers (2.2). No capped
-   stall.
+9. Decided 2026-12-13: `sil web` must not stall on a state call (2.2). No capped stall. Built as an op
+   thread in #154 instead of the async path.

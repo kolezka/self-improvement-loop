@@ -9,6 +9,10 @@ import { ladderSql } from "../../src/testing.ts";
 
 export const PG_DSN_ENV = "SIL_TEST_STATE_PG_DSN";
 
+// The test servers speak plain TCP: a TLS setting exported in the developer's shell would
+// make every postgres test fail to connect, which reads as a product bug.
+for (const k of ["SIL_STATE_PG_TLS_INSECURE", "SIL_STATE_PG_CA_FILE"]) delete process.env[k];
+
 const raw = process.env[PG_DSN_ENV]?.trim();
 /** The test server's DSN, or null when postgres tests are skipped. */
 export const pgDsn: string | null = raw ? raw : null;

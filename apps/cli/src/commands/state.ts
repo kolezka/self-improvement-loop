@@ -45,6 +45,8 @@ function printWorldBlock(title: string, lines: WorldLine[], invalid: { store: st
   for (const entry of invalid) console.log(`  invalid world name, not imported: ${entry.store} ${JSON.stringify(entry.name)}`);
 }
 
+const UNVERIFIED_NOTE = " (SIL_STATE_PG_TLS_INSECURE=1: encrypted, server certificate not checked)";
+
 export function cmdStateStatus(opts: { json?: boolean }): number {
   const status = stateStatus();
   if (opts.json) {
@@ -54,6 +56,7 @@ export function cmdStateStatus(opts: { json?: boolean }): number {
   console.log(`database: ${status.dbPath}`);
   console.log(`schema:   ${status.schemaVersion}`);
   console.log(`fs class: ${status.fsClass ?? "unknown"}`);
+  if (status.tls !== undefined) console.log(`tls:      ${status.tls}${status.tls === "unverified" ? UNVERIFIED_NOTE : ""}`);
   if (status.suspended) console.log(`legacy imports suspended since ${status.suspended} (sil state export); sil state migrate resumes them`);
   console.log("stores:");
   for (const stream of STREAM_NAMES) {
@@ -172,6 +175,7 @@ export async function cmdStateMigrateBackend(opts: { to?: string; dryRun?: boole
     for (const [table, side] of Object.entries(p.source)) console.log(`  ${table.padEnd(16)} ${String(side.rows).padStart(7)} rows  sha256 ${side.sha256.slice(0, 16)}`);
     console.log(`  readers compared: ${p.readers ?? "skipped (dry run)"}, positive controls: ${p.positiveControls}`);
   }
+  if (result.tls === "unverified") console.log(`postgres tls: unverified${UNVERIFIED_NOTE}`);
   if (result.reportPath !== null) console.log(`parity report: ${result.reportPath}`);
   if (result.restart.length > 0) {
     console.log("next:");

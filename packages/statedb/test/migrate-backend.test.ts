@@ -258,9 +258,12 @@ describe.skipIf(pgDsn === null)("sil state migrate-backend", () => {
     expect(statSync(dbPath).isFile()).toBe(true);
     expect(sqliteSeq(dbPath)).toEqual(seqBefore);
     expect(readAll()).toEqual(before);
+    // The test server runs without TLS (sslmode=disable), and the result and report say so.
+    expect([forward.tls, reverse.tls]).toEqual(["off", "off"]);
     // The reports hold counts and digests, never a row or the DSN.
     for (const path of [forward.reportPath!, reverse.reportPath!]) {
       const text = readFileSync(path, "utf8");
+      expect(JSON.parse(text).tls).toBe("off");
       expect(text).not.toContain("skill-");
       expect(text).not.toContain(dsn);
       expect(statSync(path).mode & 0o777).toBe(0o600);

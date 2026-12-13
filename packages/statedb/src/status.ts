@@ -49,6 +49,9 @@ export interface StateStatus {
   imports: StatusImport[];
   /** Reflection index rows per dir_world, sorted by world. */
   reflectionIndex: { world: string; rows: number }[];
+  /** Postgres only: the connection's TLS. "unverified" means encrypted with
+   * SIL_STATE_PG_TLS_INSECURE=1, the server certificate never checked. */
+  tls?: "verified" | "unverified" | "off";
 }
 
 /** `rows` is 0 or 1 for a document and the pair count for aliases. */

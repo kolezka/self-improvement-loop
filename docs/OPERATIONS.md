@@ -1013,6 +1013,29 @@ the DSN comes from the variable `state.dsn_env` names (default
 private CA. Every handle refuses to work until `meta.backend_state` is
 `ready`, which only `sil state migrate-backend` writes.
 
+`SIL_STATE_PG_TLS_INSECURE=1` encrypts the connection without verifying the
+server certificate (libpq `sslmode=require`). Use it only when the server's CA
+cannot be had, as on a managed gateway whose project CA is not handed out. The
+risk: nothing stops a man in the middle, and the state login can write, so an
+attacker on the path can read and change loop state and capture the password.
+Only the exact value `1` turns it on, as with `SIL_OPENCLAW_PG_TLS_INSECURE`;
+any other value keeps verification. Precedence:
+
+- With `SIL_STATE_PG_CA_FILE` also set (non-empty), every handle refuses with a
+  config error naming both variables: a CA file that is never checked would
+  read as verification.
+- It beats the DSN's `sslmode`, `sslmode=disable` included: TLS stays on.
+- Over a unix socket TLS stays off, as below. A socket DSN that asks for
+  `sslmode=require`, `verify-ca` or `verify-full` is still a config error, flag
+  or not.
+
+`sil state status` prints `tls: unverified` (`"tls": "unverified"` with
+`--json`) while it is on, and `verified` or `off` otherwise. `sil state
+migrate-backend` prints `postgres tls: unverified` while it is on, and records
+`tls` in its `--json` result and its parity report either way. The variable must be set for every sil process, as the DSN is; `sil
+web` passes its environment to its op thread at spawn, so restart it after a
+change.
+
 On this backend legacy and spill files import exactly as on SQLite, and
 `sil state status`, `quarantine`, `export` and `migrate` work the same way.
 Hooks never connect: with `state_backend: postgres` in the hook snapshot every
@@ -1080,6 +1103,18 @@ docker run -d --name sil-pg-test -e POSTGRES_PASSWORD=<pick one> -p 127.0.0.1:55
 export SIL_TEST_STATE_PG_DSN='postgres://postgres:<pick one>@127.0.0.1:55432/postgres?sslmode=disable'
 bun test packages/statedb
 docker rm -f sil-pg-test
+```
+
+`packages/statedb/test/pg-tls.test.ts` checks `SIL_STATE_PG_TLS_INSECURE`
+against a server with a self-signed certificate and runs only when
+`SIL_TEST_STATE_PG_TLS_DSN` names one (no `sslmode` in it). The server's key
+must belong to the postgres user, so write it inside the container:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=sil-test -keyout server.key -out server.crt
+docker run -d --rm --name sil-pg-tls -e POSTGRES_PASSWORD=<pick one> -e CRT="$(cat server.crt)" -e KEY="$(cat server.key)" \
+  -p 127.0.0.1:55434:5432 --entrypoint bash postgres:18 -c 'printf "%s\n" "$CRT" > /etc/ssl/pg.crt && printf "%s\n" "$KEY" > /etc/ssl/pg.key && chown postgres /etc/ssl/pg.* && chmod 600 /etc/ssl/pg.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/etc/ssl/pg.crt -c ssl_key_file=/etc/ssl/pg.key'
+SIL_TEST_STATE_PG_TLS_DSN='postgres://postgres:<pick one>@127.0.0.1:55434/postgres' bun test packages/statedb/test/pg-tls.test.ts
 ```
 
 `packages/statedb/test/pg-socket.test.ts` connects over a unix socket and runs

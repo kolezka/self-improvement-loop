@@ -34,10 +34,12 @@ export function contractPlan(suites: readonly ContractSuite[], backends: readonl
 }
 
 /** One describe block per registered backend, with each suite whose
- * capability the backend declares. Returns the plan it registered. */
+ * capability the backend declares. Returns the suites it actually
+ * registered per backend, counted at the describe call. */
 export function runContract(suites: readonly ContractSuite[], backends: readonly RegisteredBackend[] = registeredBackends()): { kind: string; suites: number }[] {
-  const plan = contractPlan(suites, backends);
-  for (const entry of backends) {
+  contractPlan(suites, backends);
+  const registered = backends.map((entry) => ({ kind: entry.kind, suites: 0 }));
+  for (const [i, entry] of backends.entries()) {
     describe(`backend ${entry.kind}`, () => {
       let tmp = "";
       const saved: Record<string, string | undefined> = {};
@@ -67,11 +69,13 @@ export function runContract(suites: readonly ContractSuite[], backends: readonly
       });
 
       for (const suite of suites) {
-        if (entry.capabilities.includes(suite.capability)) describe(suite.name, suite.define);
+        if (!entry.capabilities.includes(suite.capability)) continue;
+        describe(suite.name, suite.define);
+        registered[i]!.suites++;
       }
     });
   }
-  return plan;
+  return registered;
 }
 
 export const caught = (fn: () => unknown): unknown => {

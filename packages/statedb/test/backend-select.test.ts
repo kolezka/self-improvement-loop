@@ -148,6 +148,14 @@ describe("state.backend selection", () => {
     expect(stateBackend()).toBe(sqliteBackend);
   });
 
+  test("a config dir that cannot be read is a ConfigError from the public operations", () => {
+    writeFileSync(join(tmp, "not-a-dir"), "");
+    process.env["SIL_CONFIG_DIR"] = join(tmp, "not-a-dir");
+    expect(caught(() => readRecords("critic", "tolerant"))).toBeInstanceOf(ConfigError);
+    expect(caught(() => appendRecord("critic", { a: 1 }))).toBeInstanceOf(ConfigError);
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+  });
+
   test("a config.yaml that does not parse is a ConfigError, not a quiet SQLite default", () => {
     writeConfig("state: [unclosed\n");
     expect(caught(() => readRecords("critic", "tolerant"))).toBeInstanceOf(ConfigError);

@@ -26,14 +26,14 @@ let selected: { configPath: string; stamp: string; backend: StateBackend } | nul
 
 /** Identity of config.yaml's current content: inode, size and mtime in
  * nanoseconds. saveConfig writes through a rename, so a save changes the inode
- * even within one mtime tick. */
-function configStamp(path: string): string {
+ * even within one mtime tick. null when the file cannot be stat'ed: nothing is
+ * cached, and loadConfig reports the error as a ConfigError. */
+function configStamp(path: string): string | null {
   try {
     const st = statSync(path, { bigint: true });
     return `${st.ino}:${st.size}:${st.mtimeNs}`;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
-    throw error;
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : null;
   }
 }
 
@@ -52,12 +52,12 @@ function backendFor(cfg: Config): StateBackend {
 export function stateBackend(): StateBackend {
   const configPath = resolve(paths.configFile());
   const stamp = configStamp(configPath);
-  if (selected !== null && selected.configPath === configPath && selected.stamp === stamp) return selected.backend;
+  if (stamp !== null && selected !== null && selected.configPath === configPath && selected.stamp === stamp) return selected.backend;
   const previous = selected;
   selected = null;
   const backend = backendFor(loadConfig(configPath));
   if (previous !== null && previous.backend !== backend) previous.backend.close();
-  selected = { configPath, stamp, backend };
+  if (stamp !== null) selected = { configPath, stamp, backend };
   return backend;
 }
 

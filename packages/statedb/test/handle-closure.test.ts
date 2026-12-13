@@ -39,6 +39,8 @@ const isTestingEntry = (file: string, specifier: string): boolean =>
   /^@sil\/statedb\/testing$/.test(specifier) ||
   (specifier.startsWith(".") && resolve(dirname(file), specifier).replace(/\.ts$/, "") === join(STATEDB, "src", "testing"));
 
+const withoutComments = (text: string): string => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+
 /** Why `text` (the content of `file`) takes the raw handle from statedb, or null. */
 function handleImport(file: string, text: string): string | null {
   for (const m of text.matchAll(/\b(?:import|export)\s+([^;]*?)\s+from\s+["']([^"']+)["']/gs)) {
@@ -53,7 +55,7 @@ function handleImport(file: string, text: string): string | null {
       return `uses ${ns}.openState from ${m[2]}`;
     }
     // The namespace can be passed on under another name before use.
-    if (ns !== undefined && HANDLE.test(text)) return `uses a namespace of ${m[2]} and names openState`;
+    if (ns !== undefined && HANDLE.test(withoutComments(text))) return `uses a namespace of ${m[2]} and names openState`;
   }
   for (const m of text.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)) {
     if (isTestingEntry(file, m[1] ?? "")) return `requires the test-only entry ${m[1]}`;
@@ -96,6 +98,7 @@ describe("loop-state handle closure", () => {
     expect(handleImport(file, 'const { openState } = require("@sil/statedb/testing");\n')).toBe("requires the test-only entry @sil/statedb/testing");
     expect(handleImport(file, 'const o = require("@sil/statedb").openState;\n')).toBe("requires @sil/statedb and names openState");
     expect(handleImport(file, 'const { appendRecord } = require("@sil/statedb");\n')).toBeNull();
+    expect(handleImport(file, 'import * as sdb from "@sil/statedb";\n// openState() is statedb-only\nsdb.appendRecord();\n')).toBeNull();
     expect(handleImport(file, 'import * as sdb from "../../statedb/src/open.ts";\nconst m = sdb;\nm.openState();\n')).toBe(
       "uses a namespace of ../../statedb/src/open.ts and names openState",
     );

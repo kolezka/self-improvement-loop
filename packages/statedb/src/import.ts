@@ -144,6 +144,12 @@ export interface ImportRow {
   ino: number;
 }
 
+/** An import row with the store and world it belongs to. */
+export interface BackupRow extends ImportRow {
+  store: string;
+  world: string | null;
+}
+
 export interface Counts {
   imported: number;
   quarantined: number;
@@ -186,6 +192,8 @@ export interface ImportDb {
   importRow(id: number): ImportRow;
   /** The newest `limit` verified rows of this store and world that have a backup, newest first. */
   recentBackups(ref: StoreRef, limit: number): ImportRow[];
+  /** recentBackups for every store and world at once, in one statement. */
+  recentBackupsAll(limit: number): BackupRow[];
   setBackupPath(id: number, backupPath: string): void;
   /** A new legacy_imports row; returns its id. */
   insertImport(ref: StoreRef, original: string, failure: string | null, dev: number | null, ino: number | null, startedAt: string): number;
@@ -229,6 +237,16 @@ export function sqliteImportDb(db: Database): ImportDb {
            WHERE store = ? AND world IS ? AND state = 'verified' AND backup_path IS NOT NULL ORDER BY id DESC LIMIT ?`,
         )
         .all(ref.store, ref.world, limit) as ImportRow[],
+    recentBackupsAll: (limit) =>
+      db
+        .query(
+          `SELECT id, store, world, backup_path, size, sha256, dev, ino FROM (
+             SELECT id, store, world, backup_path, size, sha256, dev, ino,
+               row_number() OVER (PARTITION BY store, world ORDER BY id DESC) AS rank
+             FROM legacy_imports WHERE state = 'verified' AND backup_path IS NOT NULL)
+           WHERE rank <= ?`,
+        )
+        .all(limit) as BackupRow[],
     setBackupPath: (id, backupPath) => {
       db.query("UPDATE legacy_imports SET backup_path = ? WHERE id = ?").run(backupPath, id);
     },
@@ -708,8 +726,31 @@ function claimByRename(target: Claimable): boolean {
 export const globalStores = (): StoreName[] => (Object.keys(STORES) as StoreName[]).filter((store) => !STORES[store].perWorld);
 const PER_WORLD_STORES = ["refine_attempts", "aliases", "payload_samples", "sync_state"] as const;
 
-/** Import one store into `result`, collecting its failure instead of throwing. */
-function importInto(db: ImportDb, ref: StoreRef, result: ImportAllResult): void {
+/** Streams with a recent backup that grew past its row's size: the stores an
+ * explicit import must visit even when nothing is pending, so a tail that a
+ * crash or a stalled writer left in a backup never waits for another write.
+ * One statement, then a stat per backup; no backup is read here. A backup
+ * that cannot be checked counts as grown, so the store's import records why. */
+function grownBackupRefs(db: ImportDb): StoreRef[] {
+  const found = new Map<string, StoreRef>();
+  for (const row of db.recentBackupsAll(RECHECKED_BACKUPS)) {
+    if (!Object.hasOwn(STORES, row.store) || !growsByAppend({ store: row.store as StoreName, world: row.world })) continue;
+    const ref: StoreRef = { store: row.store as StoreName, world: row.world };
+    let grown: boolean;
+    try {
+      const at = statOrNull(row.backup_path!);
+      grown = at !== null && at.dev === Number(row.dev) && at.ino === Number(row.ino) && at.size > Number(row.size);
+    } catch {
+      grown = true;
+    }
+    if (grown) found.set(`${ref.store}\0${ref.world ?? ""}`, ref);
+  }
+  return [...found.values()];
+}
+
+/** Import one store into `result`, collecting its failure instead of
+ * throwing. `force`: run the import even when nothing is pending. */
+function importInto(db: ImportDb, ref: StoreRef, result: ImportAllResult, force = false): void {
   try {
     let pending: boolean;
     try {
@@ -719,7 +760,7 @@ function importInto(db: ImportDb, ref: StoreRef, result: ImportAllResult): void 
       recordFailure(db, ref, (error as ImportError).reason, null, new Date().toISOString());
       throw error;
     }
-    if (!pending) return;
+    if (!pending && !force) return;
     const collected = importCollecting(db, ref);
     result.outcomes.push(...collected.outcomes);
     if (collected.error) throw collected.error;
@@ -735,7 +776,14 @@ function importInto(db: ImportDb, ref: StoreRef, result: ImportAllResult): void 
 export function importAllWith(db: ImportDb): ImportAllResult {
   const result: ImportAllResult = { outcomes: [], failures: [] };
   if (db.suspendedAt() !== null) return result;
-  for (const store of globalStores()) importInto(db, { store, world: null }, result);
+  const grown = new Map(grownBackupRefs(db).map((ref) => [`${ref.store}\0${ref.world ?? ""}`, ref]));
+  const visit = (ref: StoreRef): void => {
+    const key = `${ref.store}\0${ref.world ?? ""}`;
+    const force = grown.has(key);
+    grown.delete(key);
+    importInto(db, ref, result, force);
+  };
+  for (const store of globalStores()) visit({ store, world: null });
   for (const store of PER_WORLD_STORES) {
     let worlds: string[];
     try {
@@ -745,27 +793,16 @@ export function importAllWith(db: ImportDb): ImportAllResult {
       result.failures.push({ store, world: null, message: `the legacy ${store} files cannot be listed (${fsx.errnoCode(error) || reasonOf(error)})` });
       continue;
     }
-    for (const world of worlds) importInto(db, { store, world }, result);
+    for (const world of worlds) visit({ store, world });
   }
+  // A grown backup of a world with no legacy file left.
+  for (const ref of grown.values()) importInto(db, ref, result, true);
   return result;
 }
 
 /** importAllWith on a SQLite handle. */
 export function importAllOn(db: Database): ImportAllResult {
   return importAllWith(sqliteImportDb(db));
-}
-
-/** Whether any store has a pending legacy or spill file, by the pending
- * checks alone (stats and listings, no database). A check that fails counts
- * as pending, so the import that follows runs and records why. */
-export function anyPending(): boolean {
-  try {
-    for (const store of globalStores()) if (isPending({ store, world: null })) return true;
-    for (const store of PER_WORLD_STORES) for (const world of legacyWorlds(store)) if (isPending({ store, world })) return true;
-    return false;
-  } catch {
-    return true;
-  }
 }
 
 /** What importAll reports when no database can be reached: one failure per global store. */

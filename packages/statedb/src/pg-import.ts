@@ -17,7 +17,7 @@
 // weaker order is accepted, not enforced.
 
 import { type StateReadError, StateWriteError } from "@sil/core";
-import { capRaw, type Counts, DB_REJECTED, type ImportLine, type ImportRow, storedCheck, SUSPENDED_KEY } from "./import.ts";
+import { type BackupRow, capRaw, type Counts, DB_REJECTED, type ImportLine, type ImportRow, storedCheck, SUSPENDED_KEY } from "./import.ts";
 import { deriveColumns } from "./log-row.ts";
 import { classify, PgStateReadError, PgStateWriteError, serverSqlstate, sessionGone } from "./pg-errors.ts";
 import type { Step, StepResult } from "./pg-protocol.ts";
@@ -184,6 +184,17 @@ export class PgStateSql implements StatusDb {
        WHERE store = $1 AND world IS NOT DISTINCT FROM $2 AND state = 'verified' AND backup_path IS NOT NULL ORDER BY id DESC LIMIT $3`,
       [ref.store, ref.world, limit],
     ).rows.map(importRowOf);
+  }
+
+  recentBackupsAll(limit: number): BackupRow[] {
+    return this.one(
+      `SELECT id, store, world, backup_path, size, sha256, dev, ino FROM (
+         SELECT id, store, world, backup_path, size, sha256, dev, ino,
+           row_number() OVER (PARTITION BY store, world ORDER BY id DESC) AS rank
+         FROM ${this.t("legacy_imports")} WHERE state = 'verified' AND backup_path IS NOT NULL) x
+       WHERE rank <= $1`,
+      [limit],
+    ).rows.map((r) => ({ ...importRowOf(r), store: r["store"] as string, world: (r["world"] as string | null) ?? null }));
   }
 
   setBackupPath(id: number, backupPath: string): void {

@@ -481,6 +481,53 @@ const spill: ContractSuite = {
       expect(stateStatus().imports.every((i) => i.backupCheck === "ok")).toBe(true);
     });
 
+    test("an explicit importAll imports a backup's late tail with nothing pending", () => {
+      touch();
+      const open = join(spillDirOf(STREAMS.usage_events.legacyPath(null)), "current.jsonl");
+      seedRaw(open, '{"h":1}\n');
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }]);
+      const [row] = probe().importRows("usage_events");
+      appendFileSync(row!.backup_path!, '{"h":2}\n');
+      const result = importAll();
+      expect(result.failures).toEqual([]);
+      expect(result.outcomes.map((o) => `${o.store}:${o.imported}:${o.backupPath}`)).toEqual([`usage_events:1:${row!.backup_path}`]);
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }, { h: 2 }]);
+      expect(importAll()).toEqual({ outcomes: [], failures: [] });
+    });
+
+    test("the first access of a new process imports a backup's late tail with nothing pending", () => {
+      touch();
+      const open = join(spillDirOf(STREAMS.usage_events.legacyPath(null)), "current.jsonl");
+      seedRaw(open, '{"h":1}\n');
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }]);
+      const [row] = probe().importRows("usage_events");
+      appendFileSync(row!.backup_path!, '{"h":2}\n');
+      closeState();
+      // Any operation on any store is the first access.
+      expect(readRecords("human", "strict").records).toEqual([]);
+      expect(probe().rowCount("usage_events")).toBe(2);
+    });
+
+    test("a crash right after the backup rename, with a tail in the backup: an explicit importAll recovers it", () => {
+      touch();
+      const open = join(spillDirOf(STREAMS.usage_events.legacyPath(null)), "current.jsonl");
+      seedRaw(open, '{"h":1}\n');
+      const crashed = child(`setImportIoForTest({ stat: statSync, readFile: readFileSync, rename: (from, to) => {
+          if (from.endsWith("current.jsonl.importing") && to.includes(".imported-")) {
+            writeFileSync(from, '{"h":2}\\n', { flag: "a" });
+            renameSync(from, to);
+            process.exit(17);
+          }
+          renameSync(from, to);
+        }});
+        readRecords("usage_events", "strict");`);
+      expect([crashed.exit, crashed.error]).toEqual([17, ""]);
+      expect(existsSync(claimOf(open))).toBe(false);
+      const result = importAll();
+      expect(result.failures).toEqual([]);
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }, { h: 2 }]);
+    });
+
     test("a backup recheck that fails reports nothing it rolled back", () => {
       touch();
       const open = join(spillDirOf(STREAMS.usage_events.legacyPath(null)), "current.jsonl");

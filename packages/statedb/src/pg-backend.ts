@@ -17,7 +17,7 @@ import { assertOneHop, ConfigError, isSlug, StateReadError, StateWriteError, Val
 import { driverUrl, type PgTls, tlsOption } from "@sil/core/pg-url";
 import type { Capability, StateBackend } from "./backend.ts";
 import { type DocMode, quarantinedMessage, storeRef, strictStoreImportError } from "./docs.ts";
-import { anyPending, capRaw, type ImportAllResult, importAllWith, ImportError, type ImportOutcome, importStoreWith, isPending, reasonOf, unreachableResult } from "./import.ts";
+import { capRaw, type ImportAllResult, importAllWith, ImportError, type ImportOutcome, importStoreWith, isPending, reasonOf, unreachableResult } from "./import.ts";
 import { type Derived, deriveColumns, StoredRecord } from "./log-row.ts";
 import { PgBridge } from "./pg-bridge.ts";
 import { classify, PgStateReadError, PgStateWriteError } from "./pg-errors.ts";
@@ -799,13 +799,14 @@ export class PostgresBackend implements StateBackend {
   private opened = false;
 
   /** SQLite's first open, on postgres (design 3.3): the first operation of
-   * this instance imports every pending legacy and spill file. Its result,
-   * or null when it ran before or found nothing pending; a pending check is
-   * stats only, so a process with nothing pending sends nothing for it. */
+   * this instance runs the import every SQLite open runs, which imports
+   * every pending legacy and spill file and every tail left in a recent
+   * backup. Its result, or null when it ran before. With nothing pending it
+   * costs two statements: the suspension check and the backup list. */
   firstAccess(): ImportAllResult | null {
     if (this.opened) return null;
     this.opened = true;
-    return anyPending() ? this.importAllNow() : null;
+    return this.importAllNow();
   }
 
   private importAllNow(): ImportAllResult {

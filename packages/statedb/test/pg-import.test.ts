@@ -5,11 +5,12 @@
 // log_records does. Runs only with SIL_TEST_STATE_PG_DSN set.
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { paths } from "@sil/core";
-import { closeState, readRecords, STREAMS } from "../src/index.ts";
+import { paths, StateWriteError } from "@sil/core";
+import { appendRecord, closeState, exportLegacy, migrateLegacy, readRecords, setImportIoForTest, stateStatus, STREAMS } from "../src/index.ts";
+import { PostgresBackend, PgStateWriteError } from "../src/pg-backend.ts";
 import { postgresBackend, stateBackend, writerLockKey } from "../src/testing.ts";
 import { admin, dropSchema, eventually, freshSchema, PG_DSN_ENV, pgConfigYaml, pgDsn, separateConnection } from "./pg/fixture.ts";
 
@@ -44,6 +45,8 @@ describe.skipIf(pgDsn === null)("postgres import", () => {
 
   afterEach(async () => {
     try {
+      setImportIoForTest(null);
+      postgresBackend.setTuningForTest(null);
       closeState();
       await dropSchema(schema);
     } finally {
@@ -76,6 +79,118 @@ describe.skipIf(pgDsn === null)("postgres import", () => {
     expect(run(`SELECT line_no, reason, convert_from(raw, 'UTF8') AS raw FROM ${q("quarantine")} ORDER BY id`)).toEqual(
       [2, 3, 4, 5].map((n) => ({ line_no: String(n), reason: "ts, world, ref or kind holds a NUL character", raw: lines[n - 1] })),
     );
+  });
+
+  /** The pid of the backend's own server session. */
+  const backendPid = (): number => Number(run("SELECT pg_backend_pid() AS pid")[0]!["pid"]);
+
+  /** A second backend on the same schema, for statements that must not run on the session under test. */
+  function sideBackend(): PostgresBackend {
+    const side = new PostgresBackend();
+    side.configure({ dsn: pgDsn!, dsnEnv: PG_DSN_ENV, schema });
+    return side;
+  }
+
+  describe("a write transaction never continues on a replacement session", () => {
+    test("the idle release never fires inside an open transaction: a paused claim read still imports once", () => {
+      postgresBackend.setTuningForTest({ idleReleaseMs: 150 });
+      const p = STREAMS.critic.legacyPath(null);
+      seed(p, '{"n":1}\n{"n":2}\n');
+      setImportIoForTest({
+        stat: (path) => statSync(path),
+        rename: (from, to) => renameSync(from, to),
+        readFile: (path) => {
+          // Inside the import transaction: twice the idle release.
+          if (path.endsWith(".importing")) Bun.sleepSync(400);
+          return readFileSync(path);
+        },
+      });
+      expect(readRecords("critic", "strict").records).toEqual([{ n: 1 }, { n: 2 }]);
+      setImportIoForTest(null);
+      expect(run(`SELECT state, lines_imported, size FROM ${q("legacy_imports")} ORDER BY id`)).toEqual([
+        { state: "verified", lines_imported: "2", size: String(Buffer.byteLength('{"n":1}\n{"n":2}\n')) },
+      ]);
+      expect(existsSync(`${p}.importing`)).toBe(false);
+      expect(readRecords("critic", "strict").records).toEqual([{ n: 1 }, { n: 2 }]);
+    });
+
+    test("a statement of a transaction whose session is gone is refused as lost, never run on a new connection", () => {
+      const sql = (postgresBackend.currentForTest as unknown as { sql(): { begin(): void; insertImport(...args: unknown[]): number; rollback(): void } }).sql();
+      sql.begin();
+      // The worker and its session go away without any error reaching the transaction.
+      postgresBackend.bridgeForTest()!.close();
+      let error: unknown = null;
+      try {
+        sql.insertImport({ store: "critic", world: null }, "/x", null, 1, 2, "t");
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(PgStateWriteError);
+      expect(error).toMatchObject({ outcome: "unknown" });
+      sql.rollback();
+      expect(run(`SELECT count(*) AS n FROM ${q("legacy_imports")}`)).toEqual([{ n: "0" }]);
+    });
+  });
+
+  describe("an export that loses its transaction publishes nothing", () => {
+    function seedStreams(): void {
+      appendRecord("reflect_runs", { r: 1 });
+      appendRecord("critic", { c: 1 });
+      appendRecord("human", { h: 1 });
+    }
+    const targets = (): string[] => ["reflect_runs", "critic", "human"].map((s) => STREAMS[s as "critic"].legacyPath(null));
+    const leftovers = (): string[] =>
+      targets().flatMap((t) => (existsSync(dirname(t)) ? readdirSync(dirname(t)).filter((n) => n.includes(".export-")) : []));
+
+    test("control: without a disconnect the export publishes every stream and migrate imports nothing twice", () => {
+      seedStreams();
+      const result = exportLegacy(false);
+      expect(result.failures).toEqual([]);
+      expect(targets().every((t) => existsSync(t))).toBe(true);
+      migrateLegacy();
+      expect(readRecords("critic", "strict").records).toEqual([{ c: 1 }]);
+      expect(readRecords("reflect_runs", "strict").records).toEqual([{ r: 1 }]);
+    });
+
+    test("a session terminated after the first stream is staged: the export fails, no file is published, migrate duplicates nothing", () => {
+      seedStreams();
+      const pid = backendPid();
+      const side = sideBackend();
+      let killed = false;
+      // Kill the session right before the second stream's read: the first
+      // stream is staged and recorded inside the transaction by then.
+      const sql = (postgresBackend.currentForTest as unknown as { sql(): { exportBodies(...args: unknown[]): unknown } }).sql();
+      const exportBodies = sql.exportBodies.bind(sql);
+      let reads = 0;
+      sql.exportBodies = (...args: unknown[]) => {
+        reads += 1;
+        if (reads === 2) {
+          killed = true;
+          side.runForTest([{ text: `SELECT pg_terminate_backend(${pid})` }]);
+        }
+        return exportBodies(...args);
+      };
+      try {
+        let error: unknown = null;
+        try {
+          exportLegacy(false);
+        } catch (e) {
+          error = e;
+        }
+        expect(killed).toBe(true);
+        expect(error).toBeInstanceOf(StateWriteError);
+        expect(targets().filter((t) => existsSync(t))).toEqual([]);
+        expect(leftovers()).toEqual([]);
+        expect(stateStatus().suspended).toBeNull();
+        migrateLegacy();
+        expect(readRecords("reflect_runs", "strict").records).toEqual([{ r: 1 }]);
+        expect(readRecords("critic", "strict").records).toEqual([{ c: 1 }]);
+        expect(readRecords("human", "strict").records).toEqual([{ h: 1 }]);
+      } finally {
+        sql.exportBodies = exportBodies;
+        side.close();
+      }
+    });
   });
 
   describe("legacy_imports takes the writer lock on every insert (design 3.2 item 1)", () => {

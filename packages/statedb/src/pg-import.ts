@@ -27,8 +27,10 @@ import type { StoreRef } from "./stores.ts";
 
 /** The backend's connection, as this module needs it. */
 export interface PgConn {
-  /** Run steps on the reserved connection; `tx`: the worker rolls back when one fails. */
-  run(steps: Step[], tx: boolean): StepResult[];
+  /** Run steps on the reserved connection; `tx`: the worker rolls back when
+   * one fails. `session` pins the steps to an open transaction's session,
+   * `hold` keeps that transaction open past the call (pg-protocol.ts). */
+  runIn(steps: Step[], tx: boolean, session: string | null, hold: boolean): { results: StepResult[]; session: string | null };
   /** The schema-qualified name of a table. */
   t(table: string): string;
   schema: string;
@@ -74,6 +76,10 @@ const importRowOf = (r: Record<string, unknown>): ImportRow => ({
 export class PgStateSql implements StatusDb {
   /** A write transaction is open on the session. */
   private open = false;
+  /** The token of the session the open transaction runs on. Every statement
+   * of the transaction is pinned to it, so none ever runs on a replacement
+   * session in autocommit. */
+  private session: string | null = null;
 
   constructor(private readonly conn: PgConn) {}
 
@@ -84,11 +90,13 @@ export class PgStateSql implements StatusDb {
   /** Run steps inside the caller's transaction, or autocommit. A failure
    * comes back as PgStateWriteError, with the raw failure kept as `cause`
    * for the batch's class check. */
-  private exec(steps: Step[], tx = false): StepResult[] {
+  private exec(steps: Step[], tx = false, end = false): StepResult[] {
     try {
-      return this.conn.run(steps, tx);
+      return this.conn.runIn(steps, tx, this.open ? this.session : null, this.open && !end).results;
     } catch (error) {
-      if (sessionGone(error)) this.open = false;
+      // A lost session leaves the transaction open here, with its old
+      // token: every later statement of it is refused by the worker, until
+      // the caller's commit or rollback ends it.
       const c = classify(error);
       const wrapped = new PgStateWriteError(c.reason, c.outcome, c.busy, c.unreachable);
       (wrapped as { cause?: unknown }).cause = error;
@@ -103,26 +111,42 @@ export class PgStateSql implements StatusDb {
   // --- transaction --------------------------------------------------------
 
   begin(): void {
+    if (this.open) throw new StateWriteError("a write transaction is already open");
     // tx: a lock timeout inside the opener is rolled back by the worker.
-    this.exec([{ text: writeOpener(this.conn.schema) }], true);
+    let opened: { session: string | null };
+    try {
+      opened = this.conn.runIn([{ text: writeOpener(this.conn.schema) }], true, null, true);
+    } catch (error) {
+      const c = classify(error);
+      const wrapped = new PgStateWriteError(c.reason, c.outcome, c.busy, c.unreachable);
+      (wrapped as { cause?: unknown }).cause = error;
+      throw wrapped;
+    }
     this.open = true;
+    this.session = opened.session;
   }
 
   commit(): void {
     try {
-      this.one("COMMIT");
+      this.exec([{ text: "COMMIT" }], false, true);
     } finally {
       // A failed COMMIT ends the transaction too.
       this.open = false;
+      this.session = null;
     }
   }
 
   rollback(): void {
     if (!this.open) return;
-    this.open = false;
     try {
-      this.one("ROLLBACK");
-    } catch {
+      this.exec([{ text: "ROLLBACK" }], false, true);
+      this.open = false;
+      this.session = null;
+    } catch (error) {
+      this.open = false;
+      this.session = null;
+      // Its session is gone, and the transaction with it.
+      if (sessionGone((error as { cause?: unknown }).cause)) return;
       // A session that cannot confirm its rollback is dropped, which ends the transaction.
       this.conn.reset();
     }

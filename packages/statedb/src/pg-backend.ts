@@ -250,12 +250,16 @@ export class PostgresBackend implements StateBackend {
   }
 
   private run(steps: Step[], tx: boolean): StepResult[] {
+    return this.runIn(steps, tx, null, false).results;
+  }
+
+  private runIn(steps: Step[], tx: boolean, session: string | null, hold: boolean): { results: StepResult[]; session: string | null } {
     const s = this.s;
     this.bridge ??= new PgBridge(
       { url: connectUrl(s.dsn, s.socketPath), dsn: s.dsn, tls: s.tls, socketPath: s.socketPath, schema: s.schema, idleReleaseMs: this.tuning.idleReleaseMs, connectTimeoutS: this.tuning.connectTimeoutS },
       { startupMs: this.tuning.startupMs, callMs: this.tuning.callMs, closeMs: this.tuning.closeMs },
     );
-    return this.bridge.run(steps, tx);
+    return this.bridge.runIn(steps, tx, session, hold);
   }
 
   private one(text: string, params: unknown[] = []): StepResult {
@@ -770,7 +774,7 @@ export class PostgresBackend implements StateBackend {
   private sql(): PgStateSql {
     const backend = this;
     this.sqlFor ??= new PgStateSql({
-      run: (steps, tx) => backend.run(steps, tx),
+      runIn: (steps, tx, session, hold) => backend.runIn(steps, tx, session, hold),
       t: (table) => backend.t(table),
       get schema(): string {
         return backend.s.schema;

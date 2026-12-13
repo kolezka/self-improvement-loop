@@ -115,9 +115,16 @@ export class PgBridge {
    * transaction, and the worker rolls it back when one fails. Throws
    * BridgeFailure or WorkerError. */
   run(steps: Step[], tx: boolean): StepResult[] {
-    const reply = this.request({ op: "run", steps, tx }, this.timeouts.callMs);
+    return this.runIn(steps, tx, null, false).results;
+  }
+
+  /** run, inside a transaction: `session` is the token begin returned (null
+   * for the request that opens it), `hold` keeps the transaction open past
+   * this request. Returns the token of the session the steps ran on. */
+  runIn(steps: Step[], tx: boolean, session: string | null, hold: boolean): { results: StepResult[]; session: string | null } {
+    const reply = this.request({ op: "run", steps, tx, session, hold }, this.timeouts.callMs);
     if (!reply.ok) throw new WorkerError(reply.failure);
-    return reply.results;
+    return { results: reply.results, session: reply.session };
   }
 
   private terminate(): void {

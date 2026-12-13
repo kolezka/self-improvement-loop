@@ -1024,6 +1024,17 @@ bun test packages/statedb
 docker rm -f sil-pg-test
 ```
 
+`packages/statedb/test/pg-socket.test.ts` connects over a unix socket and runs
+only when `SIL_TEST_STATE_PG_SOCKET_DIR` names the server's socket directory.
+Under Colima the host cannot connect to a socket shared out of the VM, so run it
+from a Linux container that shares the server's socket directory and network:
+start the server with `-v /tmp/pgsock:/var/run/postgresql`, then
+`docker run --rm --network container:sil-pg-test -v /tmp/pgsock:/var/run/postgresql -v "$PWD":/repo:ro -w /repo -e SIL_TEST_STATE_PG_DSN=... -e SIL_TEST_STATE_PG_SOCKET_DIR=/var/run/postgresql oven/bun bun test packages/statedb/test/pg-socket.test.ts`.
+
+A postgres DSN for a socket names it as `?host=/directory` or `?path=/socket`.
+TLS is off over a socket unless the DSN sets `sslmode`, as with libpq; over TCP,
+no `sslmode` means a verified TLS connection.
+
 ## Logs
 
 ```

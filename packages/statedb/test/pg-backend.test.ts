@@ -407,6 +407,20 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
     }
   });
 
+  test("a TCP DSN without sslmode still asks for verified TLS, and never falls back to plaintext", () => {
+    // The test server has no TLS. Verify-by-default must refuse it, not send credentials in the clear.
+    const url = new URL(pgDsn!);
+    url.searchParams.delete("sslmode");
+    process.env[PG_DSN_ENV] = url.toString();
+    writeConfig(pgConfigYaml(schema) + "# tcp without sslmode\n");
+    expect(stateBackend()).toBe(postgresBackend);
+    expect(postgresBackend.driverOptionsForTest()).toEqual({ tls: { rejectUnauthorized: true }, socketPath: null });
+    const error = caught(() => readRecords("critic", "strict"));
+    expect(error).toBeInstanceOf(PgStateReadError);
+    expect((error as PgStateReadError).outcome).toBe("not_sent");
+    expect((error as Error).message).toContain("cannot connect to postgres");
+  });
+
   describe("readiness (design 3.5)", () => {
     test("a schema whose backend_state is not ready refuses every handle, and nothing is written", async () => {
       for (const state of [null, "backfilling", "draining"]) {

@@ -237,16 +237,19 @@ export class PostgresBackend implements StateBackend {
     if (url.hostname === "" && socketPath === null) {
       throw new ConfigError(`${choice.dsnEnv} names no host; give host:port, or a unix socket as ?path=/socket or ?host=/directory`);
     }
-    const tls = tlsOption(choice.dsn, {
+    const verified = tlsOption(choice.dsn, {
       dsnName: choice.dsnEnv,
       insecure: false,
       caFile: Object.hasOwn(env, STATE_PG_CA_FILE_ENV) ? env[STATE_PG_CA_FILE_ENV] : undefined,
       caFileName: STATE_PG_CA_FILE_ENV,
       fail: (message) => new ConfigError(message),
     });
+    // libpq never uses TLS over a unix socket, and a server there refuses the
+    // SSL request. Only an explicit sslmode asks for it; TCP verifies by default.
+    const tls = socketPath !== null && !url.searchParams.has("sslmode") ? false : verified;
     const next: Settings = { dsn: choice.dsn, dsnEnv: choice.dsnEnv, schema, tls, socketPath };
     const prev = this.settings;
-    if (prev !== null && prev.dsn === next.dsn && prev.schema === next.schema && JSON.stringify(prev.tls) === JSON.stringify(next.tls)) return;
+    if (prev !== null && prev.dsn === next.dsn && prev.schema === next.schema && prev.socketPath === next.socketPath && JSON.stringify(prev.tls) === JSON.stringify(next.tls)) return;
     this.close();
     this.settings = next;
   }
@@ -255,6 +258,11 @@ export class PostgresBackend implements StateBackend {
   setTuningForTest(tuning: Partial<PgTuning> | null): void {
     this.close();
     this.tuning = { ...DEFAULT_TUNING, ...(tuning ?? {}) };
+  }
+
+  /** Tests only: what the worker hands Bun.SQL for the configured DSN. */
+  driverOptionsForTest(): { tls: PgTls; socketPath: string | null } {
+    return { tls: this.s.tls, socketPath: this.s.socketPath };
   }
 
   /** Tests only: the bridge, to kill its worker. */

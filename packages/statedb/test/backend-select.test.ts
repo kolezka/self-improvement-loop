@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, paths, StateReadError, StateWriteError } from "@sil/core";
+import type { PgTls } from "@sil/core/pg-url";
 import * as statedb from "../src/index.ts";
 import { appendRecord, closeState, readRecords } from "../src/index.ts";
 import { sqliteBackend } from "../src/sqlite-backend.ts";
@@ -194,28 +195,24 @@ describe("state.backend selection", () => {
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
 
-  // Bun 1.4.2 ignores ?host=/directory and falls back to TCP on localhost,
-  // so the backend hands Bun.SQL the socket itself.
-  test.each([
-    ["?host=", (dir: string) => `postgresql:///sil?host=${dir}`],
-    ["?path=", (dir: string) => `postgres:///sil?path=${dir}/.s.PGSQL.5432`],
-  ])("a unix socket given as %s is where the worker connects, never TCP", async (_form, dsnFor) => {
-    const dir = mkdtempSync("/tmp/sil-sock-");
-    const accepted: string[] = [];
-    const listener = Bun.listen({ unix: join(dir, ".s.PGSQL.5432"), socket: { open: (s) => { accepted.push("socket"); s.end(); }, data: () => {} } });
-    try {
-      writeConfig(POSTGRES);
-      process.env[DSN_ENV] = dsnFor(dir);
+  // libpq never uses TLS over a unix socket, and a server listening there
+  // refuses an SSL request. TCP keeps verify-by-default.
+  test("TLS is off over a unix socket unless sslmode says otherwise, and verified over TCP by default", () => {
+    writeConfig(POSTGRES);
+    const cases: [string, PgTls, string | null][] = [
+      ["postgres://sil_state:hunter2@db.example:5432/sil", { rejectUnauthorized: true }, null],
+      ["postgres://sil_state:hunter2@db.example:5432/sil?sslmode=require", { rejectUnauthorized: true }, null],
+      ["postgres://sil_state:hunter2@db.example:5432/sil?sslmode=disable", false, null],
+      ["postgresql:///sil?host=/run/postgresql", false, "/run/postgresql"],
+      ["postgres:///sil?path=/run/postgresql/.s.PGSQL.5432", false, "/run/postgresql/.s.PGSQL.5432"],
+      ["postgres:///sil?host=/run/postgresql&sslmode=require", { rejectUnauthorized: true }, "/run/postgresql"],
+      ["postgres:///sil?host=/run/postgresql&sslmode=disable", false, "/run/postgresql"],
+    ];
+    for (const [dsn, tls, socketPath] of cases) {
+      closeState();
+      process.env[DSN_ENV] = dsn;
       expect(stateBackend()).toBe(postgresBackend);
-      postgresBackend.setTuningForTest({ connectTimeoutS: 1, callMs: 5000 });
-      const error = caught(() => readRecords("critic", "strict"));
-      expect(error).toBeInstanceOf(PgStateReadError);
-      await Bun.sleep(50);
-      expect(accepted.length).toBeGreaterThan(0);
-    } finally {
-      postgresBackend.setTuningForTest(null);
-      listener.stop(true);
-      rmSync(dir, { recursive: true, force: true });
+      expect([dsn, postgresBackend.driverOptionsForTest()]).toEqual([dsn, { tls, socketPath }]);
     }
   });
 

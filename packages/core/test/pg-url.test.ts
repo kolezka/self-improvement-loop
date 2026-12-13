@@ -28,6 +28,47 @@ describe("scrubDsn", () => {
     expect(out).toBe("database <redacted>, or <redacted>, does not exist");
   });
 
+  // Bun decodes a query value the WHATWG way: invalid UTF-8 becomes U+FFFD,
+  // where decodeURIComponent throws. Each form a driver could send is redacted.
+  test.each(["%FF", "%C3%28", "%", "ab%zz", "%E2%82"])("redacts the value %s as written and as the URL parser decodes it", (encoded) => {
+    const value = `k7${encoded}q9`;
+    const dsn = `postgres://u@h/db?PassWord=${value}`;
+    const decoded = new URL(dsn).searchParams.get("PassWord")!;
+    const out = scrubDsn(`sent ${decoded} from ${value}`, dsn);
+    expect(out).not.toContain(decoded);
+    expect(out).not.toContain(value);
+    expect(out).toBe("sent <redacted> from <redacted>");
+  });
+
+  test.each(["%FF", "%C3%28", "%"])("redacts a userinfo password %s as written and as decoded with U+FFFD", (encoded) => {
+    const dsn = `postgres://u:k7${encoded}q9@h/db`;
+    const raw = new URL(dsn).password;
+    const decoded = new TextDecoder().decode(Buffer.from(raw.replace(/%([0-9A-Fa-f]{2})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16))), "latin1"));
+    const out = scrubDsn(`sent ${decoded} from ${raw}`, dsn);
+    expect(out).toBe("sent <redacted> from <redacted>");
+  });
+
+  // Not a list of spellings: any byte string, percent-encoded as the query
+  // password, is gone from a message carrying what the URL parser decodes.
+  test("property: a random byte string as the query password never survives in its decoded form", () => {
+    let seed = 0x5eed;
+    const next = (): number => {
+      seed = (seed * 1103515245 + 12345) >>> 0;
+      return seed >>> 16;
+    };
+    const keys = ["password", "Password", "%50assword", "PASSWORD"];
+    for (let i = 0; i < 2000; i++) {
+      // At least 6 bytes, so a decoded value cannot be a piece of "<redacted>" itself.
+      const bytes = Array.from({ length: 6 + (next() % 11) }, () => next() % 256);
+      const encoded = bytes.map((b) => `%${b.toString(16).padStart(2, "0")}`).join("");
+      const key = keys[i % keys.length]!;
+      const dsn = `postgres://u@h/db?sslmode=disable&${key}=${encoded}`;
+      const decoded = new URL(dsn).searchParams.get(decodeURIComponent(key))!;
+      const out = scrubDsn(`server said: ${decoded} end`, dsn);
+      if (out.includes(decoded)) throw new Error(`bytes ${encoded} under ${key} survived: ${JSON.stringify(out)}`);
+    }
+  });
+
   test("keeps a parameter that only contains the word password", () => {
     const dsn = "postgres://u@h/db?password_hint=visible1";
     expect(scrubDsn("hint visible1", dsn)).toBe("hint visible1");

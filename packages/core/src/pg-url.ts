@@ -27,47 +27,62 @@ export function driverUrl(dsn: string): string {
   return changed ? url.toString() : dsn;
 }
 
-/** A query key as a driver reads it: percent-decoded, lower case. */
-function decodedKey(raw: string): string {
-  const spaced = raw.replace(/\+/g, " ");
-  try {
-    return decodeURIComponent(spaced).toLowerCase();
-  } catch {
-    return spaced.toLowerCase();
+/** WHATWG percent-decoding, as URLSearchParams and Bun do it: escapes to
+ * bytes, then UTF-8 with U+FFFD for invalid sequences. Never throws, where
+ * decodeURIComponent throws on %FF or a lone %. */
+function lenientDecode(raw: string): string {
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  for (let i = 0; i < raw.length; ) {
+    const hex = raw.slice(i + 1, i + 3);
+    if (raw[i] === "%" && /^[0-9A-Fa-f]{2}$/.test(hex)) {
+      bytes.push(parseInt(hex, 16));
+      i += 3;
+      continue;
+    }
+    const cp = raw.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    bytes.push(...encoder.encode(ch));
+    i += ch.length;
   }
+  return new TextDecoder("utf-8").decode(new Uint8Array(bytes));
 }
 
+/** Every decoding of `raw` a driver might use. */
+function decodings(raw: string): string[] {
+  const out = [raw, lenientDecode(raw)];
+  try {
+    out.push(decodeURIComponent(raw));
+  } catch {
+    // invalid escapes: the lenient form above is what a WHATWG parser sends
+  }
+  return out;
+}
+
+/** A query key as a driver reads it: decoded, lower case. */
+const decodedKey = (raw: string): string => lenientDecode(raw.replace(/\+/g, " ")).toLowerCase();
+
 /** Every form a DSN's password can take in a message: the userinfo password
- * and each query parameter whose key decodes to `password` in any case,
- * both as written and decoded. */
+ * and each query parameter whose key decodes to `password` in any case, each
+ * as written, WHATWG-decoded and decodeURIComponent-decoded. */
 function passwordsOf(dsn: string): string[] {
-  const out = new Set<string>();
-  const add = (value: string): void => {
-    if (!value) return;
-    out.add(value);
-    try {
-      out.add(decodeURIComponent(value));
-    } catch {
-      // a malformed escape: the raw form above is all there is
-    }
-  };
   let url: URL;
   try {
     url = new URL(dsn);
   } catch {
     return [];
   }
-  add(url.password);
-  // Drivers read the key decoded and in any case (Bun takes Password and
-  // %50assword), so the match does too.
+  const out = new Set<string>(decodings(url.password));
   for (const pair of url.search.replace(/^\?/, "").split("&")) {
     const eq = pair.indexOf("=");
     if (eq > 0 && decodedKey(pair.slice(0, eq)) === "password") {
       const value = pair.slice(eq + 1);
-      add(value);
-      add(value.replace(/\+/g, " "));
+      for (const form of [...decodings(value), ...decodings(value.replace(/\+/g, " "))]) out.add(form);
     }
   }
+  // What URLSearchParams itself hands a driver, for every key that decodes to password.
+  for (const [key, value] of url.searchParams) if (key.toLowerCase() === "password") out.add(value);
+  out.delete("");
   // Longest first, so a password that contains another is replaced whole.
   return [...out].sort((a, b) => b.length - a.length);
 }

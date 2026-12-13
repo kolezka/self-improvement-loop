@@ -381,6 +381,32 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
     }
   });
 
+  test("a query password with an invalid UTF-8 escape is scrubbed in the decoded form the server echoes", async () => {
+    // Bun decodes %FF in a query value to U+FFFD; the role's password is that decoded form.
+    const role = `sil_t_ff_${process.pid}`;
+    const tail = `k7q9${Date.now().toString(36)}`;
+    const decoded = `\uFFFD${tail}`;
+    await admin().unsafe(`DROP ROLE IF EXISTS ${role}; CREATE ROLE ${role} LOGIN PASSWORD '${decoded}'`);
+    try {
+      const url = new URL(pgDsn!);
+      // The database name is the same decoded string, so a server that authenticates echoes it.
+      const dsn = `postgres://${role}@${url.host}/${encodeURIComponent(decoded)}?sslmode=disable&Password=%FF${tail}`;
+      process.env[PG_DSN_ENV] = dsn;
+      writeConfig(pgConfigYaml(schema) + "# ff password\n");
+      for (const op of [() => readRecords("critic", "strict"), () => appendRecord("critic", { a: 1 })]) {
+        const error = caught(op) as Error;
+        expect(error).toBeInstanceOf(Error);
+        expect(error.message).not.toContain(decoded);
+        expect(error.message).not.toContain(`%FF${tail}`);
+        // Bun 1.4.4 sends the query password and reaches the database check; 1.4.2 fails authentication first.
+        if (error.message.includes("does not exist")) expect(error.message).toContain("<redacted>");
+      }
+    } finally {
+      closeState();
+      await admin().unsafe(`DROP ROLE IF EXISTS ${role}`);
+    }
+  });
+
   describe("readiness (design 3.5)", () => {
     test("a schema whose backend_state is not ready refuses every handle, and nothing is written", async () => {
       for (const state of [null, "backfilling", "draining"]) {

@@ -146,9 +146,9 @@ function coerceWorld(v: unknown): { world: HookWorld | null; problem: string | n
 
 /** Missing means SQLite, the only backend older snapshots knew. Any value
  * other than "sqlite" counts as not SQLite: a newer writer may name a backend
- * this build does not know. Hooks act on the field from Phase 4 of
- * docs/design/postgres-state.md; until then they still write SQLite. */
-function coerceStateBackend(v: unknown): HookStateBackend {
+ * this build does not know. On anything but SQLite the hook opens no
+ * database and spills every write (@sil/statedb/hook, design 2.4). */
+export function coerceStateBackend(v: unknown): HookStateBackend {
   return v === undefined || v === "sqlite" ? "sqlite" : "postgres";
 }
 

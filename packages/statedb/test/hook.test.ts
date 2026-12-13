@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { paths } from "@sil/core";
 import {
   closeHookDb,
@@ -180,6 +180,78 @@ describe("openForHook returns null and the hook spills", () => {
       expect(lines(openSpillOf(legacy("usage_events")))).toEqual([JSON.stringify(ev(1)), JSON.stringify(ev(2))]);
       expect(hookLogLines().length - before).toBe(1);
       if (existsSync(dbPath())) expect(rowBodies("usage_events")).toEqual([]);
+    });
+  }
+});
+
+/** The hook snapshot as `sil hook-snapshot` writes it, with `fields` over a minimal body. */
+function writeSnapshot(fields: Record<string, unknown> | string): void {
+  mkdirSync(dirname(paths.hookSnapshotFile()), { recursive: true });
+  const body = typeof fields === "string" ? fields : JSON.stringify({ version: 1, worlds: [], worker: {}, plugin_root: "", ...fields });
+  writeFileSync(paths.hookSnapshotFile(), body);
+}
+
+/** The loop-state file and its WAL companions, with their sizes: opening the file at all leaves a trace here. */
+const stateFiles = (): string[] =>
+  existsSync(paths.stateDir())
+    ? readdirSync(paths.stateDir())
+        .filter((name) => name.startsWith("loop-state.sqlite"))
+        .map((name) => `${name}:${statSync(join(paths.stateDir(), name)).size}`)
+        .sort()
+    : [];
+
+describe("the hook snapshot names the state backend (design 2.4)", () => {
+  test("postgres: a ready SQLite file is left unopened, every write spills, and nothing is logged", () => {
+    fresh();
+    writeSnapshot({ state_backend: "postgres" });
+    const files = stateFiles();
+    const logged = hookLogLines().length;
+    expect(openForHook()).toBeNull();
+    expect(hookWrite("usage_events", [ev(1)])).toBe("spilled");
+    expect(hookWriteBatch([{ stream: "nudge_fires", records: [ev(2)] }])).toBe("spilled");
+    expect(lines(openSpillOf(legacy("usage_events")))).toEqual([JSON.stringify(ev(1))]);
+    expect(lines(openSpillOf(legacy("nudge_fires")))).toEqual([JSON.stringify(ev(2))]);
+    expect(rowBodies("usage_events")).toEqual([]);
+    expect(stateFiles()).toEqual(files);
+    expect(hookLogLines().length).toBe(logged);
+  });
+
+  test("postgres with no database file: none is created", () => {
+    writeSnapshot({ state_backend: "postgres" });
+    expect(hookWrite("usage_events", [ev(1)])).toBe("spilled");
+    expect(stateFiles()).toEqual([]);
+  });
+
+  test("any value but sqlite is not SQLite", () => {
+    fresh();
+    writeSnapshot({ state_backend: "mysql" });
+    expect(hookWrite("usage_events", [ev(1)])).toBe("spilled");
+    expect(rowBodies("usage_events")).toEqual([]);
+  });
+
+  for (const [name, fields] of [
+    ["sqlite", { state_backend: "sqlite" }],
+    ["a snapshot without the field", {}],
+  ] as [string, Record<string, unknown>][]) {
+    test(`${name}: the ready SQLite file gets the row`, () => {
+      fresh();
+      writeSnapshot(fields);
+      expect(hookWrite("usage_events", [ev(1)])).toBe("db");
+      expect(rowBodies("usage_events")).toEqual([JSON.stringify(ev(1))]);
+    });
+  }
+
+  for (const [name, body] of [
+    ["a snapshot that is not JSON", "{not json"],
+    ["a snapshot that is not an object", "[1]"],
+  ] as [string, string][]) {
+    test(`${name} names no backend: the write spills with one log line`, () => {
+      fresh();
+      writeSnapshot(body);
+      const before = hookLogLines().length;
+      expect(hookWrite("usage_events", [ev(1)])).toBe("spilled");
+      expect(rowBodies("usage_events")).toEqual([]);
+      expect(hookLogLines().slice(before).map((l) => l.replace(/^\S+ /, ""))).toEqual(["hook snapshot names no state backend, spilling"]);
     });
   }
 });

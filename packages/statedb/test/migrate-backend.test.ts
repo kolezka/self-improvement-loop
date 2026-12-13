@@ -315,12 +315,14 @@ describe.skipIf(pgDsn === null)("sil state migrate-backend", () => {
     const result = await migrateBackend({
       to: "postgres",
       faultForTest: (step) => {
-        if (step === "copy") during = child("append", "during-copy");
+        if (step !== "copy") return;
+        during = child("append", "during-copy");
+        // Checked here, while the fence is held: the writer hit it and failed loudly.
+        expect([during.code, during.out]).toEqual([3, expect.stringMatching(/SQLITE_BUSY|busy|locked/i)]);
       },
     });
     expect(result.outcome).toBe("migrated");
     expect(during!.code).toBe(3);
-    expect(during!.out).toMatch(/SQLITE_BUSY|busy|locked/i);
     const after = child("append", "after-switch");
     expect([after.code, after.out.trim()]).toEqual([0, "ok"]);
     const rows = await pgRows(`SELECT body FROM ${q("log_records")} WHERE stream = 'critic' AND body LIKE '%"marker"%' ORDER BY id`);

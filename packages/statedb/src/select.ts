@@ -115,7 +115,16 @@ export function withStatePin<T>(fn: () => T): T {
     done();
     throw error;
   }
-  if (result instanceof Promise) return result.finally(done) as T;
+  // Any thenable is async, not only this realm's Promise: a promise from
+  // node:vm fails instanceof and would unpin before it settles.
+  let then: unknown;
+  try {
+    then = (typeof result === "object" && result !== null) || typeof result === "function" ? (result as { then?: unknown }).then : undefined;
+  } catch (error) {
+    done();
+    throw error;
+  }
+  if (typeof then === "function") return Promise.resolve(result).finally(done) as T;
   done();
   return result;
 }

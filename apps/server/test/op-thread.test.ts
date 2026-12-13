@@ -4,7 +4,7 @@
 // tests/web-pg-async.test.ts.
 
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paths } from "@sil/core";
@@ -55,7 +55,7 @@ describe("OpThread", () => {
       lock.release();
       // The late reply (at 900 ms) is dropped and logged, never delivered to anyone.
       await Bun.sleep(300);
-      expect(readFileSync(paths.logFile("web"), "utf8")).toMatch(/WARN the op thread replied to request \d+ after its deadline; reply dropped/);
+      expect(existsSync(paths.logFile("web")) ? readFileSync(paths.logFile("web"), "utf8") : "(no web.log)").toMatch(/WARN the op thread replied to request \d+ after its deadline; reply dropped/);
       const again = await thread.run(new Request("http://127.0.0.1/api/x"));
       expect({ status: again.status, body: await again.text() }).toEqual({ status: 200, body: "echo" });
     } finally {

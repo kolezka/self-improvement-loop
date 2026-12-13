@@ -9,8 +9,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ConfigError, fsx, loadConfig, OpenClawRuleDelivery, ValidationError, worldNamed } from "@sil/core";
-import { appendUsage } from "@sil/feedback";
-import { appendRecord } from "@sil/statedb";
+import { appendUsageOrSpill } from "@sil/feedback";
+import { appendRecordOrSpill } from "@sil/statedb";
 import {
   agentStoreFile,
   enqueueSession,
@@ -199,15 +199,21 @@ export function cmdOpenclawRuleDelivered(opts: { world: string; session: string;
     world: world.name, session_id: opts.session, ts: opts.at, revisions: [...new Set(opts.revisions.split(","))],
   });
   if (!event.success || !Number.isFinite(Date.parse(opts.at))) throw new ValidationError("invalid OpenClaw rule delivery receipt");
-  appendRecord("openclaw_rule_deliveries", event.data);
+  reportSpilled(appendRecordOrSpill("openclaw_rule_deliveries", event.data));
   return 0;
+}
+
+/** The plugin's detached appends: a record spilled while postgres is out of
+ * reach is kept and imported later, so the command still succeeds (design 2.5). */
+function reportSpilled(outcome: "db" | "spilled"): void {
+  if (outcome === "spilled") console.error("loop state database out of reach: record kept in its spill file for the next import");
 }
 
 export function cmdOpenclawUsage(opts: { world: string; session: string; skill: string }): number {
   const world = worldNamed(loadConfig(), opts.world);
   if (!opts.session.trim()) throw new ValidationError("--session requires a nonempty id");
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(opts.skill)) throw new ValidationError("--skill requires a skill name");
-  appendUsage({ ts: fsx.nowIso(), session_id: opts.session, world: world.name, kind: "skill", ref: `skill:${opts.skill}`, detail: {} });
+  reportSpilled(appendUsageOrSpill({ ts: fsx.nowIso(), session_id: opts.session, world: world.name, kind: "skill", ref: `skill:${opts.skill}`, detail: {} }));
   return 0;
 }
 

@@ -22,6 +22,7 @@ import {
 } from "@sil/core";
 import {
   appendRecord,
+  appendRecordOrSpill,
   deleteRecordIds,
   ensureImported,
   legacyWorlds,
@@ -104,6 +105,12 @@ export const REFINE_COOLDOWN_DAYS = 7;
 
 export function appendUsage(event: UsageEvent): void {
   appendRecord("usage_events", event as unknown as Record<string, unknown>);
+}
+
+/** appendUsage, or the stream's spill file when postgres is out of reach
+ * before the insert was sent (see appendRecordOrSpill). */
+export function appendUsageOrSpill(event: UsageEvent): "db" | "spilled" {
+  return appendRecordOrSpill("usage_events", event as unknown as Record<string, unknown>);
 }
 
 /** One line per critic run that finished, recorded or not. The worker calls

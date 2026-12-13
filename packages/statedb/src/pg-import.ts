@@ -178,6 +178,14 @@ export class PgStateSql implements StatusDb {
     return importRowOf(row);
   }
 
+  recentBackups(ref: StoreRef, limit: number): ImportRow[] {
+    return this.one(
+      `SELECT id, backup_path, size, sha256, dev, ino FROM ${this.t("legacy_imports")}
+       WHERE store = $1 AND world IS NOT DISTINCT FROM $2 AND state = 'verified' AND backup_path IS NOT NULL ORDER BY id DESC LIMIT $3`,
+      [ref.store, ref.world, limit],
+    ).rows.map(importRowOf);
+  }
+
   setBackupPath(id: number, backupPath: string): void {
     this.one(`UPDATE ${this.t("legacy_imports")} SET backup_path = $1 WHERE id = $2::bigint`, [backupPath, dec(id)]);
   }

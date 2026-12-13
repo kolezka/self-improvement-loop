@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { assertOneHop, fsx, isSlug, StateReadError, StateWriteError, ValidationError } from "@sil/core";
 import { insertLogRow, StoredRecord } from "./log-row.ts";
 import { openState, openStateReporting } from "./open.ts";
-import { listSpillSegments, openSpillPath, spillDir, spillPending } from "./spill.ts";
+import { listSpillSegments, openSpillPath, SPILL_MAX_SEGMENTS, spillDir, spillPending } from "./spill.ts";
 import { legacyWorlds, type StoreName, type StoreRef, STORES } from "./stores.ts";
 import type { Stream } from "./streams.ts";
 
@@ -184,6 +184,8 @@ export interface ImportDb {
   /** The newest verified row of this store and world for a file identity. */
   verifiedByInode(ref: StoreRef, dev: number, ino: number): ImportRow | null;
   importRow(id: number): ImportRow;
+  /** The newest `limit` verified rows of this store and world that have a backup, newest first. */
+  recentBackups(ref: StoreRef, limit: number): ImportRow[];
   setBackupPath(id: number, backupPath: string): void;
   /** A new legacy_imports row; returns its id. */
   insertImport(ref: StoreRef, original: string, failure: string | null, dev: number | null, ino: number | null, startedAt: string): number;
@@ -220,6 +222,13 @@ export function sqliteImportDb(db: Database): ImportDb {
         )
         .get(ref.store, ref.world, dev, ino) as ImportRow | null,
     importRow: (id) => db.query("SELECT id, backup_path, size, sha256, dev, ino FROM legacy_imports WHERE id = ?").get(id) as ImportRow,
+    recentBackups: (ref, limit) =>
+      db
+        .query(
+          `SELECT id, backup_path, size, sha256, dev, ino FROM legacy_imports
+           WHERE store = ? AND world IS ? AND state = 'verified' AND backup_path IS NOT NULL ORDER BY id DESC LIMIT ?`,
+        )
+        .all(ref.store, ref.world, limit) as ImportRow[],
     setBackupPath: (id, backupPath) => {
       db.query("UPDATE legacy_imports SET backup_path = ? WHERE id = ?").run(backupPath, id);
     },
@@ -442,6 +451,57 @@ function importTail(db: ImportDb, ref: StoreRef, row: ImportRow, bytes: Buffer):
   return counts;
 }
 
+/** How many of a stream's newest backups each import pass rechecks for late
+ * bytes: more than the sealed segments the hook keeps, plus the open file and P. */
+const RECHECKED_BACKUPS = SPILL_MAX_SEGMENTS + 2;
+
+/** Import whatever a writer appended to a backup past its row's size. A hook
+ * opens the open spill file, then writes (appendFileSync): a writer that
+ * opened it before the claim rename writes into the claimed inode, and that
+ * inode becomes the backup. Inside the caller's write transaction. Only the
+ * row's own inode is read, and only when its recorded bytes are still its
+ * prefix; anything else is left for `sil state status`, which shows it as
+ * changed. Repeats until the size holds still. */
+function importGrownBackup(db: ImportDb, ref: StoreRef, rowId: number, counts: Counts): void {
+  for (;;) {
+    const row = db.importRow(rowId);
+    if (!row.backup_path) return;
+    const at = statOrNull(row.backup_path);
+    if (at === null || at.dev !== row.dev || at.ino !== row.ino || at.size <= row.size) return;
+    const bytes = importIo.readFile(row.backup_path);
+    if (bytes.length <= row.size || sha256(bytes.subarray(0, row.size)) !== row.sha256) return;
+    const more = importTail(db, ref, row, bytes);
+    counts.imported += more.imported;
+    counts.quarantined += more.quarantined;
+    counts.blank += more.blank;
+  }
+}
+
+/** The second guard against late writers: bytes a stalled writer put into a
+ * backup after its import committed. Each pass of a stream rechecks the
+ * newest backups first, under the lock, so those bytes import with the next
+ * spill and never twice. A stream nothing makes pending again keeps them in
+ * the backup, where status shows the backup as grown. */
+function sweepBackups(db: ImportDb, ref: StoreRef, outcomes: ImportOutcome[]): boolean {
+  const startedAt = new Date().toISOString();
+  begin(db, ref);
+  try {
+    if (db.suspendedAt() !== null) {
+      db.commit();
+      return false;
+    }
+    for (const row of db.recentBackups(ref, RECHECKED_BACKUPS)) {
+      const counts: Counts = { imported: 0, quarantined: 0, blank: 0 };
+      importGrownBackup(db, ref, row.id, counts);
+      if (counts.imported + counts.quarantined + counts.blank > 0) outcomes.push({ store: ref.store, world: ref.world, ...counts, backupPath: row.backup_path! });
+    }
+    db.commit();
+    return true;
+  } catch (error) {
+    fail(db, ref, error, null, startedAt);
+  }
+}
+
 /** Step 2 for a claim left by a crash, or steps 4 and 5 for a fresh claim. */
 function importClaim(db: ImportDb, ref: StoreRef, target: Claimable, claim: ImportStat, startedAt: string): { row: ImportRow; counts: Counts } {
   const bytes = importIo.readFile(target.claim);
@@ -525,6 +585,9 @@ function finalize(db: ImportDb, ref: StoreRef, target: Claimable, rowId: number,
       }
       if (statOrNull(row.backup_path)) throw new Refused("import backup already exists");
       importIo.rename(claim, row.backup_path);
+      // Bytes appended after the size check above, before or after the
+      // rename, sit in the backup now: import them before the commit.
+      importGrownBackup(db, ref, row.id, counts);
       db.commit();
       return row.backup_path;
     } catch (error) {
@@ -571,6 +634,7 @@ function importCollecting(db: ImportDb, ref: StoreRef): { outcomes: ImportOutcom
  * legacy imports are suspended. */
 function importPasses(db: ImportDb, ref: StoreRef, outcomes: ImportOutcome[]): void {
   const main = mainClaimable(ref);
+  if (growsByAppend(ref) && !sweepBackups(db, ref, outcomes)) return;
   if (!importOne(db, ref, main, true, outcomes)) return;
   if (growsByAppend(ref)) {
     const dir = spillDir(main.original);

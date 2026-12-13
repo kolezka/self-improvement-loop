@@ -423,6 +423,63 @@ const spill: ContractSuite = {
       expect(readRecords("usage_events", "strict").records).toHaveLength(3);
     });
 
+    // A hook's appendFileSync opens the open spill file, then writes: a
+    // writer that opened it before the claim rename writes into the claimed
+    // inode, which the finalize renames to the backup. None of its bytes
+    // may stay there unimported.
+    const lateWriter = (when: "before rename" | "after rename"): void => {
+      touch();
+      const open = join(spillDirOf(STREAMS.usage_events.legacyPath(null)), "current.jsonl");
+      seedRaw(open, '{"h":1}\n');
+      let wrote = false;
+      setImportIoForTest({
+        stat: (path) => statSync(path),
+        readFile: (path) => readFileSync(path),
+        rename: (from, to) => {
+          const toBackup = from === claimOf(open) && to.includes(".imported-");
+          if (toBackup && !wrote && when === "before rename") {
+            wrote = true;
+            appendFileSync(from, '{"h":2}\n');
+          }
+          renameSync(from, to);
+          if (toBackup && !wrote && when === "after rename") {
+            wrote = true;
+            appendFileSync(to, '{"h":2}\n');
+          }
+        },
+      });
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }, { h: 2 }]);
+      expect(wrote).toBe(true);
+      setImportIoForTest(null);
+      const [row] = probe().importRows("usage_events");
+      expect(row).toMatchObject({ state: "verified", lines_imported: 2 });
+      expect(row!.size).toBe(statSync(row!.backup_path!).size);
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }, { h: 2 }]);
+    };
+
+    test("a spill append landing between the final claim stat and the backup rename is imported", () => lateWriter("before rename"));
+
+    test("a spill append landing in the backup right after the rename, before the commit, is imported", () => lateWriter("after rename"));
+
+    test("a spill append landing in a backup after the import committed is imported by the next pass, once", () => {
+      touch();
+      const p = STREAMS.usage_events.legacyPath(null);
+      const open = join(spillDirOf(p), "current.jsonl");
+      seedRaw(open, '{"h":1}\n');
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }]);
+      const [row] = probe().importRows("usage_events");
+      // The stalled writer finally writes, into the inode that is now the backup.
+      appendFileSync(row!.backup_path!, '{"h":2}\n');
+      // The next hook write makes the stream pending again.
+      seedRaw(open, '{"h":3}\n');
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }, { h: 2 }, { h: 3 }]);
+      expect(readRecords("usage_events", "strict").records).toHaveLength(3);
+      const rows = probe().importRows("usage_events");
+      expect(rows.map((r) => [r.state, r.lines_imported])).toEqual([["verified", 2], ["verified", 1]]);
+      expect(rows.every((r) => r.size === statSync(r.backup_path!).size)).toBe(true);
+      expect(stateStatus().imports.every((i) => i.backupCheck === "ok")).toBe(true);
+    });
+
     test("a per-world spill imports under its world and only that world", () => {
       touch();
       const p = STREAMS.payload_samples.legacyPath("alpha");

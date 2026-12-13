@@ -4,12 +4,13 @@
 // bundle that serves sil web.
 
 import { parentPort } from "node:worker_threads";
+import { closeState } from "@sil/statedb";
 import type { OpReply, OpRequest } from "./op-thread.ts";
 import { buildRoutes, handleOp } from "./routes.ts";
 
 const routes = buildRoutes();
 
-async function run(req: OpRequest): Promise<OpReply> {
+async function run(req: Extract<OpRequest, { kind: "op" }>): Promise<OpReply> {
   const url = new URL(req.url);
   const route = routes.get(url.pathname);
   if (route === undefined) return { id: req.id, ok: false, message: `the op thread has no route for ${url.pathname}` };
@@ -20,6 +21,11 @@ async function run(req: OpRequest): Promise<OpReply> {
 }
 
 parentPort!.on("message", async (req: OpRequest) => {
+  // config.yaml left postgres: end the session now, not at the idle release.
+  if (req.kind === "release") {
+    closeState();
+    return;
+  }
   let reply: OpReply;
   try {
     reply = await run(req);

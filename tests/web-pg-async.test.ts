@@ -1,6 +1,6 @@
 // sil web on the postgres state backend must not stall while one request
 // waits on the database (design 2.2, open question 9). A real server process
-// (apps/server main, from source and from dist/server.js) runs against a ready
+// (apps/server main from source, dist/server.js, and `dist/cli.js web`) runs against a ready
 // schema; a second session holds the writer lock, an op waits on it, and an
 // unrelated request plus the log stream must still be served. Runs only with
 // SIL_TEST_STATE_PG_DSN set.
@@ -16,11 +16,14 @@ import { DIST, ROOT } from "../scripts/build.ts";
 
 const SOURCE_SERVER = join(ROOT, "apps/server/src/main.ts");
 const DIST_SERVER = join(DIST, "server.js");
+const DIST_CLI = join(DIST, "cli.js");
 
-/** An unrelated request or a log event while another one waits on the lock. */
-const UNBLOCKED_MS = 100;
+/** An unrelated request or a log event while another one waits on the lock.
+ * Loose enough for a loaded CI runner, well under the 2 s lock_timeout stall
+ * it has to tell apart. */
+const UNBLOCKED_MS = 500;
 /** The real server polls a log every 500 ms; a line appended during the wait
- * arrives within one poll plus this bound. */
+ * arrives within one poll plus UNBLOCKED_MS. */
 const POLL_MS = 500;
 
 let tmp = "";
@@ -43,8 +46,8 @@ function childEnv(): Record<string, string> {
 }
 
 /** Start the server on an ephemeral port and return its base URL. */
-async function startServer(entry: string, env: Record<string, string> = childEnv()): Promise<string> {
-  proc = Bun.spawn(["bun", entry, "--port", "0", "--no-token"], { env, stdout: "pipe", stderr: "pipe" });
+async function startServer(command: string[], env: Record<string, string> = childEnv()): Promise<string> {
+  proc = Bun.spawn(["bun", ...command, "--port", "0", "--no-token"], { env, stdout: "pipe", stderr: "pipe" });
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
   const decoder = new TextDecoder();
   let out = "";
@@ -86,10 +89,20 @@ function follow(res: Response): { chunks: { at: number; text: string }[]; stop: 
   return { chunks, stop: () => void reader.cancel().catch(() => {}) };
 }
 
-/** The sil-state session is waiting on a lock, not just started. */
+/** This test's server waits on the writer lock: a session blocked on a lock
+ * in a statement that names this test's schema, so no other test's session counts. */
 async function stateSessionWaitsOnLock(): Promise<boolean> {
-  const rows = [...(await admin().unsafe("SELECT 1 FROM pg_stat_activity WHERE application_name = 'sil-state' AND wait_event_type = 'Lock'"))];
+  const rows = [
+    ...(await admin().unsafe("SELECT 1 FROM pg_stat_activity WHERE application_name = 'sil-state' AND wait_event_type = 'Lock' AND position($1 in query) > 0", [
+      schema,
+    ])),
+  ];
   return rows.length > 0;
+}
+
+/** Backend pids of every sil-state session on the test server. */
+async function stateSessionPids(): Promise<number[]> {
+  return [...(await admin().unsafe("SELECT pid FROM pg_stat_activity WHERE application_name = 'sil-state'"))].map((r) => Number(r["pid"]));
 }
 
 describe.skipIf(pgDsn === null)("sil web on postgres while a state call waits on the writer lock", () => {
@@ -114,15 +127,17 @@ describe.skipIf(pgDsn === null)("sil web on postgres while a state call waits on
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  const cases: [string, string][] = [["source", SOURCE_SERVER]];
-  if (existsSync(DIST_SERVER)) cases.push(["bundle", DIST_SERVER]);
-  else console.warn("dist/ not built: the bundled sil web postgres test is skipped, run `bun run build`");
+  const cases: [string, string[]][] = [["source", [SOURCE_SERVER]]];
+  if (existsSync(DIST_SERVER) && existsSync(DIST_CLI)) {
+    cases.push(["dist/server.js", [DIST_SERVER]]);
+    cases.push(["dist/cli.js web", [DIST_CLI, "web", "--no-watch"]]);
+  } else console.warn("dist/ not built: the bundled sil web postgres tests are skipped, run `bun run build`");
 
   const setAliases = (base: string, aliases: Record<string, string>) => () =>
     fetch(`${base}/api/aliases/set`, { method: "POST", headers, body: JSON.stringify({ world: "default", aliases }) });
 
-  test.each(cases)("from %s: /api/ops and the log stream are served while a write waits, and the write lands after release", async (_kind, entry) => {
-    const base = await startServer(entry);
+  test.each(cases)("from %s: /api/ops and the log stream are served while a write waits, and the write lands after release", async (_kind, command) => {
+    const base = await startServer(command);
     // Warm up: the state connection and anything spawned for it exist before the clock starts.
     expect(await timed(setAliases(base, { "a-one": "b-one" }))).toMatchObject({ status: 200 });
 
@@ -176,8 +191,8 @@ describe.skipIf(pgDsn === null)("sil web on postgres while a state call waits on
     }
   }, 30_000);
 
-  test.each(cases)("from %s: a write still waiting at lock_timeout fails busy with the status it has today", async (_kind, entry) => {
-    const base = await startServer(entry);
+  test.each(cases)("from %s: a write still waiting at lock_timeout fails busy with the status it has today", async (_kind, command) => {
+    const base = await startServer(command);
     expect(await timed(setAliases(base, { "a-one": "b-one" }))).toMatchObject({ status: 200 });
     held = separateConnection();
     await held.unsafe(`BEGIN; SELECT pg_advisory_xact_lock(${writerLockKey(schema)})`);
@@ -192,8 +207,8 @@ describe.skipIf(pgDsn === null)("sil web on postgres while a state call waits on
     expect(log).toContain("busy: another writer held the lock past the lock timeout");
   }, 30_000);
 
-  test.each(cases)("from %s: op errors keep the status and body they have in the server thread", async (_kind, entry) => {
-    const base = await startServer(entry);
+  test.each(cases)("from %s: op errors keep the status and body they have in the server thread", async (_kind, command) => {
+    const base = await startServer(command);
     const get = (path: string) => timed(() => fetch(`${base}${path}`, { headers }));
     const seen = {
       zod: await timed(setAliases(base, { "Not A Slug": "b" })),
@@ -217,8 +232,65 @@ describe.skipIf(pgDsn === null)("sil web on postgres while a state call waits on
     // postgres selected but its DSN unset: the ConfigError is a 503.
     const env = childEnv();
     delete env[PG_DSN_ENV];
-    const bare = await startServer(entry, env);
+    const bare = await startServer(command, env);
     const unset = await timed(() => fetch(`${bare}/api/aliases/get?world=default`, { headers }));
     expect({ status: unset.status, detail: JSON.parse(unset.body).detail }).toEqual({ status: 503, detail: `state.backend is postgres, but ${PG_DSN_ENV} is not set; export the loop-state database DSN` });
+  }, 30_000);
+
+  test.each(cases)("from %s: a switch to postgres while a request body is still arriving never blocks the server thread", async (_kind, command) => {
+    writeFileSync(join(tmp, "config", "config.yaml"), "state:\n  backend: sqlite\n");
+    const base = await startServer(command);
+    // Dispatch happens on the headers; the body, and with it the op, comes later.
+    const body = JSON.stringify({ world: "default", aliases: { "a-two": "b-two" } });
+    let finish: () => void = () => {};
+    const rest = new Promise<void>((resolve) => (finish = resolve));
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(new TextEncoder().encode(body.slice(0, 10)));
+        await rest;
+        controller.enqueue(new TextEncoder().encode(body.slice(10)));
+        controller.close();
+      },
+    });
+    const pending = timed(() => fetch(`${base}/api/aliases/set`, { method: "POST", headers, body: stream, duplex: "half" } as RequestInit));
+    await Bun.sleep(100);
+    writeFileSync(join(tmp, "config", "config.yaml"), pgConfigYaml(schema));
+    held = separateConnection();
+    await held.unsafe(`BEGIN; SELECT pg_advisory_xact_lock(${writerLockKey(schema)})`);
+    finish();
+    await Bun.sleep(100);
+    const ops = await timed(() => fetch(`${base}/api/ops`, { headers }));
+    const done = await pending;
+    console.log(`timing: /api/ops ${ops.ms.toFixed(1)} ms after the mid-request switch`);
+    expect({ status: ops.status, fast: ops.ms < UNBLOCKED_MS }).toEqual({ status: 200, fast: true });
+    // The op that was dispatched on SQLite is refused before it connects, never run on postgres here.
+    expect({ status: done.status, detail: JSON.parse(done.body).detail }).toEqual({
+      status: 503,
+      detail: "state.backend changed to postgres while this request ran in the web server thread; nothing was sent, retry it",
+    });
+  }, 30_000);
+
+  test.each(cases)("from %s: switching back to sqlite releases the op thread's postgres session", async (_kind, command) => {
+    const before = new Set(await stateSessionPids());
+    const base = await startServer(command);
+    expect(await timed(setAliases(base, { "a-one": "b-one" }))).toMatchObject({ status: 200 });
+    const ours = (await stateSessionPids()).filter((pid) => !before.has(pid));
+    expect(ours.length).toBe(1);
+    writeFileSync(join(tmp, "config", "config.yaml"), "state:\n  backend: sqlite\n");
+    expect(await timed(() => fetch(`${base}/api/aliases/get?world=default`, { headers }))).toMatchObject({ status: 200 });
+    // Well inside the backend's own 60 s idle release.
+    const gone = await eventually(async () => !(await stateSessionPids()).includes(ours[0]!), 5000);
+    expect(gone).toBe(true);
+  }, 30_000);
+
+  test.each(cases)("from %s: health.build reports the server process's own start on postgres", async (_kind, command) => {
+    const base = await startServer(command);
+    // A plugin update lands after the server started and before its first op.
+    await Bun.sleep(200);
+    mkdirSync(join(tmp, "plugin", "dist"), { recursive: true });
+    writeFileSync(join(tmp, "plugin", "dist", ".srchash"), "new-build\n");
+    await Bun.sleep(200);
+    const got = await timed(() => fetch(`${base}/api/health/build`, { headers }));
+    expect({ status: got.status, build: JSON.parse(got.body).build, stale: JSON.parse(got.body).server_stale }).toEqual({ status: 200, build: "new-build", stale: true });
   }, 30_000);
 });

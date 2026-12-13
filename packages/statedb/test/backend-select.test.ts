@@ -281,3 +281,25 @@ describe("state.backend selection", () => {
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
 });
+
+describe("setStateBackendGuard", () => {
+  afterEach(() => statedb.setStateBackendGuard(null));
+
+  test("sees the kind on the first call and on every cached call, and its refusal is what the caller gets", () => {
+    writeConfig("state:\n  backend: sqlite\n");
+    const seen: string[] = [];
+    statedb.setStateBackendGuard((kind) => void seen.push(kind));
+    readRecords("usage_events", "tolerant", "default");
+    readRecords("usage_events", "tolerant", "default");
+    expect(seen).toEqual(["sqlite", "sqlite"]);
+
+    process.env[DSN_ENV] = REFUSED_DSN;
+    writeConfig(`state:\n  backend: postgres\n  dsn_env: ${DSN_ENV}\n`);
+    const refusal = new ConfigError("refused by the guard");
+    statedb.setStateBackendGuard((kind) => {
+      if (kind === "postgres") throw refusal;
+    });
+    // The refusal, not a connect error: the guard runs before the backend is used.
+    expect(caught(() => readRecords("usage_events", "tolerant", "default"))).toBe(refusal);
+  });
+});

@@ -25,7 +25,16 @@ const REGISTERED: ReadonlyMap<StateBackendKind, RegisteredBackend> = new Map([
   ["postgres", { kind: "postgres", backend: postgresBackend, capabilities: PG_CAPABILITIES }],
 ]);
 
-let selected: { configPath: string; stamp: string; backend: StateBackend } | null = null;
+let selected: { configPath: string; stamp: string; kind: StateBackendKind; backend: StateBackend } | null = null;
+
+let guard: ((kind: StateBackendKind) => void) | null = null;
+
+/** Install a check that runs before every state operation with the kind
+ * about to serve it, and refuses it by throwing. sil web installs one so its
+ * own thread never runs, and so never blocks on, a postgres call. null removes it. */
+export function setStateBackendGuard(check: ((kind: StateBackendKind) => void) | null): void {
+  guard = check;
+}
 
 /** Identity of config.yaml's current content: inode, size and mtime in
  * nanoseconds. saveConfig writes through a rename, so a save changes the inode
@@ -60,12 +69,19 @@ function backendFor(cfg: Config, configure = true): StateBackend {
 export function stateBackend(): StateBackend {
   const configPath = resolve(paths.configFile());
   const stamp = configStamp(configPath);
-  if (stamp !== null && selected !== null && selected.configPath === configPath && selected.stamp === stamp) return selected.backend;
+  if (stamp !== null && selected !== null && selected.configPath === configPath && selected.stamp === stamp) {
+    guard?.(selected.kind);
+    return selected.backend;
+  }
   const previous = selected;
   selected = null;
   let backend: StateBackend;
+  let kind: StateBackendKind;
   try {
-    backend = backendFor(loadConfig(configPath));
+    const cfg = loadConfig(configPath);
+    kind = cfg.state.backend;
+    guard?.(kind);
+    backend = backendFor(cfg);
   } catch (error) {
     // Nothing is selected now, so nothing may stay open: a postgres session
     // would otherwise outlive a config.yaml that stopped parsing.
@@ -73,7 +89,7 @@ export function stateBackend(): StateBackend {
     throw error;
   }
   if (previous !== null && previous.backend !== backend) previous.backend.close();
-  if (stamp !== null) selected = { configPath, stamp, backend };
+  if (stamp !== null) selected = { configPath, stamp, kind, backend };
   return backend;
 }
 

@@ -5,28 +5,52 @@
 // behind it, never /api/ops, the log stream or static files. SQLite runs ops
 // in the server's own thread, as before.
 //
+// Which thread runs an op is decided when its headers arrive, and config.yaml
+// can change before the op reaches state. So the server thread does not rely
+// on that decision: while it runs an op, statedb refuses postgres there
+// (setStateBackendGuard), and the op fails with a ConfigError instead of
+// blocking. A switch back to SQLite tells the thread to close its postgres
+// session.
+//
 // The thread runs the same handleOp as the server thread: the error mapping,
 // status codes and web.log traces cannot differ between the two paths.
 
-import { configuredBackendKind } from "@sil/statedb";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { ConfigError } from "@sil/core";
+import { configuredBackendKind, setStateBackendGuard } from "@sil/statedb";
 import { handleOp, mapError, type RouteEntry } from "./routes.ts";
 
-export interface OpRequest {
-  id: number;
-  url: string;
-  method: string;
-  headers: [string, string][];
-  body: ArrayBuffer | null;
-}
+export type OpRequest =
+  | { kind: "op"; id: number; url: string; method: string; headers: [string, string][]; body: ArrayBuffer | null }
+  /** Close every state backend the thread holds. No reply. */
+  | { kind: "release" };
 
 export type OpReply =
   | { id: number; ok: true; status: number; headers: [string, string][]; body: ArrayBuffer }
   | { id: number; ok: false; message: string };
 
-/** The op thread died or failed outside handleOp: mapped to a 500 and logged. */
+/** The op thread died, missed a deadline, or failed outside handleOp: mapped
+ * to a 500 and logged. */
 export class OpThreadError extends Error {
   override name = "OpThreadError";
 }
+
+/** Ops that read the server process itself (process.uptime() for
+ * server_stale) and never touch state: always in the server thread. */
+export const SERVER_THREAD_OPS: ReadonlySet<string> = new Set(["health.build"]);
+
+/** No reply after this long means the thread is wedged. Above the backend's
+ * own worst case (45 s per state call) and above a model call (an endpoint's
+ * timeout_s defaults to 240 s): review.revise and artifacts.verify run here too. */
+export const OP_DEADLINE_MS = 10 * 60_000;
+
+export const REFUSED_ON_SERVER_THREAD = "state.backend changed to postgres while this request ran in the web server thread; nothing was sent, retry it";
+
+const onServerThread = new AsyncLocalStorage<true>();
+
+setStateBackendGuard((kind) => {
+  if (kind === "postgres" && onServerThread.getStore() === true) throw new ConfigError(REFUSED_ON_SERVER_THREAD);
+});
 
 /** Source runs load op-worker.ts; a bundle loads op-worker.js next to itself. */
 export function opWorkerUrl(base: string = import.meta.url): URL {
@@ -36,23 +60,45 @@ export function opWorkerUrl(base: string = import.meta.url): URL {
 interface Pending {
   resolve: (reply: OpReply) => void;
   reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
+
+export interface OpThreadOptions {
+  deadlineMs?: number;
+  /** Tests only: a stand-in for the Worker. */
+  createWorker?: (url: URL) => Worker;
+}
+
+// A worker thread starts from the environment the process was launched
+// with, not from process.env as it is now; pass it explicitly.
+const spawnWorker = (url: URL): Worker => new Worker(url.href, { env: { ...process.env } } as WorkerOptions);
 
 /** Exported for tests, which point it at a worker that fails. */
 export class OpThread {
   private worker: Worker | null = null;
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
+  private readonly deadlineMs: number;
+  private readonly createWorker: (url: URL) => Worker;
+  /** An op ran on the thread since its state was last released. */
+  private mayHoldState = false;
 
-  constructor(private readonly url: URL = opWorkerUrl()) {}
+  constructor(
+    private readonly url: URL = opWorkerUrl(),
+    opts: OpThreadOptions = {},
+  ) {
+    this.deadlineMs = opts.deadlineMs ?? OP_DEADLINE_MS;
+    this.createWorker = opts.createWorker ?? spawnWorker;
+  }
 
   private spawn(): Worker {
-    const worker = new Worker(this.url.href);
+    const worker = this.createWorker(this.url);
     worker.addEventListener("message", (event: MessageEvent<OpReply>) => {
       const reply = event.data;
       const waiting = this.pending.get(reply.id);
       if (waiting === undefined) return;
       this.pending.delete(reply.id);
+      clearTimeout(waiting.timer);
       waiting.resolve(reply);
     });
     worker.addEventListener("error", (event: ErrorEvent) => this.fail(worker, `the op thread failed: ${event.message}`));
@@ -66,41 +112,77 @@ export class OpThread {
   private fail(worker: Worker, message: string): void {
     if (this.worker !== worker) return;
     this.worker = null;
+    this.mayHoldState = false;
     worker.terminate();
     const waiting = [...this.pending.values()];
     this.pending.clear();
-    for (const p of waiting) p.reject(new OpThreadError(message));
+    for (const p of waiting) {
+      clearTimeout(p.timer);
+      p.reject(new OpThreadError(message));
+    }
   }
 
   async run(request: Request): Promise<Response> {
     const body = request.method === "GET" || request.method === "HEAD" ? null : await request.arrayBuffer();
-    this.worker ??= this.spawn();
+    const worker = (this.worker ??= this.spawn());
     const id = this.nextId++;
-    const message: OpRequest = { id, url: request.url, method: request.method, headers: [...request.headers], body };
+    const message: OpRequest = { kind: "op", id, url: request.url, method: request.method, headers: [...request.headers], body };
+    this.mayHoldState = true;
     const reply = await new Promise<OpReply>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.worker!.postMessage(message, body === null ? [] : [body]);
+      // A missed deadline is never retried: the op may have run, a write included.
+      const timer = setTimeout(
+        () => this.fail(worker, `outcome unknown: no reply from the op thread within ${this.deadlineMs / 1000} s; it was restarted, and the op may or may not have run`),
+        this.deadlineMs,
+      );
+      (timer as unknown as { unref?: () => void }).unref?.();
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        worker.postMessage(message, body === null ? [] : [body]);
+      } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(new OpThreadError(`the op was not sent to the op thread: ${error instanceof Error ? error.message : String(error)}`));
+      }
     });
     if (!reply.ok) throw new OpThreadError(reply.message);
     return new Response(reply.body, { status: reply.status, headers: reply.headers });
+  }
+
+  /** Ask the thread to close its state backends, once per stretch of ops. */
+  releaseState(): void {
+    if (!this.mayHoldState || this.worker === null) return;
+    this.mayHoldState = false;
+    this.worker.postMessage({ kind: "release" } satisfies OpRequest);
+  }
+
+  /** Tests only. */
+  get pendingCount(): number {
+    return this.pending.size;
   }
 }
 
 let thread: OpThread | null = null;
 
+function onThisThread(request: Request, route: RouteEntry, url: URL): Promise<Response> {
+  return onServerThread.run(true, () => handleOp(request, route, url));
+}
+
 /** Run one op route: on the op thread when config.yaml selects postgres,
  * in this thread otherwise. A config.yaml that cannot be read runs the op
  * here, exactly as before this thread existed: the op reports that error
- * itself, and no state call can block, since the backend refuses with the
- * same error before it connects. */
+ * itself, and the guard above keeps postgres off this thread either way. */
 export async function dispatchOp(request: Request, route: RouteEntry, url: URL): Promise<Response> {
+  if (SERVER_THREAD_OPS.has(route.name)) return onThisThread(request, route, url);
   let kind: string;
   try {
     kind = configuredBackendKind();
   } catch {
-    return handleOp(request, route, url);
+    return onThisThread(request, route, url);
   }
-  if (kind !== "postgres") return handleOp(request, route, url);
+  if (kind !== "postgres") {
+    thread?.releaseState();
+    return onThisThread(request, route, url);
+  }
   thread ??= new OpThread();
   try {
     return await thread.run(request);

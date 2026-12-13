@@ -25,6 +25,7 @@ export {
   replaceAliases,
   replaceStream,
   saveDoc,
+  setStateBackendGuard,
   stateStatus,
   streamWorlds,
   trimStream,

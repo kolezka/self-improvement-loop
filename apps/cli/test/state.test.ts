@@ -187,7 +187,12 @@ describe("sil state", () => {
 
     const backup = first.imports[0]!.backupPath!;
     appendFileSync(backup, `${JSON.stringify({ ts: "2026-10-03T00:00:00.000Z", pattern: "late" })}\n`);
-    expect(status().imports[0]!.backupCheck).toBe("grew");
+    // Every sil process imports a grown backup's tail on its first open, so
+    // status sees the row cover the late line.
+    const grown = status();
+    expect(grown.imports[0]!.backupCheck).toBe("ok");
+    expect(grown.imports[0]!.lines).toBe(3);
+    expect(grown.streams["critic"]).toEqual({ rows: 3, quarantined: 0, pending: false });
 
     const text = readFileSync(backup, "utf8");
     writeFileSync(backup, `X${text.slice(1)}`);
@@ -213,10 +218,12 @@ describe("sil state", () => {
     expect(status().imports).toContainEqual(expect.objectContaining({ store: "usage_events", state: "failed", originalPath: segment }));
   });
 
-  test("status prints the late-append warning in text mode", () => {
+  test("status prints the late-append warning in text mode while imports are suspended", () => {
     seedCritic();
     expect(sil("state", "migrate").code).toBe(0);
     const backup = backupsOf(paths.criticFeedbackFile())[0]!;
+    // With imports suspended by an export, no open imports the tail, so it shows.
+    expect(sil("state", "export", "--legacy-paths").code).toBe(0);
     appendFileSync(backup, "{}\n");
     const r = sil("state", "status");
     expect(r.code).toBe(0);

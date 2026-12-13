@@ -253,6 +253,17 @@ const retention: ContractSuite = {
       expect(usageCompactionCandidates("2026-06-01T00:00:00Z", new Map())).toEqual([ids[0]!]);
     });
 
+    // The columns come from the stored body, so a toJSON that rewrites ref
+    // groups the row by what was written, not by the object handed in.
+    test("usage compaction groups an appended record by the ref its stored body holds", () => {
+      const rewritten = { ts: "2026-01-01T00:00:00Z", world: "alpha", ref: "skill:x", toJSON: () => ({ ts: "2026-01-01T00:00:00Z", world: "alpha", ref: "skill:y" }) };
+      appendRecord("usage_events", rewritten);
+      appendRecord("usage_events", { ts: "2026-01-02T00:00:00Z", world: "alpha", ref: "skill:y" });
+      expect(readRecords("usage_events", "strict").records[0]).toEqual({ ts: "2026-01-01T00:00:00Z", world: "alpha", ref: "skill:y" });
+      const ids = idsOf("usage_events");
+      expect(usageCompactionCandidates("2026-06-01T00:00:00Z", new Map())).toEqual([ids[0]!]);
+    });
+
     test("usage compaction treats a non-string ref as no ref", () => {
       appendRecord("usage_events", { ts: "2026-01-01T00:00:00Z", world: "alpha", ref: 7 });
       appendRecord("usage_events", { ts: "2026-01-02T00:00:00Z", world: "alpha", ref: { name: "skill:e" } });

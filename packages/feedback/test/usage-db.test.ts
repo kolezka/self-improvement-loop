@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AliasSemanticConfig, fsx, paths, StateReadError, type Config, type UsageEvent, type World } from "@sil/core";
 import { appendRecord, closeState, readRecords, type Stream } from "@sil/statedb";
-import { insertLogRow, openState } from "@sil/statedb/testing";
+import { insertLogRow, openState, StoredRecord } from "@sil/statedb/testing";
 import * as feedback from "../src/index.ts";
 import { appendUsage, compactUsageEvents, scorecards } from "../src/index.ts";
 import { CHAR_NOW, KOLEZKA, seedLegacyUsage } from "./usage-fixture.ts";
@@ -78,7 +78,7 @@ function bulkInsert(stream: Stream, records: Record<string, unknown>[], world: (
   const at = new Date().toISOString();
   db.run("BEGIN IMMEDIATE");
   try {
-    for (const r of records) insertLogRow(db, stream, r, JSON.stringify(r), at, null, world(r), true);
+    for (const r of records) insertLogRow(db, stream, StoredRecord.fromRecord(r), at, null, world(r), true);
     db.run("COMMIT");
   } finally {
     if (db.inTransaction) db.run("ROLLBACK");

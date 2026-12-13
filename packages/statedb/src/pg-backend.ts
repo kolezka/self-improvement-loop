@@ -17,7 +17,7 @@ import { driverUrl, type PgTls, tlsOption } from "@sil/core/pg-url";
 import type { Capability, StateBackend } from "./backend.ts";
 import { type DocMode, quarantinedMessage, storeRef } from "./docs.ts";
 import { capRaw } from "./import.ts";
-import { type Derived, deriveColumns } from "./log-row.ts";
+import { type Derived, deriveColumns, StoredRecord } from "./log-row.ts";
 import { BridgeFailure, PgBridge, WorkerError } from "./pg-bridge.ts";
 import type { Step, StepResult } from "./pg-protocol.ts";
 import { checkSchemaName, writeOpener } from "./pg-schema.ts";
@@ -360,12 +360,18 @@ export class PostgresBackend implements StateBackend {
     const { ref, label } = target;
     this.write(label, () => {
       if (!isRecord(record)) throw new StateWriteError(`${label} cannot be written (not a JSON object)`);
-      const d = deriveColumns(record, ref.world, false);
+      let stored: StoredRecord;
+      try {
+        stored = StoredRecord.fromRecord(record);
+      } catch {
+        throw new StateWriteError(`${label} cannot be written (not a JSON object)`);
+      }
+      const d = deriveColumns(stored, ref.world, false);
       if (holdsNul(d)) throw new StateWriteError(`${label} cannot be written (ts, world, ref or kind holds a NUL character)`);
       this.one(
         `INSERT INTO ${this.t("log_records")} (stream, ts, world, body, recorded_at, import_id, ref, kind)
          VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)`,
-        [stream, d.ts, d.world, JSON.stringify(record), new Date().toISOString(), d.ref, d.kind],
+        [stream, d.ts, d.world, stored.body, new Date().toISOString(), d.ref, d.kind],
       );
     });
   }
@@ -430,18 +436,13 @@ export class PostgresBackend implements StateBackend {
       const piece = pieces[i]!;
       const text = piece.trim();
       if (!text) continue;
-      let value: unknown;
-      try {
-        value = JSON.parse(text);
-      } catch {
-        value = undefined;
-      }
-      const d = isRecord(value) ? deriveColumns(value, ref.world, perWorld) : null;
+      const stored = StoredRecord.fromText(text);
+      const d = typeof stored === "string" ? null : deriveColumns(stored, ref.world, perWorld);
       if (d !== null && !holdsNul(d)) {
         batch.push({ t: "r", ts: b64(d.ts), world: b64(d.world), ref: b64(d.ref), kind: b64(d.kind), body: b64(text) });
         imported += 1;
       } else {
-        const reason = value === undefined ? "not JSON" : d === null ? "not a JSON object" : "ts, world, ref or kind holds a NUL character";
+        const reason = typeof stored === "string" ? stored : "ts, world, ref or kind holds a NUL character";
         batch.push({ t: "q", line: i + 1, reason, raw: Buffer.from(capRaw(piece), "utf8").toString("base64") });
         quarantined += 1;
       }

@@ -3,6 +3,7 @@
 // a second storage backend can implement the same contract.
 
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { deriveUnderived, hasUnderived } from "./log-row.ts";
 import { openState } from "./open.ts";
 import type { Stream } from "./streams.ts";
 
@@ -30,7 +31,7 @@ function deleteInChunks(db: Database, sql: string, args: SQLQueryBindings[]): nu
 
 /** The ids of the candidate rows `sql` returns (id, body) that are safe to
  * delete: every row except one of a synced world above its floor. Rows are
- * streamed and only ids kept; the read ends before any write transaction.
+ * streamed and only ids kept.
  * The world is read with JSON.parse, exactly as the exporter reads it, so a
  * duplicated `world` key resolves to the last one. */
 function exportedOrUnsynced(db: Database, sql: string, args: SQLQueryBindings[], floors: ReadonlyMap<string, number>): number[] {
@@ -47,7 +48,8 @@ function exportedOrUnsynced(db: Database, sql: string, args: SQLQueryBindings[],
 // past the cutoff that are not the newest of their (world, ref) by ts (ties to
 // the higher id). Scorecards read that newest ts as last_used, so it stays
 // whatever its age. ref and kind are the derived columns (log-row.ts), never
-// json_extract, which takes the first of a duplicated key. Bodies are selected
+// json_extract, which takes the first of a duplicated key; withDerivedColumns
+// fills any row an older writer left without them first. Bodies are selected
 // only when a world syncs.
 const compactCandidatesSql = (columns: "id" | "id, body"): string => `
 SELECT ${columns} FROM log_records WHERE stream = 'usage_events' AND (
@@ -71,9 +73,48 @@ ORDER BY id`;
  * migrate or import. */
 export function usageCompactionCandidates(cutoff: string, floors: ReadonlyMap<string, number>): number[] {
   const db = openState();
-  return floors.size === 0
-    ? (db.query(compactCandidatesSql("id")).all(cutoff) as { id: number }[]).map((r) => r.id)
-    : exportedOrUnsynced(db, compactCandidatesSql("id, body"), [cutoff], floors);
+  return withDerivedColumns(db, () =>
+    floors.size === 0
+      ? (db.query(compactCandidatesSql("id")).all(cutoff) as { id: number }[]).map((r) => r.id)
+      : exportedOrUnsynced(db, compactCandidatesSql("id, body"), [cutoff], floors),
+  );
+}
+
+/** Snapshot attempts before the read runs under the write lock instead. */
+const DERIVE_ATTEMPTS = 3;
+
+/** Run `read` on a view in which every row has its ref and kind. A schema 4
+ * process still holding a handle opened before the v5 migration inserts rows
+ * without them (cols NULL), so those are derived first, in a short BEGIN
+ * IMMEDIATE, and `read` runs in a read snapshot that holds none. If such a
+ * writer keeps racing in, the last attempt derives and reads under one write
+ * lock. Old writers are never refused: hooks must not block. */
+function withDerivedColumns<T>(db: Database, read: () => T): T {
+  const what = "the usage log cannot be compacted";
+  for (let attempt = 1; ; attempt++) {
+    const last = attempt >= DERIVE_ATTEMPTS;
+    db.run("BEGIN IMMEDIATE");
+    try {
+      deriveUnderived(db, what);
+      const out = last ? read() : undefined;
+      db.run("COMMIT");
+      if (last) return out as T;
+    } finally {
+      if (db.inTransaction) db.run("ROLLBACK");
+    }
+    // A deferred BEGIN: the first SELECT fixes the snapshot `read` sees too (WAL).
+    db.run("BEGIN");
+    try {
+      if (!hasUnderived(db)) {
+        const out = read();
+        db.run("COMMIT");
+        return out;
+      }
+      db.run("COMMIT");
+    } finally {
+      if (db.inTransaction) db.run("ROLLBACK");
+    }
+  }
 }
 
 // Nudge fires past the newest `bound`, with their bodies, read outside any write transaction.

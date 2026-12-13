@@ -9,7 +9,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import * as paths from "@sil/core/paths";
 import { hookIo } from "./hook-io.ts";
-import { insertLogRow } from "./log-row.ts";
+import { insertLogRow, StoredRecord } from "./log-row.ts";
 import { SCHEMA_VERSION } from "./migrations.ts";
 import { isSealedSegment, openSpillPath, SPILL_MAX_SEGMENTS, SPILL_SEAL_BYTES, spillDir } from "./spill.ts";
 import { type Stream, STREAMS } from "./stream-table.ts";
@@ -108,14 +108,11 @@ export function closeHookDb(): void {
   handles.clear();
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-
 /** Same row shape as appendRecord: the record's own string `world` wins, else
  * the world argument of a per-world stream. */
-function insertAll(db: Database, stream: Stream, records: Record<string, unknown>[], bodies: string[], fallbackWorld: string | null): void {
+function insertAll(db: Database, stream: Stream, stored: StoredRecord[], fallbackWorld: string | null): void {
   const now = new Date().toISOString();
-  records.forEach((record, i) => insertLogRow(db, stream, record, bodies[i]!, now, null, fallbackWorld));
+  for (const one of stored) insertLogRow(db, stream, one, now, null, fallbackWorld);
 }
 
 /** Write the records of one call. Same rules as `hookWriteBatch` with one group. */
@@ -132,7 +129,7 @@ export interface HookWriteGroup {
 interface PreparedGroup {
   index: number;
   stream: Stream;
-  records: Record<string, unknown>[];
+  stored: StoredRecord[];
   bodies: string[];
   world?: string;
 }
@@ -147,22 +144,17 @@ function prepareGroup(group: HookWriteGroup, index: number): PreparedGroup | "lo
     hookLog(`${stream.replace(/_/g, " ")} written without a world: dropped ${records.length} record(s)`);
     return "lost";
   }
-  const good: Record<string, unknown>[] = [];
-  const bodies: string[] = [];
+  const stored: StoredRecord[] = [];
   for (const record of records) {
-    let body: string | undefined;
     try {
-      body = isRecord(record) ? JSON.stringify(record) : undefined;
+      stored.push(StoredRecord.fromRecord(record));
     } catch {
-      body = undefined;
+      // Not a JSON object once serialized, or toJSON threw: counted as dropped below.
     }
-    if (body === undefined) continue;
-    good.push(record);
-    bodies.push(body);
   }
-  if (good.length < records.length) hookLog(`dropped a ${stream} record that is not a JSON object`);
-  if (good.length === 0) return "lost";
-  return { index, stream, records: good, bodies, world };
+  if (stored.length < records.length) hookLog(`dropped a ${stream} record that is not a JSON object`);
+  if (stored.length === 0) return "lost";
+  return { index, stream, stored, bodies: stored.map((s) => s.body), world };
 }
 
 // API note: a group with some non-object records commits the valid ones and
@@ -202,11 +194,11 @@ export function hookWriteBatch(groups: HookWriteGroup[], onLostGroup?: (index: n
 
   const { db } = handle;
   try {
-    const single = prepared.length === 1 && prepared[0]!.records.length === 1;
+    const single = prepared.length === 1 && prepared[0]!.stored.length === 1;
     if (!single) db.run("BEGIN IMMEDIATE");
     for (const group of prepared) {
       const fallbackWorld = STREAMS[group.stream].perWorld && group.world !== undefined ? group.world.normalize("NFC") : null;
-      insertAll(db, group.stream, group.records, group.bodies, fallbackWorld);
+      insertAll(db, group.stream, group.stored, fallbackWorld);
     }
     if (!single) db.run("COMMIT");
     return anyLost ? "lost" : "db";

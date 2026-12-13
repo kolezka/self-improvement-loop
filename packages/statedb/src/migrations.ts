@@ -3,7 +3,7 @@
 
 import type { Database } from "bun:sqlite";
 import { StateWriteError } from "@sil/core/errors";
-import { deriveColumns } from "./log-row.ts";
+import { deriveUnderived, hasUnderived } from "./log-row.ts";
 
 export interface Migration {
   version: number;
@@ -81,40 +81,25 @@ CREATE INDEX reflection_index_world ON reflection_index (dir_world, world, patte
 
 // Phase 5 (design 3.2 item 3, open question 8): ref and kind become columns
 // derived in JS, so a duplicated key resolves to its last value and a
-// non-string one to null, as on PostgreSQL. The usage index moves to the column.
+// non-string one to null, as on PostgreSQL. The usage index moves to the
+// column. `cols` marks a derived row; a schema 4 writer still holding a handle
+// leaves it NULL, and readers of the columns derive such rows first.
 const V5 = `
 ALTER TABLE log_records ADD COLUMN ref TEXT;
 ALTER TABLE log_records ADD COLUMN kind TEXT;
+ALTER TABLE log_records ADD COLUMN cols INTEGER;
 DROP INDEX log_records_usage_ref;
 CREATE INDEX log_records_usage_ref ON log_records (stream, world, ref, ts);
+CREATE INDEX log_records_underived ON log_records (id) WHERE cols IS NULL;
 `;
 
-/** Rows the v5 backfill reads per batch, so memory stays bounded on a big table. */
-export const BACKFILL_BATCH_ROWS = 5000;
+const V5_REFUSED = "loop state: cannot migrate to schema 5";
 
-/** Fill ref and kind of every existing row from its body, parsed in JS. Runs
- * inside the migration's transaction. A body JSON.parse refuses throws, so
- * the step rolls back instead of leaving a row without its columns. */
+/** Derive every existing row inside the migration's one write transaction,
+ * then refuse to commit if any row is still underived. */
 function backfillRefKind(db: Database): void {
-  const select = db.query("SELECT id, body FROM log_records WHERE id > ? ORDER BY id LIMIT ?");
-  const update = db.query("UPDATE log_records SET ref = ?, kind = ? WHERE id = ?");
-  let after = 0;
-  for (;;) {
-    const rows = select.all(after, BACKFILL_BATCH_ROWS) as { id: number; body: string }[];
-    if (rows.length === 0) return;
-    for (const row of rows) {
-      let value: unknown;
-      try {
-        value = JSON.parse(row.body);
-      } catch (error) {
-        throw new StateWriteError(`loop state: cannot migrate to schema 5 (log_records row ${row.id} has a body JSON.parse refuses: ${(error as Error).message})`);
-      }
-      if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
-      const d = deriveColumns(value as Record<string, unknown>, null);
-      if (d.ref !== null || d.kind !== null) update.run(d.ref, d.kind, row.id);
-    }
-    after = rows.at(-1)!.id;
-  }
+  deriveUnderived(db, V5_REFUSED);
+  if (hasUnderived(db)) throw new StateWriteError(`${V5_REFUSED} (a row is still underived after the backfill)`);
 }
 
 export const MIGRATIONS: readonly Migration[] = [

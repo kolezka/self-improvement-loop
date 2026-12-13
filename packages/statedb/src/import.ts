@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { assertOneHop, fsx, isSlug, StateReadError, StateWriteError, ValidationError } from "@sil/core";
-import { insertLogRow } from "./log-row.ts";
+import { insertLogRow, StoredRecord } from "./log-row.ts";
 import { openState, openStateReporting } from "./open.ts";
 import { listSpillSegments, openSpillPath, spillDir, spillPending } from "./spill.ts";
 import { legacyWorlds, type StoreName, type StoreRef, STORES } from "./stores.ts";
@@ -223,19 +223,13 @@ function importLines(db: Database, ref: StoreRef, importId: number, source: stri
       counts.blank += 1;
       continue;
     }
-    let value: unknown;
-    try {
-      value = JSON.parse(text);
-    } catch {
-      reject(piece, lineNo, "not JSON");
-      continue;
-    }
-    if (!isRecord(value)) {
-      reject(piece, lineNo, "not a JSON object");
+    const stored = StoredRecord.fromText(text);
+    if (typeof stored === "string") {
+      reject(piece, lineNo, stored);
       continue;
     }
     try {
-      insertLogRow(db, stream, value, text, now, importId, ref.world);
+      insertLogRow(db, stream, stored, now, importId, ref.world);
       counts.imported += 1;
     } catch (error) {
       // A constraint failure aborts only this statement, not the transaction.

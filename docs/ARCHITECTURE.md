@@ -137,9 +137,13 @@ adds the index `log_records_usage_ref`, on `(stream, world, ref, ts)` since
 schema 5). Since schema 5 every row also carries `ref` and `kind` columns,
 derived in JS from the parsed body by the one insert every writer goes through
 (`packages/statedb/src/log-row.ts`), the same derivation PostgreSQL uses: a
-duplicated key takes its last value, and a non-string value is null. Usage
-compaction groups and filters on those columns, never on `json_extract`, which
-takes the first of a duplicated key. `payload_samples` is the one per-world stream: for hook writes and legacy file
+duplicated key takes its last value, and a non-string value is null. Both read
+the body as stored, so a `toJSON` that rewrites a field is indexed as written.
+Usage compaction groups and filters on those columns, never on `json_extract`,
+which takes the first of a duplicated key. A `cols` marker is set on every
+derived row; a schema 4 process that opened its handle before the migration
+still inserts rows without it, and compaction derives those rows first instead
+of refusing the old writer. `payload_samples` is the one per-world stream: for hook writes and legacy file
 imports a row's `world` is the record's own `world` field, else the world of the
 file it came from. A bundle restore of `payloads/<w>.jsonl` is the exception: it
 sets the row's `world` to `w` whatever the body says, because the file's path
@@ -168,8 +172,9 @@ non-hook connection runs WAL, `synchronous=FULL`, a 2 s busy timeout and foreign
 keys on.
 `PRAGMA user_version` is the schema version (5: version 1 added the logs,
 version 2 the `docs` and `aliases` tables, version 3 the hook streams' index,
-version 4 the reflections index, version 5 the `ref` and `kind` columns,
-backfilled from each existing body); a newer one raises instead of being read.
+version 4 the reflections index, version 5 the `ref`, `kind` and `cols`
+columns, backfilled from each existing body in the migration's one write
+transaction); a newer one raises instead of being read.
 
 Hooks use their own opener, `@sil/statedb/hook`. `openForHook` opens an existing
 file read-write with a 25 ms busy timeout and `synchronous=NORMAL`, and returns

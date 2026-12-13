@@ -16,7 +16,7 @@ import {
   trimStream,
   usageCompactionCandidates,
 } from "../src/index.ts";
-import { insertLogRow, openState } from "../src/testing.ts";
+import { insertLogRow, openState, StoredRecord } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};
@@ -48,7 +48,7 @@ function seed(stream: Stream, n: number, body: (i: number) => Record<string, unk
   db.transaction(() => {
     for (let i = 0; i < n; i++) {
       const record = body(i);
-      insertLogRow(db, stream, record, JSON.stringify(record), "2026-01-01T00:00:00Z", null, null);
+      insertLogRow(db, stream, StoredRecord.fromRecord(record), "2026-01-01T00:00:00Z", null, null);
       ids.push((db.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id);
     }
   })();

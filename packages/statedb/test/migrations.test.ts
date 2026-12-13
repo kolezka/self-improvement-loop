@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { paths, StateWriteError } from "@sil/core";
 import { closeState, MIGRATIONS, SCHEMA_VERSION } from "../src/index.ts";
-import { BACKFILL_BATCH_ROWS } from "../src/migrations.ts";
+import { DERIVE_BATCH_ROWS } from "../src/log-row.ts";
 import { openState } from "../src/testing.ts";
 
 let tmp: string;
@@ -207,7 +207,8 @@ describe("schema v5", () => {
     v4Database(AWKWARD);
     const db = openState();
     expect(pragma(db, "user_version")).toBe(5);
-    expect(columns(db, "log_records")).toEqual(["id", "stream", "ts", "world", "body", "recorded_at", "import_id", "ref", "kind"]);
+    expect(columns(db, "log_records")).toEqual(["id", "stream", "ts", "world", "body", "recorded_at", "import_id", "ref", "kind", "cols"]);
+    expect(db.query("SELECT count(*) AS n FROM log_records WHERE cols IS NOT 1").get()).toEqual({ n: 0 });
     expect(refKind(db)).toEqual([
       { id: 1, ref: "skill:b", kind: null, body: AWKWARD[0]! },
       { id: 2, ref: "skill:c", kind: "hook_run", body: AWKWARD[1]! },
@@ -222,12 +223,27 @@ describe("schema v5", () => {
   });
 
   test("the backfill reaches every row past the first batch", () => {
-    const n = BACKFILL_BATCH_ROWS * 2 + 3;
+    const n = DERIVE_BATCH_ROWS * 2 + 3;
     v4Database(Array.from({ length: n }, (_, i) => JSON.stringify({ ref: `skill:${i}`, kind: "skill" })));
     const db = openState();
     const rows = db.query("SELECT id, ref FROM log_records ORDER BY id").all() as { id: number; ref: string | null }[];
     expect(rows).toHaveLength(n);
     expect(rows.filter((r, i) => r.ref !== `skill:${i}`)).toEqual([]);
+  });
+
+  test("the backfill reaches id 0, a negative id and an id past 2^53", () => {
+    v4Database([], (raw) => {
+      const insert = raw.query("INSERT INTO log_records (id, stream, ts, world, body, recorded_at) VALUES (CAST(? AS INTEGER), 'usage_events', NULL, NULL, ?, 'r')");
+      insert.run("0", '{"ref":"skill:zero"}');
+      insert.run("-5", '{"ref":"skill:negative"}');
+      insert.run("9007199254740995", '{"ref":"skill:big"}');
+    });
+    const db = openState();
+    expect(db.query("SELECT CAST(id AS TEXT) AS id, ref FROM log_records ORDER BY id").all()).toEqual([
+      { id: "-5", ref: "skill:negative" },
+      { id: "0", ref: "skill:zero" },
+      { id: "9007199254740995", ref: "skill:big" },
+    ]);
   });
 
   test("reopening a v5 database changes nothing", () => {
@@ -255,8 +271,7 @@ describe("schema v5", () => {
       error = caught;
     }
     expect(error).toBeInstanceOf(StateWriteError);
-    // The parser's own wording after the colon varies by engine version.
-    expect((error as Error).message).toStartWith("loop state: cannot migrate to schema 5 (log_records row 8 has a body JSON.parse refuses: ");
+    expect((error as Error).message).toBe("loop state: cannot migrate to schema 5 (log_records row 8 has a body JSON.parse refuses)");
     closeState();
     const raw = rawDb();
     try {

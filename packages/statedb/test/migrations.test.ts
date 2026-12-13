@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { paths, StateWriteError } from "@sil/core";
 import { closeState, MIGRATIONS, SCHEMA_VERSION } from "../src/index.ts";
+import { BACKFILL_BATCH_ROWS } from "../src/migrations.ts";
 import { openState } from "../src/testing.ts";
 
 let tmp: string;
@@ -48,7 +49,7 @@ function rawDb(): Database {
 }
 
 describe("schema v4", () => {
-  test("a v1 database upgrades to v4 and keeps its rows", () => {
+  test("a v1 database upgrades to the current version and keeps its rows", () => {
     const raw = rawDb();
     try {
       MIGRATIONS[0]!.up(raw);
@@ -69,7 +70,7 @@ describe("schema v4", () => {
 
     const db = openState();
     // The ladder runs on to the current version; this test pins what the upgrade kept.
-    expect(pragma(db, "user_version")).toBe(4);
+    expect(pragma(db, "user_version")).toBe(5);
     expect(tables(db)).toContain("docs");
     expect(tables(db)).toContain("aliases");
     expect(columns(db, "quarantine")).toContain("world");
@@ -86,9 +87,9 @@ describe("schema v4", () => {
     ]);
   });
 
-  test("a fresh database is v4 with the reflection index", () => {
+  test("a fresh database has the reflection index", () => {
     const db = openState();
-    expect(pragma(db, "user_version")).toBe(4);
+    expect(pragma(db, "user_version")).toBe(5);
     expect(tables(db)).toContain("docs");
     expect(tables(db)).toContain("aliases");
     expect(columns(db, "docs")).toEqual(["name", "world", "body", "updated_at"]);
@@ -104,7 +105,7 @@ const indexes = (db: Database): string[] =>
   (db.query("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]).map((r) => r.name);
 
 describe("schema v3", () => {
-  test("a v2 database upgrades through v3 to v4 and keeps its rows", () => {
+  test("a v2 database upgrades through v3 and keeps its rows", () => {
     const raw = rawDb();
     try {
       MIGRATIONS[0]!.up(raw);
@@ -126,7 +127,7 @@ describe("schema v3", () => {
     }
 
     const db = openState();
-    expect(pragma(db, "user_version")).toBe(4);
+    expect(pragma(db, "user_version")).toBe(5);
     expect(indexes(db)).toContain("log_records_usage_ref");
     expect(tables(db)).toContain("reflection_index");
     expect(db.query("SELECT id, store, world, original_path, state, lines_imported, started_at FROM legacy_imports").all()).toEqual([
@@ -147,17 +148,17 @@ describe("schema v3", () => {
   test("a fresh database has the usage index", () => {
     const db = openState();
     expect(indexes(db)).toContain("log_records_usage_ref");
-    expect(pragma(db, "user_version")).toBe(4);
+    expect(pragma(db, "user_version")).toBe(5);
   });
 
-  test("a v5 database is refused", () => {
+  test("a database newer than the build is refused", () => {
     const raw = rawDb();
     try {
-      raw.run("PRAGMA user_version = 5");
+      raw.run("PRAGMA user_version = 6");
     } finally {
       raw.close();
     }
-    expect(() => openState()).toThrow(new StateWriteError("loop state was written by a newer sil (schema 5, this build knows 4)"));
+    expect(() => openState()).toThrow(new StateWriteError("loop state was written by a newer sil (schema 6, this build knows 5)"));
   });
 
   test("the last ladder step is the build's version", () => {
@@ -169,5 +170,100 @@ describe("schema v3", () => {
   // without the other's step forever.
   test("the ladder is contiguous from 1 to the build's version", () => {
     expect(MIGRATIONS.map((m) => m.version)).toEqual(Array.from({ length: SCHEMA_VERSION }, (_, i) => i + 1));
+  });
+});
+
+/** A database at v4, as a 1.11 build left it, with `bodies` as raw usage rows. */
+function v4Database(bodies: string[], extra: (raw: Database) => void = () => {}): void {
+  const raw = rawDb();
+  try {
+    for (const step of MIGRATIONS.slice(0, 4)) step.up(raw);
+    raw.run("PRAGMA user_version = 4");
+    const insert = raw.query("INSERT INTO log_records (stream, ts, world, body, recorded_at) VALUES ('usage_events', NULL, NULL, ?, 'r')");
+    raw.transaction(() => {
+      for (const body of bodies) insert.run(body);
+    })();
+    extra(raw);
+  } finally {
+    raw.close();
+  }
+}
+
+const refKind = (db: Database): { id: number; ref: string | null; kind: string | null; body: string }[] =>
+  db.query("SELECT id, ref, kind, body FROM log_records ORDER BY id").all() as { id: number; ref: string | null; kind: string | null; body: string }[];
+
+const AWKWARD = [
+  '{"ts":"t","world":"w","ref":"skill:a","ref":"skill:b"}',
+  '{"ref":"skill:c","kind":"skill","kind":"hook_run"}',
+  '{"ref":7,"kind":"skill"}',
+  '{"ref":{"name":"skill:d"},"kind":["x"]}',
+  '{"ref":"skill:zażółć 🦀","kind":"użycie"}',
+  '{"ref":"skill:e","ref":7}',
+  '{"other":1}',
+];
+
+describe("schema v5", () => {
+  test("a v4 database gets ref and kind backfilled from the last value of each key", () => {
+    v4Database(AWKWARD);
+    const db = openState();
+    expect(pragma(db, "user_version")).toBe(5);
+    expect(columns(db, "log_records")).toEqual(["id", "stream", "ts", "world", "body", "recorded_at", "import_id", "ref", "kind"]);
+    expect(refKind(db)).toEqual([
+      { id: 1, ref: "skill:b", kind: null, body: AWKWARD[0]! },
+      { id: 2, ref: "skill:c", kind: "hook_run", body: AWKWARD[1]! },
+      { id: 3, ref: null, kind: "skill", body: AWKWARD[2]! },
+      { id: 4, ref: null, kind: null, body: AWKWARD[3]! },
+      { id: 5, ref: "skill:zażółć 🦀", kind: "użycie", body: AWKWARD[4]! },
+      { id: 6, ref: null, kind: null, body: AWKWARD[5]! },
+      { id: 7, ref: null, kind: null, body: AWKWARD[6]! },
+    ]);
+    const index = db.query("SELECT sql FROM sqlite_master WHERE name = 'log_records_usage_ref'").get() as { sql: string };
+    expect(index.sql).toBe("CREATE INDEX log_records_usage_ref ON log_records (stream, world, ref, ts)");
+  });
+
+  test("the backfill reaches every row past the first batch", () => {
+    const n = BACKFILL_BATCH_ROWS * 2 + 3;
+    v4Database(Array.from({ length: n }, (_, i) => JSON.stringify({ ref: `skill:${i}`, kind: "skill" })));
+    const db = openState();
+    const rows = db.query("SELECT id, ref FROM log_records ORDER BY id").all() as { id: number; ref: string | null }[];
+    expect(rows).toHaveLength(n);
+    expect(rows.filter((r, i) => r.ref !== `skill:${i}`)).toEqual([]);
+  });
+
+  test("reopening a v5 database changes nothing", () => {
+    v4Database(AWKWARD);
+    const first = refKind(openState());
+    closeState();
+    const db = openState();
+    expect(pragma(db, "user_version")).toBe(5);
+    expect(refKind(db)).toEqual(first);
+  });
+
+  test("a body JSON.parse refuses stops the step and leaves the database at v4", () => {
+    // No writer stores such a body; the v3 index and the CHECK both refuse
+    // one, so the fixture drops the index and switches the check off.
+    v4Database(AWKWARD, (raw) => {
+      raw.run("DROP INDEX log_records_usage_ref");
+      raw.run("CREATE INDEX log_records_usage_ref ON log_records (stream, world, ts)");
+      raw.run("PRAGMA ignore_check_constraints = ON");
+      raw.run(`INSERT INTO log_records (stream, ts, world, body, recorded_at) VALUES ('usage_events', NULL, NULL, '{"ref":', 'r')`);
+    });
+    let error: unknown = null;
+    try {
+      openState();
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(StateWriteError);
+    // The parser's own wording after the colon varies by engine version.
+    expect((error as Error).message).toStartWith("loop state: cannot migrate to schema 5 (log_records row 8 has a body JSON.parse refuses: ");
+    closeState();
+    const raw = rawDb();
+    try {
+      expect(pragma(raw, "user_version")).toBe(4);
+      expect(columns(raw, "log_records")).not.toContain("ref");
+    } finally {
+      raw.close();
+    }
   });
 });

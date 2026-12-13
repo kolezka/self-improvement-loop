@@ -1,7 +1,7 @@
 // The PostgreSQL schema ladder for loop state (design section 3.1). Its own
 // version numbers, kept in meta.schema_version: the ladder mirrors the SQLite
-// tables of migrations.ts at SQLite version 4, plus the `ref` and `kind`
-// columns the writer fills in JS (section 3.2 item 3). Pure strings and no
+// tables of migrations.ts at SQLite version 5, whose `ref` and `kind`
+// columns the writer fills in JS (section 3.2 item 3, log-row.ts). Pure strings and no
 // imports, so the worker and the tests can load it.
 
 /** A schema name is spliced into SQL. Config validates it with the same rule. */
@@ -24,7 +24,7 @@ export const writerLockKey = (schema: string): string => `hashtextextended('sil.
 export const writeOpener = (schema: string): string =>
   `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '2s'; SELECT pg_advisory_xact_lock(${writerLockKey(schema)})`;
 
-/** Ladder step 1: every table of SQLite version 4. Identity sequences use
+/** Ladder step 1: every table of SQLite version 5. Identity sequences use
  * CACHE 1 so ids come out one at a time after the writer lock; the trigger
  * on log_records and legacy_imports takes that lock for every insert, so ids
  * are handed out in commit order whoever the writer is. */

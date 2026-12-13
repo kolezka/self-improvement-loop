@@ -9,6 +9,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import * as paths from "@sil/core/paths";
 import { hookIo } from "./hook-io.ts";
+import { insertLogRow } from "./log-row.ts";
 import { SCHEMA_VERSION } from "./migrations.ts";
 import { isSealedSegment, openSpillPath, SPILL_MAX_SEGMENTS, SPILL_SEAL_BYTES, spillDir } from "./spill.ts";
 import { type Stream, STREAMS } from "./stream-table.ts";
@@ -113,13 +114,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 /** Same row shape as appendRecord: the record's own string `world` wins, else
  * the world argument of a per-world stream. */
 function insertAll(db: Database, stream: Stream, records: Record<string, unknown>[], bodies: string[], fallbackWorld: string | null): void {
-  const insert = db.query("INSERT INTO log_records (stream, ts, world, body, recorded_at, import_id) VALUES (?, ?, ?, ?, ?, NULL)");
   const now = new Date().toISOString();
-  records.forEach((record, i) => {
-    const ts = typeof record["ts"] === "string" ? record["ts"] : null;
-    const world = typeof record["world"] === "string" ? record["world"].normalize("NFC") : fallbackWorld;
-    insert.run(stream, ts, world, bodies[i]!, now);
-  });
+  records.forEach((record, i) => insertLogRow(db, stream, record, bodies[i]!, now, null, fallbackWorld));
 }
 
 /** Write the records of one call. Same rules as `hookWriteBatch` with one group. */

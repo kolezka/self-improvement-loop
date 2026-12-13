@@ -2,6 +2,8 @@
 // in order, and PRAGMA user_version records the last one applied.
 
 import type { Database } from "bun:sqlite";
+import { StateWriteError } from "@sil/core/errors";
+import { deriveColumns } from "./log-row.ts";
 
 export interface Migration {
   version: number;
@@ -77,11 +79,56 @@ CREATE TABLE reflection_index (
 CREATE INDEX reflection_index_world ON reflection_index (dir_world, world, pattern);
 `;
 
+// Phase 5 (design 3.2 item 3, open question 8): ref and kind become columns
+// derived in JS, so a duplicated key resolves to its last value and a
+// non-string one to null, as on PostgreSQL. The usage index moves to the column.
+const V5 = `
+ALTER TABLE log_records ADD COLUMN ref TEXT;
+ALTER TABLE log_records ADD COLUMN kind TEXT;
+DROP INDEX log_records_usage_ref;
+CREATE INDEX log_records_usage_ref ON log_records (stream, world, ref, ts);
+`;
+
+/** Rows the v5 backfill reads per batch, so memory stays bounded on a big table. */
+export const BACKFILL_BATCH_ROWS = 5000;
+
+/** Fill ref and kind of every existing row from its body, parsed in JS. Runs
+ * inside the migration's transaction. A body JSON.parse refuses throws, so
+ * the step rolls back instead of leaving a row without its columns. */
+function backfillRefKind(db: Database): void {
+  const select = db.query("SELECT id, body FROM log_records WHERE id > ? ORDER BY id LIMIT ?");
+  const update = db.query("UPDATE log_records SET ref = ?, kind = ? WHERE id = ?");
+  let after = 0;
+  for (;;) {
+    const rows = select.all(after, BACKFILL_BATCH_ROWS) as { id: number; body: string }[];
+    if (rows.length === 0) return;
+    for (const row of rows) {
+      let value: unknown;
+      try {
+        value = JSON.parse(row.body);
+      } catch (error) {
+        throw new StateWriteError(`loop state: cannot migrate to schema 5 (log_records row ${row.id} has a body JSON.parse refuses: ${(error as Error).message})`);
+      }
+      if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
+      const d = deriveColumns(value as Record<string, unknown>, null);
+      if (d.ref !== null || d.kind !== null) update.run(d.ref, d.kind, row.id);
+    }
+    after = rows.at(-1)!.id;
+  }
+}
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, up: (db) => db.run(V1) },
   { version: 2, up: (db) => db.run(V2) },
   { version: 3, up: (db) => db.run(V3) },
   { version: 4, up: (db) => db.run(V4) },
+  {
+    version: 5,
+    up: (db) => {
+      db.run(V5);
+      backfillRefKind(db);
+    },
+  },
 ];
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;

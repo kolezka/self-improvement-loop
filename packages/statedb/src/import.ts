@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { assertOneHop, fsx, isSlug, StateReadError, StateWriteError, ValidationError } from "@sil/core";
+import { insertLogRow } from "./log-row.ts";
 import { openState, openStateReporting } from "./open.ts";
 import { listSpillSegments, openSpillPath, spillDir, spillPending } from "./spill.ts";
 import { legacyWorlds, type StoreName, type StoreRef, STORES } from "./stores.ts";
@@ -204,7 +205,6 @@ function importLines(db: Database, ref: StoreRef, importId: number, source: stri
   const pieces = bytes.subarray(offset).toString("utf8").split("\n");
   if (pieces.at(-1) === "") pieces.pop();
   const now = new Date().toISOString();
-  const insert = db.query("INSERT INTO log_records (stream, ts, world, body, recorded_at, import_id) VALUES (?, ?, ?, ?, ?, ?)");
   // A bad line has no trusted world of its own: a global stream's quarantine row
   // has none, a per-world stream's gets the world of the file.
   const quarantine = db.query(
@@ -234,10 +234,8 @@ function importLines(db: Database, ref: StoreRef, importId: number, source: stri
       reject(piece, lineNo, "not a JSON object");
       continue;
     }
-    const ts = typeof value["ts"] === "string" ? value["ts"] : null;
-    const world = typeof value["world"] === "string" ? value["world"].normalize("NFC") : ref.world;
     try {
-      insert.run(stream, ts, world, text, now, importId);
+      insertLogRow(db, stream, value, text, now, importId, ref.world);
       counts.imported += 1;
     } catch (error) {
       // A constraint failure aborts only this statement, not the transaction.

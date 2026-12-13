@@ -46,16 +46,18 @@ function exportedOrUnsynced(db: Database, sql: string, args: SQLQueryBindings[],
 // Rows compaction deletes: hook_run rows, rows with no string ts, and rows
 // past the cutoff that are not the newest of their (world, ref) by ts (ties to
 // the higher id). Scorecards read that newest ts as last_used, so it stays
-// whatever its age. Bodies are selected only when a world syncs.
+// whatever its age. ref and kind are the derived columns (log-row.ts), never
+// json_extract, which takes the first of a duplicated key. Bodies are selected
+// only when a world syncs.
 const compactCandidatesSql = (columns: "id" | "id, body"): string => `
 SELECT ${columns} FROM log_records WHERE stream = 'usage_events' AND (
-  json_extract(body, '$.kind') = 'hook_run'
+  kind = 'hook_run'
   OR ts IS NULL
   OR (ts < ?1 AND id NOT IN (
     SELECT id FROM (
-      SELECT id, row_number() OVER (PARTITION BY world, json_extract(body, '$.ref') ORDER BY ts DESC, id DESC) AS rank
+      SELECT id, row_number() OVER (PARTITION BY world, ref ORDER BY ts DESC, id DESC) AS rank
       FROM log_records
-      WHERE stream = 'usage_events' AND ts IS NOT NULL AND json_extract(body, '$.kind') IS NOT 'hook_run'
+      WHERE stream = 'usage_events' AND ts IS NOT NULL AND kind IS NOT 'hook_run'
     ) WHERE rank = 1
   ))
 )

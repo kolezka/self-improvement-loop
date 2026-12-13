@@ -230,6 +230,36 @@ const retention: ContractSuite = {
       const ids = idsOf("usage_events");
       expect(usageCompactionCandidates("2026-06-01T00:00:00Z", new Map())).toEqual([ids[0]!, ids[3]!]);
     });
+
+    // Design open question 8: a duplicated `ref` or `kind` resolves to its
+    // last value, as JSON.parse reads it. Only raw JSONL can carry one.
+    test("usage compaction groups a duplicated ref by its last value", () => {
+      const jsonl = [
+        '{"ts":"2026-01-01T00:00:00Z","world":"alpha","ref":"skill:a","ref":"skill:b"}',
+        '{"ts":"2026-01-02T00:00:00Z","world":"alpha","ref":"skill:b"}',
+      ].join("\n");
+      expect(replaceStream("usage_events", jsonl, "bundle", true)).toEqual({ written: true, imported: 2, quarantined: 0 });
+      const ids = idsOf("usage_events");
+      expect(usageCompactionCandidates("2026-06-01T00:00:00Z", new Map())).toEqual([ids[0]!]);
+    });
+
+    test("usage compaction reads a duplicated kind by its last value", () => {
+      const jsonl = [
+        '{"ts":"2026-12-01T00:00:00Z","world":"alpha","ref":"skill:c","kind":"skill","kind":"hook_run"}',
+        '{"ts":"2026-12-01T00:00:00Z","world":"alpha","ref":"skill:d","kind":"hook_run","kind":"skill"}',
+      ].join("\n");
+      expect(replaceStream("usage_events", jsonl, "bundle", true)).toEqual({ written: true, imported: 2, quarantined: 0 });
+      const ids = idsOf("usage_events");
+      expect(usageCompactionCandidates("2026-06-01T00:00:00Z", new Map())).toEqual([ids[0]!]);
+    });
+
+    test("usage compaction treats a non-string ref as no ref", () => {
+      appendRecord("usage_events", { ts: "2026-01-01T00:00:00Z", world: "alpha", ref: 7 });
+      appendRecord("usage_events", { ts: "2026-01-02T00:00:00Z", world: "alpha", ref: { name: "skill:e" } });
+      appendRecord("usage_events", { ts: "2026-01-03T00:00:00Z", world: "alpha" });
+      const ids = idsOf("usage_events");
+      expect(usageCompactionCandidates("2026-06-01T00:00:00Z", new Map())).toEqual([ids[0]!, ids[1]!]);
+    });
   },
 };
 

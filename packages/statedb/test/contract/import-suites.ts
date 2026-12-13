@@ -12,6 +12,7 @@ import {
   appendRecord,
   closeState,
   exportLegacy,
+  importAll,
   type ImportIo,
   migrateLegacy,
   readRecords,
@@ -478,6 +479,25 @@ const spill: ContractSuite = {
       expect(rows.map((r) => [r.state, r.lines_imported])).toEqual([["verified", 2], ["verified", 1]]);
       expect(rows.every((r) => r.size === statSync(r.backup_path!).size)).toBe(true);
       expect(stateStatus().imports.every((i) => i.backupCheck === "ok")).toBe(true);
+    });
+
+    test("a backup recheck that fails reports nothing it rolled back", () => {
+      touch();
+      const open = join(spillDirOf(STREAMS.usage_events.legacyPath(null)), "current.jsonl");
+      seedRaw(open, '{"h":1}\n');
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }]);
+      seedRaw(open, '{"h":2}\n');
+      expect(readRecords("usage_events", "strict").records).toEqual([{ h: 1 }, { h: 2 }]);
+      const [older, newer] = probe().importRows("usage_events");
+      // Both backups grow; the older one's ledger update will fail, after the newer one's tail went in.
+      appendFileSync(older!.backup_path!, '{"h":3}\n');
+      appendFileSync(newer!.backup_path!, '{"h":4}\n');
+      probe().failImportUpdate(older!.id);
+      seedRaw(open, '{"h":5}\n');
+      const result = importAll();
+      expect(result.outcomes).toEqual([]);
+      expect(result.failures.map((f) => f.store)).toEqual(["usage_events"]);
+      expect(probe().rowCount("usage_events")).toBe(2);
     });
 
     test("a per-world spill imports under its world and only that world", () => {

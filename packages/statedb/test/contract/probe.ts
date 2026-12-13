@@ -50,6 +50,8 @@ export interface Probe {
   failBodies(marker: string): void;
   /** The database silently skips (stores nothing, raises nothing) every log_records insert whose body contains `marker`. */
   skipBodies(marker: string): void;
+  /** The database fails, with an error that is not a content error, any update of legacy_imports row `id`. */
+  failImportUpdate(id: number): void;
   /** Run `fn` right after each COMMIT the import protocol sends. Returns the undo. */
   onCommit(fn: () => void): () => void;
   /** Environment a child sil process needs to reach this backend, on top of the SIL dirs. */
@@ -123,6 +125,7 @@ function sqliteProbe(): Probe {
       ddl(`CREATE TRIGGER test_reject_${marker} BEFORE INSERT ON log_records WHEN NEW.body LIKE '%${marker}%' BEGIN SELECT RAISE(ABORT, 'rejected'); END`),
     // json() on bad text is a plain SQLITE_ERROR, not a constraint.
     skipBodies: (marker) => ddl(`CREATE TRIGGER test_skip_${marker} BEFORE INSERT ON log_records WHEN NEW.body LIKE '%${marker}%' BEGIN SELECT RAISE(IGNORE); END`),
+    failImportUpdate: (id) => ddl(`CREATE TRIGGER test_fail_update_${id} BEFORE UPDATE ON legacy_imports WHEN OLD.id = ${id} BEGIN SELECT json('not json'); END`),
     failBodies: (marker) => ddl(`CREATE TRIGGER test_fail_${marker} BEFORE INSERT ON log_records WHEN NEW.body LIKE '%${marker}%' BEGIN SELECT json('not json'); END`),
     onCommit: (fn) => {
       const db = openState();
@@ -177,6 +180,10 @@ function postgresProbe(schema: string): Probe {
       void run(`CREATE FUNCTION ${q(`test_skip_${marker}`)}() RETURNS trigger LANGUAGE plpgsql AS $fn$
         BEGIN IF NEW.body LIKE '%${marker}%' THEN RETURN NULL; END IF; RETURN NEW; END $fn$;
         CREATE TRIGGER test_skip_${marker} BEFORE INSERT ON ${q("log_records")} FOR EACH ROW EXECUTE FUNCTION ${q(`test_skip_${marker}`)}()`),
+    failImportUpdate: (id) =>
+      void run(`CREATE FUNCTION ${q(`test_fail_update_${id}`)}() RETURNS trigger LANGUAGE plpgsql AS $fn$
+        BEGIN IF OLD.id = ${id} THEN RAISE EXCEPTION 'injected ledger failure' USING ERRCODE = 'P0001'; END IF; RETURN NEW; END $fn$;
+        CREATE TRIGGER test_fail_update_${id} BEFORE UPDATE ON ${q("legacy_imports")} FOR EACH ROW EXECUTE FUNCTION ${q(`test_fail_update_${id}`)}()`),
     // P0001, raise_exception: neither class 23 nor class 22.
     failBodies: (marker) =>
       void run(`CREATE FUNCTION ${q(`test_fail_${marker}`)}() RETURNS trigger LANGUAGE plpgsql AS $fn$

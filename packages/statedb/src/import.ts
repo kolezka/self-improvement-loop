@@ -490,12 +490,15 @@ function sweepBackups(db: ImportDb, ref: StoreRef, outcomes: ImportOutcome[]): b
       db.commit();
       return false;
     }
+    // Reported only once committed: a later failure rolls every tail back.
+    const done: ImportOutcome[] = [];
     for (const row of db.recentBackups(ref, RECHECKED_BACKUPS)) {
       const counts: Counts = { imported: 0, quarantined: 0, blank: 0 };
       importGrownBackup(db, ref, row.id, counts);
-      if (counts.imported + counts.quarantined + counts.blank > 0) outcomes.push({ store: ref.store, world: ref.world, ...counts, backupPath: row.backup_path! });
+      if (counts.imported + counts.quarantined + counts.blank > 0) done.push({ store: ref.store, world: ref.world, ...counts, backupPath: row.backup_path! });
     }
     db.commit();
+    outcomes.push(...done);
     return true;
   } catch (error) {
     fail(db, ref, error, null, startedAt);

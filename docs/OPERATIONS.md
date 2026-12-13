@@ -1025,7 +1025,9 @@ any other value keeps verification. Precedence:
   config error naming both variables: a CA file that is never checked would
   read as verification.
 - It beats the DSN's `sslmode`, `sslmode=disable` included: TLS stays on.
-- Over a unix socket TLS stays off, as below.
+- Over a unix socket TLS stays off, as below. A socket DSN that asks for
+  `sslmode=require`, `verify-ca` or `verify-full` is still a config error, flag
+  or not.
 
 `sil state status` prints `tls: unverified` (`"tls": "unverified"` with
 `--json`) while it is on, and `verified` or `off` otherwise. `sil state

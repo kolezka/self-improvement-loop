@@ -3,17 +3,42 @@
 // selects (select.ts). Documentation of each contract lives on the SQLite
 // implementation it was written for.
 
+import { StateWriteError } from "@sil/core";
 import type { DocMode } from "./docs.ts";
+import { spillWrite } from "./hook.ts";
 import type { ImportAllResult, ImportOutcome } from "./import.ts";
+import { StoredRecord } from "./log-row.ts";
+import { spillable } from "./pg-errors.ts";
 import type { ReflectionIndexRow, ReflectionIndexUpsert } from "./reflection-index.ts";
 import { stateBackend } from "./select.ts";
 import type { ExportLegacyResult, QuarantineEntry, StateStatus } from "./status.ts";
 import type { DocName, StoreName, StoreRef } from "./stores.ts";
 import type { ReadMode, ReadResult, ReplaceResult } from "./streams.ts";
-import type { Stream } from "./stream-table.ts";
+import { type Stream, STREAMS } from "./stream-table.ts";
 
 export function appendRecord(stream: Stream, record: Record<string, unknown>, world?: string): void {
   stateBackend().appendRecord(stream, record, world);
+}
+
+/** appendRecord for a short process nobody waits on (design 2.5): when
+ * postgres is out of reach and the insert was never sent (refused connect,
+ * failed DNS, a schema that refuses the handle), the record goes to the
+ * stream's spill file instead, for the next import. An unknown outcome (sent,
+ * then the reply was lost) is never spilled, since the row may have
+ * committed: it throws, as any other failure does. A spill that cannot be
+ * written throws StateWriteError. SQLite never spills here. */
+export function appendRecordOrSpill(stream: Stream, record: Record<string, unknown>, world?: string): "db" | "spilled" {
+  try {
+    appendRecord(stream, record, world);
+    return "db";
+  } catch (error) {
+    if (!spillable(error)) throw error;
+    const label = STREAMS[stream].label(world === undefined ? null : world.normalize("NFC"));
+    if (!spillWrite(stream, [StoredRecord.fromRecord(record).body], world)) {
+      throw new StateWriteError(`${label} cannot be written (postgres is out of reach and the spill file cannot be written)`);
+    }
+    return "spilled";
+  }
 }
 
 export function readRecords(stream: Stream, mode: ReadMode, world?: string): ReadResult {

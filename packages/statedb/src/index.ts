@@ -4,6 +4,7 @@
 
 export {
   appendRecord,
+  appendRecordOrSpill,
   checkStateBackend,
   closeState,
   configuredBackendKind,

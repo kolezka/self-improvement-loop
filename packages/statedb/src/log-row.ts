@@ -76,7 +76,8 @@ const INSERT_SQL =
   "INSERT INTO log_records (stream, ts, world, body, recorded_at, import_id, ref, kind, cols) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)";
 
 /** The only INSERT into SQLite's log_records: every writer (append, replace,
- * hook batch, legacy and spill import) passes through here. */
+ * hook batch, legacy and spill import) passes through here. Returns the rows
+ * the database stored: 0 when a trigger skipped it. */
 export function insertLogRow(
   db: Database,
   stream: string,
@@ -85,9 +86,9 @@ export function insertLogRow(
   importId: number | null,
   fallbackWorld: string | null,
   pinWorld = false,
-): void {
+): number {
   const d = deriveColumns(stored, fallbackWorld, pinWorld);
-  db.query(INSERT_SQL).run(stream, d.ts, d.world, stored.body, recordedAt, importId, d.ref, d.kind);
+  return db.query(INSERT_SQL).run(stream, d.ts, d.world, stored.body, recordedAt, importId, d.ref, d.kind).changes;
 }
 
 /** Whether any row (of `stream`, when given) still waits for its columns. Uses the partial index. */

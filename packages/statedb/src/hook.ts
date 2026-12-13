@@ -1,12 +1,17 @@
 // The command hook's only way into loop state (design D4, D5): an opener that
 // never blocks, creates or migrates, a writer that spills on any database
 // failure, and the spill writer. A hook never writes `P` itself: a 1.3.0 hook
-// may rename its rotated tail over it. Closure: bun:sqlite, @sil/core/paths,
-// the pure stream table and spill helpers. Never open.ts, import.ts or status.ts.
+// may rename its rotated tail over it. When the hook snapshot names any
+// backend but SQLite, the opener opens nothing and every write spills
+// (design 2.4): a hook never reaches a network database, and never writes a
+// stale SQLite file on a postgres host. Closure: bun:sqlite, @sil/core/paths,
+// the pure snapshot coercion, the stream table and spill helpers. Never
+// open.ts, import.ts, status.ts or anything postgres.
 
 import { Database } from "bun:sqlite";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { coerceStateBackend } from "@sil/core/hook-snapshot";
 import * as paths from "@sil/core/paths";
 import { hookIo } from "./hook-io.ts";
 import { insertLogRow, StoredRecord } from "./log-row.ts";
@@ -73,15 +78,44 @@ function dropHandle(db: Database | null): void {
   }
 }
 
-/** The hook's handle on loop state, or null: missing file, another schema
- * version, a moved STATE dir, or any error. Never throws, never creates,
- * migrates or imports, never sets journal_mode. Cached per process, null too. */
+/** The backend the hook snapshot names: no snapshot (before sil init) and a
+ * snapshot without the field are SQLite. A snapshot that cannot be read or
+ * parsed names none, and the hook then spills: spill files are imported by
+ * either backend, a database file is not. */
+function snapshotBackend(): "sqlite" | "other" | "unknown" {
+  let text: string;
+  try {
+    text = readFileSync(paths.hookSnapshotFile(), "utf8");
+  } catch (error) {
+    return isEnoent(error) ? "sqlite" : "unknown";
+  }
+  let obj: unknown;
+  try {
+    obj = JSON.parse(text);
+  } catch {
+    return "unknown";
+  }
+  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return "unknown";
+  return coerceStateBackend((obj as Record<string, unknown>)["state_backend"]) === "sqlite" ? "sqlite" : "other";
+}
+
+/** The hook's handle on loop state, or null: a snapshot that names another
+ * backend or none, a missing file, another schema version, a moved STATE
+ * dir, or any error. Never throws, never creates, migrates or imports, never
+ * sets journal_mode. Cached per process, null too. */
 export function openForHook(): HookDb | null {
   let path = "";
   let db: Database | null = null;
   try {
     path = resolve(paths.loopStateDb());
     if (handles.has(path)) return handles.get(path) ?? null;
+    const backend = snapshotBackend();
+    if (backend !== "sqlite") {
+      // On postgres spilling is the normal path, so it is not logged.
+      if (backend === "unknown") hookLog("hook snapshot names no state backend, spilling");
+      handles.set(path, null);
+      return null;
+    }
     db = new Database(path, { readwrite: true, create: false });
     db.run(`PRAGMA busy_timeout = ${HOOK_BUSY_TIMEOUT_MS}`);
     db.run("PRAGMA synchronous = NORMAL");

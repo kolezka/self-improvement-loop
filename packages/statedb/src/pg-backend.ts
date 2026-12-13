@@ -1,9 +1,10 @@
-// The PostgreSQL backend (design Phase 3): streams, documents, aliases, the
-// reflections index and retention, each written as one statement wherever
-// one will do (section 2.1), run on the one reserved connection the worker
-// owns (pg-bridge.ts). Import, status, quarantine listing and the legacy
-// export are Phase 4 and refuse here. Pending legacy and spill files are not
-// imported by this backend yet either; Phase 4 adds that too.
+// The PostgreSQL backend (design Phases 3 and 4): streams, documents,
+// aliases, the reflections index and retention, each written as one
+// statement wherever one will do (section 2.1), run on the one reserved
+// connection the worker owns (pg-bridge.ts). Legacy and spill import, status,
+// quarantine and the legacy export run the shared protocol of import.ts and
+// status.ts on the statements of pg-import.ts. As on SQLite, every operation
+// on a store first imports that store's pending legacy and spill files.
 //
 // Errors keep the three outcomes of section 2.3 apart: not sent (safe to
 // retry or spill), outcome unknown (sent, then the reply was lost, a bridge
@@ -15,60 +16,28 @@
 import { assertOneHop, ConfigError, isSlug, StateReadError, StateWriteError, ValidationError } from "@sil/core";
 import { driverUrl, type PgTls, tlsOption } from "@sil/core/pg-url";
 import type { Capability, StateBackend } from "./backend.ts";
-import { type DocMode, quarantinedMessage, storeRef } from "./docs.ts";
-import { capRaw } from "./import.ts";
+import { type DocMode, quarantinedMessage, storeRef, strictStoreImportError } from "./docs.ts";
+import { capRaw, type ImportAllResult, importAllWith, ImportError, type ImportOutcome, importStoreWith, isPending, reasonOf, unreachableResult } from "./import.ts";
 import { type Derived, deriveColumns, StoredRecord } from "./log-row.ts";
-import { BridgeFailure, PgBridge, WorkerError } from "./pg-bridge.ts";
+import { PgBridge } from "./pg-bridge.ts";
+import { classify, PgStateReadError, PgStateWriteError } from "./pg-errors.ts";
 import type { Step, StepResult } from "./pg-protocol.ts";
 import { checkSchemaName, writeOpener } from "./pg-schema.ts";
 import type { ReflectionIndexRow, ReflectionIndexUpsert } from "./reflection-index.ts";
-import { type DocName, STORES, type StoreRef, worldKey } from "./stores.ts";
-import { logStateOnce, type ReadMode, type ReadResult, type ReplaceResult } from "./streams.ts";
+import { PgStateSql } from "./pg-import.ts";
+import { type ExportLegacyResult, exportLegacyWith, type QuarantineEntry, quarantineLabel, type StateStatus, stateStatusWith } from "./status.ts";
+import { type DocName, type StoreName, STORES, type StoreRef, worldKey } from "./stores.ts";
+import { logStateOnce, type ReadMode, type ReadResult, type ReplaceResult, strictImportError } from "./streams.ts";
 import { type Stream, STREAMS } from "./stream-table.ts";
 
-/** What this backend serves in Phase 3. import and status join in Phase 4. */
-export const PG_CAPABILITIES: readonly Capability[] = ["streams", "docs", "aliases", "reflection_index", "retention"];
+/** Every capability: import and status joined in Phase 4. */
+export const PG_CAPABILITIES: readonly Capability[] = ["streams", "docs", "aliases", "reflection_index", "retention", "import", "status"];
+
+export { type PgFailure, type PgOutcome, PgStateReadError, PgStateWriteError } from "./pg-errors.ts";
 
 /** PEM file with the CA of the state database's server certificate. The state
  * login can write, so there is no switch to skip verification (design 4.3). */
 export const STATE_PG_CA_FILE_ENV = "SIL_STATE_PG_CA_FILE";
-
-export type PgOutcome = "not_sent" | "unknown" | "rolled_back";
-
-/** What a failed postgres call means for the caller (design 2.3). */
-export interface PgFailure {
-  outcome: PgOutcome;
-  /** Lock timeout: the postgres twin of SQLITE_BUSY. */
-  busy: boolean;
-}
-
-export class PgStateReadError extends StateReadError implements PgFailure {
-  constructor(
-    message: string,
-    readonly outcome: PgOutcome,
-    readonly busy: boolean,
-    /** The handle refused: the schema is not ready (design 3.5). Even a
-     * tolerant read throws this, so a refusal never reads as empty state. */
-    readonly refused = false,
-  ) {
-    super(message);
-  }
-}
-
-export class PgStateWriteError extends StateWriteError implements PgFailure {
-  constructor(
-    message: string,
-    readonly outcome: PgOutcome,
-    readonly busy: boolean,
-  ) {
-    super(message);
-  }
-}
-
-/** A Phase 4 operation called on this backend. */
-export class NotOnPostgres extends Error {
-  override name = "NotOnPostgres";
-}
 
 export interface PgTuning {
   /** Release the reservation after this long without a call (design 2.3). */
@@ -110,37 +79,6 @@ function connectUrl(dsn: string, socketPath: string | null): string {
   url.searchParams.delete("path");
   url.searchParams.delete("host");
   return url.toString();
-}
-
-interface Classified extends PgFailure {
-  reason: string;
-  refused?: boolean;
-  /** A read may run again on a fresh connection. */
-  retry: boolean;
-}
-
-const BUSY_SQLSTATE = "55P03";
-
-function classify(error: unknown): Classified {
-  if (error instanceof BridgeFailure) {
-    return error.kind === "spawn"
-      ? { outcome: "not_sent", busy: false, retry: false, reason: error.message }
-      : { outcome: "unknown", busy: false, retry: false, reason: `outcome unknown: ${error.message}` };
-  }
-  if (error instanceof WorkerError) {
-    const f = error.failure;
-    if (f.stage === "connect") return { outcome: "not_sent", busy: false, retry: false, reason: `cannot connect to postgres: ${f.message}` };
-    if (f.stage === "ready") {
-      return f.notReady
-        ? { outcome: "not_sent", busy: false, retry: false, refused: true, reason: `postgres loop state is not ready: ${f.message}` }
-        : { outcome: "not_sent", busy: false, retry: true, reason: `postgres connection lost before the request: ${f.message}` };
-    }
-    if (f.lost) return { outcome: "unknown", busy: false, retry: true, reason: `outcome unknown, postgres connection lost: ${f.message}` };
-    if (f.sqlstate === BUSY_SQLSTATE) return { outcome: "rolled_back", busy: true, retry: false, reason: "busy: another writer held the lock past the lock timeout" };
-    return { outcome: "rolled_back", busy: false, retry: false, reason: `postgres error ${f.sqlstate ?? f.code ?? "unknown"}: ${f.message}` };
-  }
-  if (error instanceof StateReadError || error instanceof StateWriteError) return { outcome: "not_sent", busy: false, retry: false, reason: error.message };
-  return { outcome: "not_sent", busy: false, retry: false, reason: error instanceof Error ? error.message : "unknown error" };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -292,10 +230,12 @@ export class PostgresBackend implements StateBackend {
     return this.run(steps, false);
   }
 
-  /** Release the connection now, pinned or not. The next call reconnects. */
+  /** Release the connection now, pinned or not. The next call reconnects,
+   * and imports what is pending first, as a new SQLite handle does. */
   close(): void {
     const bridge = this.bridge;
     this.bridge = null;
+    this.opened = false;
     bridge?.close();
   }
 
@@ -310,12 +250,16 @@ export class PostgresBackend implements StateBackend {
   }
 
   private run(steps: Step[], tx: boolean): StepResult[] {
+    return this.runIn(steps, tx, null, false).results;
+  }
+
+  private runIn(steps: Step[], tx: boolean, session: string | null, hold: boolean): { results: StepResult[]; session: string | null } {
     const s = this.s;
     this.bridge ??= new PgBridge(
       { url: connectUrl(s.dsn, s.socketPath), dsn: s.dsn, tls: s.tls, socketPath: s.socketPath, schema: s.schema, idleReleaseMs: this.tuning.idleReleaseMs, connectTimeoutS: this.tuning.connectTimeoutS },
       { startupMs: this.tuning.startupMs, callMs: this.tuning.callMs, closeMs: this.tuning.closeMs },
     );
-    return this.bridge.run(steps, tx);
+    return this.bridge.runIn(steps, tx, session, hold);
   }
 
   private one(text: string, params: unknown[] = []): StepResult {
@@ -338,7 +282,7 @@ export class PostgresBackend implements StateBackend {
         if (error instanceof ConfigError) throw error;
         const c = classify(error);
         if (c.retry && attempt === 0) continue;
-        throw new PgStateReadError(`${label} cannot be read (${c.reason})`, c.outcome, c.busy, c.refused === true);
+        throw new PgStateReadError(`${label} cannot be read (${c.reason})`, c.outcome, c.busy, c.refused === true, c.unreachable);
       }
     }
   }
@@ -351,9 +295,12 @@ export class PostgresBackend implements StateBackend {
       return fn();
     } catch (error) {
       if (error instanceof ConfigError || error instanceof ValidationError) throw error;
-      if (error instanceof StateWriteError && error.message.startsWith(label)) throw error;
       const c = classify(error);
-      throw new PgStateWriteError(`${label} cannot be written (${c.reason})`, c.outcome, c.busy);
+      // The import before the write failed: its own message, as on SQLite,
+      // with the fields that say the write itself was never sent.
+      if (error instanceof ImportError) throw new PgStateWriteError(error.message, c.outcome, c.busy, c.unreachable);
+      if (error instanceof StateWriteError && error.message.startsWith(label)) throw error;
+      throw new PgStateWriteError(`${label} cannot be written (${c.reason})`, c.outcome, c.busy, c.unreachable);
     }
   }
 
@@ -397,6 +344,7 @@ export class PostgresBackend implements StateBackend {
       }
       const d = deriveColumns(stored, ref.world, false);
       if (holdsNul(d)) throw new StateWriteError(`${label} cannot be written (ts, world, ref or kind holds a NUL character)`);
+      this.importFirst(ref);
       this.one(
         `INSERT INTO ${this.t("log_records")} (stream, ts, world, body, recorded_at, import_id, ref, kind)
          VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)`,
@@ -409,6 +357,14 @@ export class PostgresBackend implements StateBackend {
     const target = streamTarget(stream, world);
     if (!target) throw new StateReadError(worldMissing(stream, "read"));
     const { ref, label } = target;
+    try {
+      this.importFirst(ref);
+    } catch (error) {
+      if (mode !== "tolerant") throw strictImportError(stream, error, ref.world);
+      logStateOnce(logKey(ref), label, reasonOf(error));
+      // An import failure alone still leaves the database readable.
+      if (!(error instanceof ImportError)) return EMPTY();
+    }
     let result: ReadResult;
     try {
       result = this.read(label, () => {
@@ -428,6 +384,11 @@ export class PostgresBackend implements StateBackend {
   readRowsAfter(stream: Stream, afterId: number, limit: number): { id: number; body: string }[] {
     if (STREAMS[stream].perWorld) throw new Error(`readRowsAfter reads global streams only, not ${stream}`);
     const label = STREAMS[stream].label(null);
+    try {
+      this.importFirst({ store: stream, world: null });
+    } catch (error) {
+      throw strictImportError(stream, error);
+    }
     return this.read(label, () =>
       this.one(`SELECT id, body FROM ${this.t("log_records")} WHERE stream = $1 AND id > $2 ORDER BY id LIMIT $3`, [stream, afterId, limit]).rows.map((row) => ({
         id: safeInt(row["id"], "row id"),
@@ -446,6 +407,11 @@ export class PostgresBackend implements StateBackend {
     const target = streamTarget(stream, world);
     if (!target) throw new StateReadError(worldMissing(stream, "read"));
     const { ref, label } = target;
+    try {
+      this.importFirst(ref);
+    } catch (error) {
+      throw strictImportError(stream, error, ref.world);
+    }
     const { bodies, quarantined } = this.read(label, () => this.bodiesAndQuarantine(ref));
     if (quarantined > 0) throw new StateReadError(`${label} has ${quarantined} ${quarantined === 1 ? "quarantined line" : "quarantined lines"}; see sil state quarantine`);
     return bodies.length === 0 ? null : `${bodies.join("\n")}\n`;
@@ -483,6 +449,8 @@ export class PostgresBackend implements StateBackend {
     const n = base.length;
     const [P, NOW, SRC, FORCE, W] = [`$${n + 1}`, `$${n + 2}`, `$${n + 3}`, `$${n + 4}`, perWorld ? "$2" : "NULL::text"];
     const written = this.write(label, () => {
+      // A legacy file still waiting at the old path is host data too.
+      this.importFirst(ref);
       const [result] = this.locked([
         {
           text: `WITH host AS (
@@ -515,6 +483,14 @@ export class PostgresBackend implements StateBackend {
    * returns `empty`. */
   private readStore<T>(ref: StoreRef, mode: DocMode, empty: T, read: () => { value: T; quarantined: number }): T {
     const label = STORES[ref.store].label(ref.world);
+    try {
+      this.importFirst(ref);
+    } catch (error) {
+      if (mode === "strict") throw strictStoreImportError(ref, error);
+      logStateOnce(docLogKey(ref), label, reasonOf(error));
+      // An import failure alone still leaves the database readable.
+      if (!(error instanceof ImportError)) return empty;
+    }
     let out: { value: T; quarantined: number };
     try {
       out = this.read(label, read);
@@ -558,6 +534,8 @@ export class PostgresBackend implements StateBackend {
     const label = STORES[name].label(ref.world);
     this.write(label, () => {
       if (!isRecord(value)) throw new StateWriteError(`${label} cannot be written (not a JSON object)`);
+      // A legacy file still waiting can never land over this write.
+      this.importFirst(ref);
       this.one(
         `INSERT INTO ${this.t("docs")} (name, world, body, updated_at) VALUES ($1, $2, $3, $4)
          ON CONFLICT (name, world) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`,
@@ -593,6 +571,8 @@ export class PostgresBackend implements StateBackend {
         if (typeof canonical !== "string" || !isSlug(alias) || !isSlug(canonical)) throw notNames;
       }
       assertOneHop(aliases);
+      // A legacy file still waiting at the old path is older than this write.
+      this.importFirst(ref);
       // Delete what the new map lacks and upsert the rest, in one statement,
       // after the writer lock: two replaces cannot interleave into a union.
       this.locked([
@@ -786,38 +766,112 @@ export class PostgresBackend implements StateBackend {
     );
   }
 
-  // --- Phase 4 ------------------------------------------------------------
+  // --- legacy and spill import, status, quarantine, export ------------------
 
-  private phase4(op: string): never {
-    throw new NotOnPostgres(`${op} is not available on the postgres backend yet (design Phase 4)`);
+  private sqlFor: PgStateSql | null = null;
+
+  /** The import, status and export statements on this backend's connection. */
+  private sql(): PgStateSql {
+    const backend = this;
+    this.sqlFor ??= new PgStateSql({
+      runIn: (steps, tx, session, hold) => backend.runIn(steps, tx, session, hold),
+      t: (table) => backend.t(table),
+      get schema(): string {
+        return backend.s.schema;
+      },
+      reset: () => backend.close(),
+    });
+    return this.sqlFor;
   }
 
-  ensureImported(): never {
-    return this.phase4("legacy and spill import");
+  /** The store's pending legacy and spill files, imported before an
+   * operation on it, as on SQLite. No connection when nothing is pending. */
+  private importFirst(ref: StoreRef): void {
+    if (isPending(ref)) importStoreWith(this.sql(), ref);
   }
 
-  importAll(): never {
-    return this.phase4("legacy and spill import");
+  ensureImported(ref: StoreRef): ImportOutcome[] {
+    if (!isPending(ref)) return [];
+    return importStoreWith(this.sql(), ref);
   }
 
-  stateStatus(): never {
-    return this.phase4("sil state status");
+  /** The first access of this instance has imported what was pending. */
+  private opened = false;
+
+  /** SQLite's first open, on postgres (design 3.3): the first operation of
+   * this instance runs the import every SQLite open runs, which imports
+   * every pending legacy and spill file and every tail left in a recent
+   * backup. Its result, or null when it ran before. With nothing pending it
+   * costs two statements: the suspension check and the backup list. */
+  firstAccess(): ImportAllResult | null {
+    if (this.opened) return null;
+    this.opened = true;
+    return this.importAllNow();
   }
 
-  listQuarantine(): never {
-    return this.phase4("sil state quarantine");
+  private importAllNow(): ImportAllResult {
+    try {
+      return importAllWith(this.sql());
+    } catch (error) {
+      if (error instanceof ConfigError) throw error;
+      // The suspension check is the one statement outside a store's import:
+      // when it fails, nothing was imported, as when SQLite cannot open.
+      return unreachableResult(error);
+    }
   }
 
-  dropQuarantine(): never {
-    return this.phase4("sil state quarantine");
+  /** When this call is the first access, the import it ran is its result, as on SQLite. */
+  importAll(): ImportAllResult {
+    return this.firstAccess() ?? this.importAllNow();
   }
 
-  exportLegacy(): never {
-    return this.phase4("the legacy export");
+  stateStatus(): StateStatus {
+    return stateStatusWith(this.sql(), `postgres schema ${this.s.schema}`);
   }
 
-  migrateLegacy(): never {
-    return this.phase4("sil state migrate");
+  listQuarantine(store?: StoreName): QuarantineEntry[] {
+    return this.read("the quarantine", () => {
+      const sql = `SELECT id, store, world, source, line_no, reason FROM ${this.t("quarantine")}`;
+      const { rows } = store === undefined ? this.one(`${sql} ORDER BY id`) : this.one(`${sql} WHERE store = $1 ORDER BY id`, [store]);
+      return rows.map((r) => ({
+        id: safeInt(r["id"], "quarantine id"),
+        store: r["store"] as string,
+        world: (r["world"] as string | null) ?? null,
+        source: r["source"] as string,
+        lineNo: r["line_no"] === null ? null : safeInt(r["line_no"], "line number"),
+        reason: r["reason"] as string,
+      }));
+    });
+  }
+
+  dropQuarantine(store: StoreName, world?: string): number {
+    const ref = world === undefined ? null : storeRef(store, world);
+    return this.write(quarantineLabel(store, ref?.world ?? null), () =>
+      ref === null
+        ? (this.one(`DELETE FROM ${this.t("quarantine")} WHERE store = $1`, [store]).count ?? 0)
+        : (this.one(`DELETE FROM ${this.t("quarantine")} WHERE store = $1 AND world IS NOT DISTINCT FROM $2`, [store, ref.world]).count ?? 0),
+    );
+  }
+
+  exportLegacy(force: boolean): ExportLegacyResult {
+    return exportLegacyWith(() => this.sql(), (ref) => this.ensureImported(ref), force);
+  }
+
+  migrateLegacy(): ImportAllResult & { resumed: string | null } {
+    const first = this.firstAccess();
+    let resumed: string | null;
+    try {
+      resumed = this.sql().clearSuspended();
+    } catch (error) {
+      if (error instanceof ConfigError) throw error;
+      const c = classify(error);
+      // Out of reach before the delete was sent: reported per store, as a failed SQLite open is.
+      if (c.outcome === "not_sent" && c.unreachable) return { resumed: null, ...unreachableResult(error) };
+      throw new PgStateWriteError(`loop state cannot resume legacy imports (${c.reason})`, c.outcome, c.busy, c.unreachable);
+    }
+    // While suspended, the first access imported nothing, so import now.
+    if (resumed === null && first !== null) return { resumed, ...first };
+    return { resumed, ...this.importAllNow() };
   }
 }
 
@@ -853,6 +907,22 @@ const OPERATIONS = [
 // Fails to compile when StateBackend gains an operation this list lacks.
 const everyOperation: Exclude<keyof StateBackend, "close" | (typeof OPERATIONS)[number]> extends never ? true : never = true;
 void everyOperation;
+
+// Every operation starts with the first-access import, as every SQLite
+// operation starts with openState(). importAll and migrateLegacy call it
+// themselves, since its result is theirs.
+for (const name of OPERATIONS) {
+  if (name === "importAll" || name === "migrateLegacy") continue;
+  const op = PostgresBackend.prototype[name] as (...args: unknown[]) => unknown;
+  Object.defineProperty(PostgresBackend.prototype, name, {
+    value(this: PostgresBackend, ...args: unknown[]): unknown {
+      this.firstAccess();
+      return op.apply(this, args);
+    },
+    writable: true,
+    configurable: true,
+  });
+}
 
 /** The postgres backends of this process: the current one, and older ones a
  * pinned run may still use. A config.yaml change to another database, DSN

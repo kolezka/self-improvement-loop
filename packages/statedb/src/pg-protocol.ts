@@ -21,7 +21,21 @@ export interface Step {
   params?: unknown[];
 }
 
-export type WorkerRequest = { id: number; op: "run"; steps: Step[]; tx: boolean } | { id: number; op: "close" };
+export type WorkerRequest =
+  | {
+      id: number;
+      op: "run";
+      steps: Step[];
+      tx: boolean;
+      /** The session a transaction was opened on: the request runs only on
+       * that session, and is refused as lost when it is gone. Null runs on
+       * the current session, or a new one. */
+      session: string | null;
+      /** A transaction stays open after this request: the worker must not
+       * release the session for idleness until a request without it. */
+      hold: boolean;
+    }
+  | { id: number; op: "close" };
 
 export interface StepResult {
   rows: Record<string, unknown>[];
@@ -45,4 +59,4 @@ export interface WorkerFailure {
   step?: number;
 }
 
-export type WorkerReply = { id: number; ok: true; results: StepResult[] } | { id: number; ok: false; failure: WorkerFailure };
+export type WorkerReply = { id: number; ok: true; results: StepResult[]; session: string | null } | { id: number; ok: false; failure: WorkerFailure };

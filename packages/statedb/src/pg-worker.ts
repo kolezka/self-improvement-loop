@@ -35,15 +35,25 @@ const errorFields = (error: unknown): { sqlstate: string | null; code: string | 
   return { sqlstate, code, message };
 };
 
-/** Whether the session is gone after `error`: anything but a plain server
- * error, and the server errors that end the session (57P: operator
- * intervention such as pg_terminate_backend; 08: connection exception). */
-const sessionLost = (sqlstate: string | null): boolean => sqlstate === null || sqlstate.startsWith("57P") || sqlstate.startsWith("08");
+/** Server errors outside classes 57P and 08 that also end the session:
+ * 25P03, idle_in_transaction_session_timeout, and 25P04,
+ * transaction_timeout (PostgreSQL 17). */
+const SESSION_ENDING = new Set(["25P03", "25P04"]);
+
+/** Whether the session is gone after `error`: anything without a SQLSTATE
+ * (Bun's own connection-closed errors), and the server errors that end the
+ * session (57P: operator intervention or shutdown, such as
+ * pg_terminate_backend; 08: connection exception; SESSION_ENDING). */
+const sessionLost = (sqlstate: string | null): boolean =>
+  sqlstate === null || sqlstate.startsWith("57P") || sqlstate.startsWith("08") || SESSION_ENDING.has(sqlstate);
 
 parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: SharedArrayBuffer }) => {
   const counter = new Int32Array(init.sab);
   let sql: SQL | null = null;
   let conn: Reserved | null = null;
+  /** A token per reserved session, unique across workers, so a transaction
+   * can tell its own session from a replacement. */
+  let session: string | null = null;
   let idle: ReturnType<typeof setTimeout> | null = null;
 
   const reply = (message: WorkerReply): void => {
@@ -60,6 +70,7 @@ parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: Shared
     const s = sql;
     conn = null;
     sql = null;
+    session = null;
     try {
       c?.release();
     } catch {
@@ -95,6 +106,12 @@ parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: Shared
   };
 
   const run = async (req: Extract<WorkerRequest, { op: "run" }>): Promise<WorkerReply> => {
+    // A statement of an open transaction whose session is gone must never
+    // run on a new one: it would run in autocommit, outside the transaction.
+    if (req.session !== null && (conn === null || session !== req.session)) {
+      const message = "the session of the open transaction is gone";
+      return { id: req.id, ok: false, failure: { stage: "statement", sqlstate: null, code: null, message, lost: true, notReady: false, step: 0 } };
+    }
     if (conn === null) {
       try {
         sql = new SQL({
@@ -113,6 +130,7 @@ parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: Shared
           },
         });
         conn = await sql.reserve();
+        session = crypto.randomUUID();
       } catch (error) {
         await drop();
         const f = errorFields(error);
@@ -135,7 +153,7 @@ parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: Shared
         const rows = await c.unsafe(step.text, step.params ?? []);
         results.push({ rows: [...rows] as Record<string, unknown>[], count: typeof rows.count === "number" ? rows.count : null });
       }
-      return { id: req.id, ok: true, results };
+      return { id: req.id, ok: true, results, session };
     } catch (error) {
       const f = errorFields(error);
       const lost = sessionLost(f.sqlstate);
@@ -153,7 +171,7 @@ parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: Shared
     idle = null;
     if (req.op === "close") {
       await drop();
-      reply({ id: req.id, ok: true, results: [] });
+      reply({ id: req.id, ok: true, results: [], session: null });
       return;
     }
     let out: WorkerReply;
@@ -164,8 +182,10 @@ parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: Shared
       out = { id: req.id, ok: false, failure: { stage: "statement", ...f, message: scrub(f.message), lost: true, notReady: false } };
     }
     // The reservation goes back after a quiet spell: idleTimeout alone keeps a
-    // reserved connection (design 2.3).
-    if (conn !== null) idle = setTimeout(() => void drop(), init.idleReleaseMs);
+    // reserved connection (design 2.3). Never while a transaction is open on
+    // it: the caller may be between two of its statements.
+    const held = req.hold && out.ok;
+    if (conn !== null && !held) idle = setTimeout(() => void drop(), init.idleReleaseMs);
     reply(out);
   });
 

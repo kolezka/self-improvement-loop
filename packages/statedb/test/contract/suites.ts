@@ -35,6 +35,7 @@ import {
   type Stream,
 } from "../../src/index.ts";
 import { caught, type ContractSuite } from "./harness.ts";
+import { IMPORT_SUITES } from "./import-suites.ts";
 
 const idsOf = (stream: Stream): number[] => readRowsAfter(stream, 0, 1_000_000).map((r) => r.id);
 
@@ -336,4 +337,4 @@ const status: ContractSuite = {
   },
 };
 
-export const SUITES: readonly ContractSuite[] = [streams, docs, aliases, reflectionIndex, retention, imports, status];
+export const SUITES: readonly ContractSuite[] = [streams, docs, aliases, reflectionIndex, retention, imports, status, ...IMPORT_SUITES];

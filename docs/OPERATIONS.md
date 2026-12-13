@@ -762,9 +762,13 @@ sil state export --legacy-paths [--force]
 ```
 
 `status` re-reads every backup. `backup ok` means it still matches what was
-imported. `backup grew after import: N bytes not in the DB` means an older
-process appended N bytes to the file after the import. Those bytes are only in
-that backup, unchanged; no reader, migrate or export uses them.
+imported. `backup grew after import: N bytes not in the DB` means a process
+appended N bytes to the file after the import. Each import pass (`sil state
+migrate`, a process's first access) rechecks the 10 newest backups per stream
+and world. If the recorded bytes are still an exact prefix, it imports the
+tail once. Growth in an older backup, or in any backup while an export has
+suspended imports, stays only in that backup and shows as `grew`. A backup
+whose recorded bytes changed is never imported.
 
 The `documents:` block lists each document and each aliases world, with its
 rows (1 for a document, the pair count for aliases), quarantined entries and
@@ -1008,8 +1012,16 @@ the DSN comes from the variable `state.dsn_env` names (default
 `sil`), and `SIL_STATE_PG_CA_FILE` names a CA file when the server uses a
 private CA. Every handle refuses to work until `meta.backend_state` is
 `ready`, which only the coming `sil state migrate-backend` writes, so no host
-can switch over yet. Import, `sil state status` and quarantine are not on this
-backend yet either.
+can switch over yet.
+
+On this backend legacy and spill files import exactly as on SQLite, and
+`sil state status`, `quarantine`, `export` and `migrate` work the same way.
+Hooks never connect: with `state_backend: postgres` in the hook snapshot every
+hook write goes to its spill file (`<legacy path>.spill/current.jsonl`), and
+the next sil command imports it. `sil openclaw usage` and `rule-delivered`
+also spill and exit 0 when the database cannot be reached before the insert
+is sent; when the connection drops after it was sent they exit nonzero, since
+the row may already be in.
 
 ### Testing the postgres backend
 

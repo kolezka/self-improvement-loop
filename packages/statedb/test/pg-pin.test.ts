@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { paths } from "@sil/core";
 import { closeState, readAliases, replaceAliases, withStatePin } from "../src/index.ts";
 import type { PostgresBackend } from "../src/pg-backend.ts";
@@ -131,6 +132,29 @@ describe.skipIf(pgDsn === null)("withStatePin on postgres", () => {
     expect(backend!.bridgeForTest()?.running).toBe(true);
     g.open();
     expect(await run).toBe(before);
+    expect(backend!.bridgeForTest()).toBeNull();
+  });
+
+  // A promise from another realm (node:vm, for one) is not an instance of
+  // this realm's Promise, but it is async all the same: the run must stay
+  // pinned until it settles.
+  test("a run that returns another realm's promise stays pinned until that promise settles", async () => {
+    const [a] = schemas as [string, string];
+    writeConfig(pgConfigYaml(a));
+    let settle: (value: number) => void = () => {};
+    const foreign = runInNewContext("new Promise((resolve) => capture(resolve))", { capture: (resolve: (value: number) => void) => (settle = resolve) }) as Promise<number>;
+    // Positive control: the promise really is from another realm.
+    expect(foreign instanceof Promise).toBe(false);
+    let backend: PostgresBackend | null = null;
+    const run = withStatePin(() => {
+      replaceAliases("default", { "a-one": "b-one" });
+      backend = stateBackend() as PostgresBackend;
+      return foreign;
+    });
+    closeState();
+    expect(backend!.bridgeForTest()?.running).toBe(true);
+    settle(7);
+    expect(await run).toBe(7);
     expect(backend!.bridgeForTest()).toBeNull();
   });
 });

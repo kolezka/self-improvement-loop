@@ -5,15 +5,18 @@
 // fresh tmp config dir. Registering a backend there is all it takes to run
 // it through every suite it claims. A postgres test also gets a fresh schema,
 // and the postgres block is skipped when SIL_TEST_STATE_PG_DSN is unset.
+// Suites of the import protocol look at rows and inject faults through
+// probe.ts, which answers for whichever backend the test runs on.
 
 import { afterEach, beforeEach, describe, expect } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Capability } from "../../src/backend.ts";
-import { closeState } from "../../src/index.ts";
+import { closeState, setImportIoForTest } from "../../src/index.ts";
 import { postgresBackend, type RegisteredBackend, registeredBackends, stateBackend } from "../../src/testing.ts";
 import { dropSchema, freshSchema, pgConfigYaml, pgDsn } from "../pg/fixture.ts";
+import { clearProbe, setProbe } from "./probe.ts";
 
 export interface ContractSuite {
   capability: Capability;
@@ -62,10 +65,13 @@ export function runContract(suites: readonly ContractSuite[], backends: readonly
         // postgres: one instance per configured database, behind entry.backend.
         const selected = stateBackend();
         expect(postgres ? selected === postgresBackend.currentForTest : selected === entry.backend).toBe(true);
+        setProbe(entry.kind, schema);
       });
 
       afterEach(async () => {
         try {
+          clearProbe();
+          setImportIoForTest(null);
           closeState();
           if (schema !== null) await dropSchema(schema);
         } finally {

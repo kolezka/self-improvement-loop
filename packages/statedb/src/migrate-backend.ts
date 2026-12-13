@@ -834,12 +834,18 @@ export async function migrateBackend(opts: MigrateOptions): Promise<MigrateResul
   };
   const cfgPath = resolve(paths.configFile());
   const cfg = loadConfig(cfgPath);
+  const journal = readJournal();
+  const open = journal !== null && journal.status === "running";
+  // Already on SQLite needs no database, so a host without the DSN variable
+  // gets the no-op rather than a missing-DSN error.
+  if (opts.to === "sqlite" && !opts.resume && !open && cfg.state.backend === "sqlite") {
+    const dbPath = resolve(paths.loopStateDb());
+    if (existsSync(dbPath) && !isDirectory(dbPath)) return noop("sqlite", `loop state is already on SQLite (${dbPath}); nothing to do`);
+  }
   const choice = stateBackendChoice({ ...cfg, state: { ...cfg.state, backend: "postgres" } }, env);
   if (choice.backend !== "postgres") throw new ConfigError("unreachable: postgres choice");
   checkSchemaName(choice.schema);
 
-  const journal = readJournal();
-  const open = journal !== null && journal.status === "running";
   if (open && !opts.resume) {
     const last = journal.steps.at(-1)?.name ?? "start";
     throw new MigrateError(`a migration to ${journal.to} stopped at step ${last}; run sil state migrate-backend --to ${journal.to} --resume`);
@@ -1100,6 +1106,7 @@ async function toSqlite(ctx: Ctx): Promise<MigrateResult> {
   const tmpPath = `${dbPath}.reverse-${ctx.stamp}`;
   let drained = false;
   let installed = false;
+  let switched: { report: ParityReport; reportPath: string | null } | null = null;
   let db: Database | null = null;
   try {
     if (!opts.dryRun) {
@@ -1176,11 +1183,23 @@ async function toSqlite(ctx: Ctx): Promise<MigrateResult> {
     installed = true;
     await run.step("config");
     switchConfig(cfg, "sqlite", ctx.cfgPath);
+    switched = { report, reportPath };
+    await ctx.fault("release");
     // The postgres fence goes last; the schema stays draining.
     await pg.q("COMMIT");
     run.finish("done");
     return reverseDone(ctx, run, report, reportPath);
   } catch (error) {
+    if (switched !== null) {
+      // The file is in and config.yaml selects it; the drain was committed
+      // before the fence. Only the fence's own COMMIT failed, and a dead
+      // session drops its lock anyway, so undoing now would strand both stores.
+      await pg.rollback().catch(() => undefined);
+      run.finish("done");
+      const done = reverseDone(ctx, run, switched.report, switched.reportPath);
+      const reason = error instanceof Error ? error.message : String(error);
+      return { ...done, restart: [`the postgres fence ended with its session (${reason}); the copy was already switched in`, ...done.restart] };
+    }
     try {
       db?.close();
     } catch {

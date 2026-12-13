@@ -10,7 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { paths, StateWriteError } from "@sil/core";
 import {
   appendRecord,
@@ -354,6 +354,35 @@ describe.skipIf(pgDsn === null)("sil state migrate-backend", () => {
     expect(rows).toEqual([{ n: 1 }]);
     expect(JSON.parse(readFileSync(journalPath(), "utf8")).status).toBe("done");
   }, 60_000);
+
+  test("reverse: losing the postgres session after config switched keeps the copied file and ends migrated", async () => {
+    seed();
+    closeState();
+    expect((await migrateBackend({ to: "postgres" })).outcome).toBe("migrated");
+    closeState();
+    const result = await migrateBackend({
+      to: "sqlite",
+      faultForTest: async (step) => {
+        if (step === "release") throw new Error("injected: session lost before the fence commit");
+      },
+    });
+    expect([result.outcome, result.parity?.ok]).toEqual(["migrated", true]);
+    expect(result.restart.join("\n")).toContain("injected: session lost before the fence commit");
+    expect(configBackend()).toBe("sqlite");
+    expect(statSync(paths.loopStateDb()).isFile()).toBe(true);
+    expect(await pgState()).toBe("draining");
+    expect(JSON.parse(readFileSync(journalPath(), "utf8")).status).toBe("done");
+    appendRecord("critic", { after: "release failure" });
+    expect(JSON.stringify(readRecords("critic", "counted"))).toContain("release failure");
+  }, 60_000);
+
+  test("--to sqlite on a host already on SQLite is a no-op even without the DSN variable", async () => {
+    seed();
+    closeState();
+    delete process.env[DSN_ENV];
+    const result = await migrateBackend({ to: "sqlite" });
+    expect([result.outcome, result.message]).toEqual(["noop", `loop state is already on SQLite (${resolve(paths.loopStateDb())}); nothing to do`]);
+  });
 
   test("running the migration twice in either direction is a clear no-op", async () => {
     seed();

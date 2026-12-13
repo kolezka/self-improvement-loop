@@ -123,7 +123,7 @@ describe("state.backend selection", () => {
   test("postgres with a DSN selects the postgres backend without connecting", () => {
     writeConfig(POSTGRES);
     process.env[DSN_ENV] = DSN;
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     expect(postgresBackend.bridgeForTest()).toBeNull();
   });
 
@@ -165,7 +165,7 @@ describe("state.backend selection", () => {
     }
     closeState();
     process.env[DSN_ENV] = "postgresql://sil_state:hunter2@db.example:5432/sil";
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
 
@@ -190,7 +190,7 @@ describe("state.backend selection", () => {
     for (const dsn of ["postgres://sil_state:hunter2@db.example:5432/sil", "postgres:///sil?path=/run/postgresql/.s.PGSQL.5432", "postgresql:///sil?host=/run/postgresql"]) {
       closeState();
       process.env[DSN_ENV] = dsn;
-      expect([dsn, stateBackend() === postgresBackend]).toEqual([dsn, true]);
+      expect([dsn, stateBackend() === postgresBackend.currentForTest]).toEqual([dsn, true]);
     }
     expect(existsSync(paths.loopStateDb())).toBe(false);
   });
@@ -212,7 +212,7 @@ describe("state.backend selection", () => {
     for (const [dsn, tls, socketPath] of cases) {
       closeState();
       process.env[DSN_ENV] = dsn;
-      expect(stateBackend()).toBe(postgresBackend);
+      expect(stateBackend()).toBe(postgresBackend.currentForTest!);
       expect([dsn, postgresBackend.driverOptionsForTest()]).toEqual([dsn, { tls, socketPath }]);
     }
   });
@@ -230,7 +230,7 @@ describe("state.backend selection", () => {
     // The same mode over TCP stays a verified TLS connection.
     closeState();
     process.env[DSN_ENV] = `postgres://sil_state:hunter2@db.example:5432/sil?sslmode=${mode}`;
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     expect(postgresBackend.driverOptionsForTest()).toEqual({ tls: { rejectUnauthorized: true }, socketPath: null });
   });
 
@@ -250,7 +250,7 @@ describe("state.backend selection", () => {
     expect(stateBackend()).toBe(sqliteBackend);
     writeConfig(POSTGRES);
     process.env[DSN_ENV] = REFUSED_DSN;
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     expect(caught(() => appendRecord("critic", { a: 2 }))).toBeInstanceOf(StateWriteError);
     expect(caught(() => readRecords("critic", "strict"))).toBeInstanceOf(StateReadError);
     // Back to sqlite: the rows written before are still there.

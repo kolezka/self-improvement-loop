@@ -62,7 +62,7 @@ describe.skipIf(socketDir === null || pgDsn === null)("postgres over a unix sock
     const dsn = socketDsn(form);
     expect(new URL(dsn).searchParams.has("sslmode")).toBe(false);
     process.env[SOCKET_ENV] = dsn;
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     appendRecord("critic", { over: form });
     expect(readRecords("critic", "strict").records).toEqual([{ over: form }]);
     expect(postgresBackend.driverOptionsForTest().tls).toBe(false);

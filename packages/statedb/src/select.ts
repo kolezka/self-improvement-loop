@@ -58,10 +58,17 @@ function backendFor(cfg: Config, configure = true): StateBackend {
   const entry = REGISTERED.get(choice.backend);
   if (entry === undefined) throw new ConfigError(`state.backend is ${choice.backend}, but this build has no ${choice.backend} backend yet`);
   if (choice.backend === "postgres") {
-    if (configure) postgresBackend.configure(choice);
-    else new PostgresBackend().configure(choice);
+    if (configure) return postgresBackend.select(choice);
+    new PostgresBackend().configure(choice);
   }
   return entry.backend;
+}
+
+/** A backend that is no longer selected: a postgres instance closes once no
+ * pinned run uses it, anything else closes now. */
+function retire(backend: StateBackend): void {
+  if (backend instanceof PostgresBackend) backend.closeOrDefer();
+  else backend.close();
 }
 
 /** The backend config.yaml selects, or inside withStatePin the one pinned
@@ -72,8 +79,14 @@ export function stateBackend(): StateBackend {
   const pin = pins.getStore();
   if (pin?.backend) return pin.backend;
   const backend = resolveBackend();
-  if (pin) pin.backend = backend;
+  if (pin) hold(pin, backend);
   return backend;
+}
+
+/** Pin `backend` for a run; a postgres instance counts its pinned runs. */
+function hold(pin: { backend: StateBackend | null }, backend: StateBackend): void {
+  pin.backend = backend;
+  if (backend instanceof PostgresBackend) backend.pin();
 }
 
 const pins = new AsyncLocalStorage<{ backend: StateBackend | null }>();
@@ -88,11 +101,23 @@ const pins = new AsyncLocalStorage<{ backend: StateBackend | null }>();
 export function withStatePin<T>(fn: () => T): T {
   const pin: { backend: StateBackend | null } = { backend: null };
   try {
-    pin.backend = resolveBackend();
+    hold(pin, resolveBackend());
   } catch {
     pin.backend = null;
   }
-  return pins.run(pin, fn);
+  const done = (): void => {
+    if (pin.backend instanceof PostgresBackend) pin.backend.unpin();
+  };
+  let result: T;
+  try {
+    result = pins.run(pin, fn);
+  } catch (error) {
+    done();
+    throw error;
+  }
+  if (result instanceof Promise) return result.finally(done) as T;
+  done();
+  return result;
 }
 
 function resolveBackend(): StateBackend {
@@ -114,10 +139,10 @@ function resolveBackend(): StateBackend {
   } catch (error) {
     // Nothing is selected now, so nothing may stay open: a postgres session
     // would otherwise outlive a config.yaml that stopped parsing.
-    previous?.backend.close();
+    if (previous !== null) retire(previous.backend);
     throw error;
   }
-  if (previous !== null && previous.backend !== backend) previous.backend.close();
+  if (previous !== null && previous.backend !== backend) retire(previous.backend);
   if (stamp !== null) selected = { configPath, stamp, kind, backend };
   return backend;
 }
@@ -145,7 +170,8 @@ export function checkStateBackend(cfg: Config): void {
 }
 
 /** Close every registered backend and forget the selection, so the next
- * call reads config.yaml again. */
+ * call reads config.yaml again. A postgres instance a pinned run still uses
+ * closes when that run ends, not under it. */
 export function closeState(): void {
   selected = null;
   for (const entry of REGISTERED.values()) entry.backend.close();

@@ -69,7 +69,7 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
     process.env[PG_DSN_ENV] = pgDsn!;
     schema = await freshSchema();
     writeConfig(pgConfigYaml(schema));
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
   });
 
   afterEach(async () => {
@@ -413,7 +413,7 @@ describe.skipIf(pgDsn === null)("postgres backend", () => {
     url.searchParams.delete("sslmode");
     process.env[PG_DSN_ENV] = url.toString();
     writeConfig(pgConfigYaml(schema) + "# tcp without sslmode\n");
-    expect(stateBackend()).toBe(postgresBackend);
+    expect(stateBackend()).toBe(postgresBackend.currentForTest!);
     expect(postgresBackend.driverOptionsForTest()).toEqual({ tls: { rejectUnauthorized: true }, socketPath: null });
     const error = caught(() => readRecords("critic", "strict"));
     expect(error).toBeInstanceOf(PgStateReadError);

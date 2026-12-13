@@ -4,7 +4,7 @@
 // tests/web-pg-async.test.ts.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paths } from "@sil/core";
@@ -103,7 +103,8 @@ describe("OpThread", () => {
       terminate() {},
       unref() {},
     };
-    return { worker: worker as unknown as Worker, sent };
+    const emit = (data: unknown): void => onMessage?.({ data } as MessageEvent);
+    return { worker: worker as unknown as Worker, sent, emit };
   }
 
   test("a release the thread cannot be sent is logged, never thrown, and tried again next time", async () => {
@@ -121,5 +122,33 @@ describe("OpThread", () => {
     await thread.run(new Request("http://127.0.0.1/api/x")).catch(() => undefined);
     thread.releaseState();
     expect({ sent: fake.sent, attempts: thread.releaseAttempts }).toEqual({ sent: [], attempts: 0 });
+  });
+
+  test("a warning web.log cannot take goes to stderr, and neither the release nor a late reply throws", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "sil-op-thread-log-"));
+    const saved = process.env["SIL_STATE_DIR"];
+    process.env["SIL_STATE_DIR"] = join(tmp, "state");
+    // web.log replaced by a directory: every append fails with EISDIR.
+    mkdirSync(paths.logFile("web"), { recursive: true });
+    const written: string[] = [];
+    const original = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      written.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const fake = fakeWorker({ release: true });
+      const thread = new OpThread(FAILING, { createWorker: () => fake.worker });
+      expect((await thread.run(new Request("http://127.0.0.1/api/x"))).status).toBe(200);
+      expect(() => thread.releaseState()).not.toThrow();
+      expect(() => fake.emit({ id: 999, ok: true, status: 200, headers: [], body: new ArrayBuffer(0) })).not.toThrow();
+      const text = written.join("");
+      expect({ release: text.includes("cannot ask the op thread to close its state"), late: text.includes("replied to request 999 after its deadline") }).toEqual({ release: true, late: true });
+    } finally {
+      process.stderr.write = original;
+      if (saved === undefined) delete process.env["SIL_STATE_DIR"];
+      else process.env["SIL_STATE_DIR"] = saved;
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

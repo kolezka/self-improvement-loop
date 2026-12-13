@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Capability } from "../../src/backend.ts";
 import { closeState } from "../../src/index.ts";
-import { type RegisteredBackend, registeredBackends, stateBackend } from "../../src/testing.ts";
+import { postgresBackend, type RegisteredBackend, registeredBackends, stateBackend } from "../../src/testing.ts";
 import { dropSchema, freshSchema, pgConfigYaml, pgDsn } from "../pg/fixture.ts";
 
 export interface ContractSuite {
@@ -59,7 +59,9 @@ export function runContract(suites: readonly ContractSuite[], backends: readonly
         const yaml = schema === null ? `state:\n  backend: ${entry.kind}\n` : pgConfigYaml(schema);
         writeFileSync(join(tmp, "sil_config_dir", "config.yaml"), yaml);
         // Every test runs through the backend under test, or fails here.
-        expect(stateBackend()).toBe(entry.backend);
+        // postgres: one instance per configured database, behind entry.backend.
+        const selected = stateBackend();
+        expect(postgres ? selected === postgresBackend.currentForTest : selected === entry.backend).toBe(true);
       });
 
       afterEach(async () => {

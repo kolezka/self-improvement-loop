@@ -180,8 +180,19 @@ export class OpThread {
 
 let thread: OpThread | null = null;
 
+/** A warning from a recovery path: web.log, or stderr when web.log cannot
+ * take it. Never throws, so a logging failure cannot undo the recovery. */
 function logWeb(line: string): void {
-  fsx.appendLine(paths.logFile("web"), `${fsx.nowIso()} ${line}`);
+  const stamped = `${fsx.nowIso()} ${line}`;
+  try {
+    fsx.appendLine(paths.logFile("web"), stamped);
+  } catch (error) {
+    try {
+      process.stderr.write(`${stamped} (web.log not writable: ${error instanceof Error ? error.message : String(error)})\n`);
+    } catch {
+      // Nowhere left to report it.
+    }
+  }
 }
 
 function onThisThread(request: Request, route: RouteEntry, url: URL): Promise<Response> {

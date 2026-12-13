@@ -196,6 +196,10 @@ export class PostgresBackend implements StateBackend {
   private settings: Settings | null = null;
   private bridge: PgBridge | null = null;
   private tuning: PgTuning = { ...DEFAULT_TUNING };
+  /** Pinned runs (withStatePin) using this instance right now. */
+  private pins = 0;
+  /** close() was asked for while pinned: done when the last pin goes. */
+  private closeWhenUnpinned = false;
 
   /** Point the backend at the configured database. A change of DSN, schema
    * or TLS closes the old connection first. Throws ConfigError for a DSN
@@ -238,10 +242,33 @@ export class PostgresBackend implements StateBackend {
     }
     const tls = socketPath !== null ? false : verified;
     const next: Settings = { dsn: choice.dsn, dsnEnv: choice.dsnEnv, schema, tls, socketPath };
-    const prev = this.settings;
-    if (prev !== null && prev.dsn === next.dsn && prev.schema === next.schema && prev.socketPath === next.socketPath && JSON.stringify(prev.tls) === JSON.stringify(next.tls)) return;
-    this.close();
+    // An instance never changes what it points at: a pinned run may hold it.
+    // PostgresBackends makes a new instance for new settings instead.
+    if (this.settings !== null && settingsKey(this.settings) !== settingsKey(next)) throw new Error("a configured PostgresBackend cannot be pointed elsewhere");
     this.settings = next;
+  }
+
+  /** Identity of what this instance connects to. */
+  get key(): string {
+    return settingsKey(this.s);
+  }
+
+  pin(): void {
+    this.pins += 1;
+  }
+
+  unpin(): void {
+    this.pins -= 1;
+    if (this.pins === 0 && this.closeWhenUnpinned) {
+      this.closeWhenUnpinned = false;
+      this.close();
+    }
+  }
+
+  /** Close now, or when the last pinned run lets go. */
+  closeOrDefer(): void {
+    if (this.pins > 0) this.closeWhenUnpinned = true;
+    else this.close();
   }
 
   /** Tests only: shorter timeouts. Applies from the next connection. */
@@ -265,6 +292,7 @@ export class PostgresBackend implements StateBackend {
     return this.run(steps, false);
   }
 
+  /** Release the connection now, pinned or not. The next call reconnects. */
   close(): void {
     const bridge = this.bridge;
     this.bridge = null;
@@ -793,4 +821,110 @@ export class PostgresBackend implements StateBackend {
   }
 }
 
-export const postgresBackend = new PostgresBackend();
+const settingsKey = (s: Settings): string => JSON.stringify([s.dsn, s.schema, s.socketPath, s.tls]);
+
+/** Every StateBackend operation, for the forwarding below. */
+const OPERATIONS = [
+  "appendRecord",
+  "readRecords",
+  "readRowsAfter",
+  "countQuarantined",
+  "exportJsonl",
+  "replaceStream",
+  "readDoc",
+  "saveDoc",
+  "readAliases",
+  "replaceAliases",
+  "readReflectionIndex",
+  "updateReflectionIndex",
+  "usageCompactionCandidates",
+  "nudgeFireTrimCandidates",
+  "deleteRecordIds",
+  "trimStream",
+  "streamWorlds",
+  "ensureImported",
+  "importAll",
+  "stateStatus",
+  "listQuarantine",
+  "dropQuarantine",
+  "exportLegacy",
+  "migrateLegacy",
+] as const satisfies readonly Exclude<keyof StateBackend, "close">[];
+// Fails to compile when StateBackend gains an operation this list lacks.
+const everyOperation: Exclude<keyof StateBackend, "close" | (typeof OPERATIONS)[number]> extends never ? true : never = true;
+void everyOperation;
+
+/** The postgres backends of this process: the current one, and older ones a
+ * pinned run may still use. A config.yaml change to another database, DSN
+ * or schema makes a new instance; the old one closes once it is no longer
+ * current and no run has it pinned. Operations called on this object go to
+ * the current instance. */
+export class PostgresBackends {
+  private current: PostgresBackend | null = null;
+  private tuning: Partial<PgTuning> | null = null;
+
+  /** The instance for `choice`: the current one when it points at the same
+   * database, else a new one, which becomes current. Throws ConfigError as
+   * PostgresBackend.configure does. */
+  select(choice: { dsn: string; dsnEnv: string; schema: string }, env: NodeJS.ProcessEnv = process.env): PostgresBackend {
+    const fresh = new PostgresBackend();
+    fresh.configure(choice, env);
+    const old = this.current;
+    if (old !== null && old.key === fresh.key) return old;
+    if (this.tuning !== null) fresh.setTuningForTest(this.tuning);
+    this.current = fresh;
+    old?.closeOrDefer();
+    return fresh;
+  }
+
+  /** Whether `backend` is one of these instances. */
+  owns(backend: unknown): backend is PostgresBackend {
+    return backend instanceof PostgresBackend;
+  }
+
+  /** Close the current instance, or defer that until its pinned runs end.
+   * An older instance closed, or deferred, when it stopped being current. */
+  close(): void {
+    this.current?.closeOrDefer();
+  }
+
+  private get live(): PostgresBackend {
+    if (this.current === null) throw new ConfigError("the postgres backend was used before config.yaml selected it");
+    return this.current;
+  }
+
+  /** Tests only: the current instance. */
+  get currentForTest(): PostgresBackend | null {
+    return this.current;
+  }
+
+  /** Tests only: shorter timeouts, for the current instance and every later one. */
+  setTuningForTest(tuning: Partial<PgTuning> | null): void {
+    this.tuning = tuning;
+    this.current?.setTuningForTest(tuning);
+  }
+
+  driverOptionsForTest(): { tls: PgTls; socketPath: string | null } {
+    return this.live.driverOptionsForTest();
+  }
+
+  bridgeForTest(): PgBridge | null {
+    return this.current?.bridgeForTest() ?? null;
+  }
+
+  runForTest(steps: Step[]): StepResult[] {
+    return this.live.runForTest(steps);
+  }
+}
+
+export interface PostgresBackends extends Omit<StateBackend, "close"> {}
+for (const name of OPERATIONS) {
+  Object.defineProperty(PostgresBackends.prototype, name, {
+    value(this: PostgresBackends, ...args: unknown[]): unknown {
+      const target = (this as unknown as { live: PostgresBackend }).live;
+      return (target[name] as (...a: unknown[]) => unknown).apply(target, args);
+    },
+  });
+}
+
+export const postgresBackend = new PostgresBackends();

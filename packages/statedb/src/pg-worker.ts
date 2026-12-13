@@ -35,10 +35,17 @@ const errorFields = (error: unknown): { sqlstate: string | null; code: string | 
   return { sqlstate, code, message };
 };
 
-/** Whether the session is gone after `error`: anything but a plain server
- * error, and the server errors that end the session (57P: operator
- * intervention such as pg_terminate_backend; 08: connection exception). */
-const sessionLost = (sqlstate: string | null): boolean => sqlstate === null || sqlstate.startsWith("57P") || sqlstate.startsWith("08");
+/** Server errors outside classes 57P and 08 that also end the session:
+ * 25P03, idle_in_transaction_session_timeout, and 25P04,
+ * transaction_timeout (PostgreSQL 17). */
+const SESSION_ENDING = new Set(["25P03", "25P04"]);
+
+/** Whether the session is gone after `error`: anything without a SQLSTATE
+ * (Bun's own connection-closed errors), and the server errors that end the
+ * session (57P: operator intervention or shutdown, such as
+ * pg_terminate_backend; 08: connection exception; SESSION_ENDING). */
+const sessionLost = (sqlstate: string | null): boolean =>
+  sqlstate === null || sqlstate.startsWith("57P") || sqlstate.startsWith("08") || SESSION_ENDING.has(sqlstate);
 
 parentPort!.once("message", (init: BridgeInit & { port: MessagePort; sab: SharedArrayBuffer }) => {
   const counter = new Int32Array(init.sab);

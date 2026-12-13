@@ -6,11 +6,11 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, statSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { paths, StateReadError, StateWriteError } from "@sil/core";
-import { appendRecord, appendRecordOrSpill, closeState, readRecords, STREAMS } from "../src/index.ts";
+import { appendRecord, appendRecordOrSpill, closeState, readRecords, setImportIoForTest, STREAMS } from "../src/index.ts";
 import { PgStateWriteError } from "../src/pg-backend.ts";
 import { postgresBackend } from "../src/testing.ts";
 import { admin, dropSchema, freshSchema, PG_DSN_ENV, pgConfigYaml, pgDsn } from "./pg/fixture.ts";
@@ -188,6 +188,32 @@ describe.skipIf(pgDsn === null)("postgres reached", () => {
       closeState();
       await dropSchema(other);
     }
+  });
+
+  test("a session the server ends for idling in a transaction is lost: the append was never sent, so it spills", () => {
+    expect(appendRecordOrSpill("usage_events", { a: 0 })).toBe("db");
+    // The server's own limit, shortened on this session: a claim read paused
+    // past it ends the session with SQLSTATE 25P03.
+    postgresBackend.runForTest([{ text: "SET idle_in_transaction_session_timeout = '150ms'" }]);
+    const p = STREAMS.usage_events.legacyPath(null);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, '{"n":1}\n');
+    setImportIoForTest({
+      stat: (path) => statSync(path),
+      rename: (from, to) => renameSync(from, to),
+      readFile: (path) => {
+        if (path.endsWith(".importing")) Bun.sleepSync(600);
+        return readFileSync(path);
+      },
+    });
+    try {
+      expect(appendRecordOrSpill("usage_events", { a: 1 })).toBe("spilled");
+    } finally {
+      setImportIoForTest(null);
+    }
+    expect(spilled(openSpill("usage_events"))).toEqual([{ a: 1 }]);
+    // The next access, on a fresh session, imports the legacy file and the spill.
+    expect(readRecords("usage_events", "strict").records).toEqual([{ a: 0 }, { n: 1 }, { a: 1 }]);
   });
 
   test("an import that fails on a reachable database is not a reason to spill", () => {

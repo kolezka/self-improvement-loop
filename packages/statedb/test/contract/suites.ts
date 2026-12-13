@@ -52,6 +52,14 @@ const streams: ContractSuite = {
       expect(readRecords("human", "strict")).toEqual({ records: [], quarantined: 0 });
     });
 
+    test("a record whose toJSON throws is refused with that reason and writes nothing", () => {
+      const record = { ts: "2026-10-25T10:00:00Z", toJSON: () => { throw new Error("toJSON exploded"); } };
+      const error = caught(() => appendRecord("critic", record));
+      expect(error).toBeInstanceOf(StateWriteError);
+      expect((error as Error).message).toContain("toJSON exploded");
+      expect(readRecords("critic", "strict").records).toEqual([]);
+    });
+
     test("a per-world stream keeps worlds apart and refuses a write without one", () => {
       appendRecord("payload_samples", { tool: "Bash" }, "alpha");
       appendRecord("payload_samples", { tool: "Read" }, "beta");

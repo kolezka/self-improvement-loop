@@ -121,7 +121,7 @@ test("a schema 4 writer racing in before every snapshot is derived under the wri
   }
   const ids = (db.query("SELECT id FROM log_records ORDER BY id").all() as { id: number }[]).map((r) => r.id);
   expect(candidates).toEqual(ids.slice(0, -1));
-  // Two snapshots saw an underived row; the third attempt read under the lock.
-  expect(raced).toBe(2);
+  // Each of the three snapshots saw an underived row; the third attempt read under the lock.
+  expect(raced).toBe(3);
   expect(db.query("SELECT count(*) AS n FROM log_records WHERE cols IS NULL").get()).toEqual({ n: 0 });
 });

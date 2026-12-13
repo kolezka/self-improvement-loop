@@ -40,9 +40,16 @@ export class StoredRecord {
 
   /** An object a process writes: serialized once, and the columns come from
    * the parse of that text, so a toJSON that rewrites a field is honored.
-   * Throws StateWriteError when the serialized form is not a JSON object. */
+   * Throws StateWriteError when the serialized form is not a JSON object, or
+   * with the serializer's own message when serializing throws (a toJSON that
+   * throws, a BigInt, a cycle). */
   static fromRecord(record: unknown): StoredRecord {
-    const body = isObject(record) ? JSON.stringify(record) : undefined;
+    let body: string | undefined;
+    try {
+      body = isObject(record) ? JSON.stringify(record) : undefined;
+    } catch (error) {
+      throw new StateWriteError(error instanceof Error ? error.message : String(error));
+    }
     const stored = typeof body === "string" ? StoredRecord.fromText(body) : "not a JSON object";
     if (typeof stored === "string") throw new StateWriteError("not a JSON object");
     return stored;
@@ -83,26 +90,33 @@ export function insertLogRow(
   db.query(INSERT_SQL).run(stream, d.ts, d.world, stored.body, recordedAt, importId, d.ref, d.kind);
 }
 
-/** Whether any row still waits for its columns. Uses the partial index. */
-export const hasUnderived = (db: Database): boolean =>
-  db.query("SELECT 1 FROM log_records WHERE cols IS NULL LIMIT 1").get() !== null;
+/** Whether any row (of `stream`, when given) still waits for its columns. Uses the partial index. */
+export const hasUnderived = (db: Database, stream: string | null = null): boolean =>
+  (stream === null
+    ? db.query("SELECT 1 FROM log_records WHERE cols IS NULL LIMIT 1").get()
+    : db.query("SELECT 1 FROM log_records WHERE cols IS NULL AND stream = ? LIMIT 1").get(stream)) !== null;
 
 /** Rows deriveUnderived reads per batch, so memory stays bounded on a big table. */
 export const DERIVE_BATCH_ROWS = 5000;
 
-/** Fill ref, kind and the marker of every row with cols NULL, in batches,
- * inside the caller's write transaction. Ids travel as text so an id past
- * 2^53 is not rounded. A body JSON.parse refuses throws StateWriteError
- * (`what` names the operation); a body that is not an object derives to
- * null columns. Returns the rows derived. */
-export function deriveUnderived(db: Database, what: string): number {
+/** Fill ref, kind and the marker of rows with cols NULL (of `stream` only,
+ * when given), lowest id first, at most `maxRows` of them, inside the
+ * caller's write transaction. Ids travel as text so an id past 2^53 is not
+ * rounded. A body JSON.parse refuses throws StateWriteError (`what` names the
+ * operation); a body that is not an object derives to null columns. Returns
+ * the rows derived. */
+export function deriveUnderived(db: Database, what: string, stream: string | null = null, maxRows = Number.POSITIVE_INFINITY): number {
   // The common case, checked on the partial index without touching a body.
-  if (!hasUnderived(db)) return 0;
-  const select = db.query("SELECT CAST(id AS TEXT) AS id, body FROM log_records WHERE cols IS NULL ORDER BY id LIMIT ?");
+  if (!hasUnderived(db, stream)) return 0;
+  const select =
+    stream === null
+      ? db.query("SELECT CAST(id AS TEXT) AS id, body FROM log_records WHERE cols IS NULL ORDER BY id LIMIT ?2")
+      : db.query("SELECT CAST(id AS TEXT) AS id, body FROM log_records WHERE cols IS NULL AND stream = ?1 ORDER BY id LIMIT ?2");
   const update = db.query("UPDATE log_records SET ref = ?, kind = ?, cols = 1 WHERE id = CAST(? AS INTEGER) AND cols IS NULL");
   let total = 0;
-  for (;;) {
-    const rows = select.all(DERIVE_BATCH_ROWS) as { id: string; body: string }[];
+  while (total < maxRows) {
+    const batch = Math.min(DERIVE_BATCH_ROWS, maxRows - total);
+    const rows = (stream === null ? select.all(null, batch) : select.all(stream, batch)) as { id: string; body: string }[];
     if (rows.length === 0) return total;
     for (const row of rows) {
       const stored = StoredRecord.fromText(row.body);
@@ -114,5 +128,21 @@ export function deriveUnderived(db: Database, what: string): number {
       }
     }
     total += rows.length;
+  }
+  return total;
+}
+
+/** Run `remove`, which deletes log_records rows, holding the delete permit.
+ * The v5 trigger aborts any delete without it, so a schema 4 process still
+ * holding a handle (and its first-wins compaction) cannot delete. The permit
+ * row lives only inside the caller's write transaction, so no other
+ * connection ever sees it. Every log_records delete goes through here. */
+export function withDeletePermit<T>(db: Database, remove: () => T): T {
+  if (!db.inTransaction) throw new StateWriteError("loop state: a log_records delete must run inside a write transaction");
+  db.run("INSERT INTO delete_permit (id) VALUES (1)");
+  try {
+    return remove();
+  } finally {
+    db.run("DELETE FROM delete_permit");
   }
 }

@@ -4,7 +4,7 @@
 import type { Database } from "bun:sqlite";
 import { fsx, paths, StateReadError, StateWriteError } from "@sil/core";
 import { capRaw, ensureImported, ImportError, reasonOf } from "./import.ts";
-import { insertLogRow, StoredRecord } from "./log-row.ts";
+import { insertLogRow, StoredRecord, withDeletePermit } from "./log-row.ts";
 import { openState } from "./open.ts";
 import type { StoreRef } from "./stores.ts";
 import { type Stream, STREAMS } from "./stream-table.ts";
@@ -250,7 +250,7 @@ export function replaceStream(stream: Stream, jsonl: string, source: string, for
         db.run("ROLLBACK");
         return { written: false, imported: 0, quarantined: 0 };
       }
-      db.query(`DELETE FROM log_records WHERE ${rowsAt.sql}`).run(...rowsAt.args);
+      withDeletePermit(db, () => db.query(`DELETE FROM log_records WHERE ${rowsAt.sql}`).run(...rowsAt.args));
       db.query(`DELETE FROM quarantine WHERE ${quarantineAt.sql}`).run(...quarantineAt.args);
       const now = new Date().toISOString();
       const quarantine = db.query(

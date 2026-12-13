@@ -3,7 +3,8 @@
 // a second storage backend can implement the same contract.
 
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { deriveUnderived, hasUnderived } from "./log-row.ts";
+import { StateReadError } from "@sil/core";
+import { deriveUnderived, hasUnderived, withDeletePermit } from "./log-row.ts";
 import { openState } from "./open.ts";
 import type { Stream } from "./streams.ts";
 
@@ -19,7 +20,7 @@ function deleteInChunks(db: Database, sql: string, args: SQLQueryBindings[]): nu
     db.run("BEGIN IMMEDIATE");
     let deleted: number;
     try {
-      deleted = statement.run(...args).changes;
+      deleted = withDeletePermit(db, () => statement.run(...args).changes);
       db.run("COMMIT");
     } finally {
       if (db.inTransaction) db.run("ROLLBACK");
@@ -73,39 +74,44 @@ ORDER BY id`;
  * migrate or import. */
 export function usageCompactionCandidates(cutoff: string, floors: ReadonlyMap<string, number>): number[] {
   const db = openState();
-  return withDerivedColumns(db, () =>
-    floors.size === 0
+  return withDerivedUsage(db, () => {
+    refuseUnsafeIds(db);
+    return floors.size === 0
       ? (db.query(compactCandidatesSql("id")).all(cutoff) as { id: number }[]).map((r) => r.id)
-      : exportedOrUnsynced(db, compactCandidatesSql("id, body"), [cutoff], floors),
-  );
+      : exportedOrUnsynced(db, compactCandidatesSql("id, body"), [cutoff], floors);
+  });
+}
+
+/** Ids are JS numbers here. Past 2^53 one would be rounded onto a neighbor,
+ * and a floor or a delete by id would hit the wrong row, so retention stops
+ * before it reads any. */
+function refuseUnsafeIds(db: Database): void {
+  if (db.query(`SELECT 1 FROM log_records WHERE id > ${Number.MAX_SAFE_INTEGER} LIMIT 1`).get() !== null) {
+    throw new StateReadError("loop state: a log_records id is above 2^53, so retention stops");
+  }
 }
 
 /** Snapshot attempts before the read runs under the write lock instead. */
 const DERIVE_ATTEMPTS = 3;
 
-/** Run `read` on a view in which every row has its ref and kind. A schema 4
- * process still holding a handle opened before the v5 migration inserts rows
- * without them (cols NULL), so those are derived first, in a short BEGIN
- * IMMEDIATE, and `read` runs in a read snapshot that holds none. If such a
- * writer keeps racing in, the last attempt derives and reads under one write
- * lock. Old writers are never refused: hooks must not block. */
-function withDerivedColumns<T>(db: Database, read: () => T): T {
+/** Most usage rows one repair transaction derives, so a hook waits on one batch. */
+export const REPAIR_ROWS_PER_TXN = 1000;
+
+/** Run `read` on a snapshot in which every usage row has its ref and kind. A
+ * schema 4 process still holding a handle opened before the v5 migration
+ * inserts rows without them (cols NULL). The snapshot is checked first, with
+ * no write lock, so with nothing to repair compaction stays a plain read, as
+ * in schema 4. Otherwise only usage rows are derived, REPAIR_ROWS_PER_TXN per
+ * BEGIN IMMEDIATE (the marker makes it resumable), and the snapshot is taken
+ * again. If such a writer keeps racing in, the last attempt derives and reads
+ * under one write lock. Old writers are never refused: hooks must not block. */
+function withDerivedUsage<T>(db: Database, read: () => T): T {
   const what = "the usage log cannot be compacted";
   for (let attempt = 1; ; attempt++) {
-    const last = attempt >= DERIVE_ATTEMPTS;
-    db.run("BEGIN IMMEDIATE");
-    try {
-      deriveUnderived(db, what);
-      const out = last ? read() : undefined;
-      db.run("COMMIT");
-      if (last) return out as T;
-    } finally {
-      if (db.inTransaction) db.run("ROLLBACK");
-    }
     // A deferred BEGIN: the first SELECT fixes the snapshot `read` sees too (WAL).
     db.run("BEGIN");
     try {
-      if (!hasUnderived(db)) {
+      if (!hasUnderived(db, "usage_events")) {
         const out = read();
         db.run("COMMIT");
         return out;
@@ -113,6 +119,28 @@ function withDerivedColumns<T>(db: Database, read: () => T): T {
       db.run("COMMIT");
     } finally {
       if (db.inTransaction) db.run("ROLLBACK");
+    }
+    if (attempt >= DERIVE_ATTEMPTS) {
+      db.run("BEGIN IMMEDIATE");
+      try {
+        deriveUnderived(db, what, "usage_events");
+        const out = read();
+        db.run("COMMIT");
+        return out;
+      } finally {
+        if (db.inTransaction) db.run("ROLLBACK");
+      }
+    }
+    for (;;) {
+      let derived: number;
+      db.run("BEGIN IMMEDIATE");
+      try {
+        derived = deriveUnderived(db, what, "usage_events", REPAIR_ROWS_PER_TXN);
+        db.run("COMMIT");
+      } finally {
+        if (db.inTransaction) db.run("ROLLBACK");
+      }
+      if (derived < REPAIR_ROWS_PER_TXN) break;
     }
   }
 }
@@ -128,19 +156,31 @@ ORDER BY id`;
  * world in `floors` whose id is above its exported floor. Deletes nothing;
  * opening the handle may still create, migrate or import. */
 export function nudgeFireTrimCandidates(keep: number, floors: ReadonlyMap<string, number>): number[] {
-  return exportedOrUnsynced(openState(), NUDGE_TRIM_CANDIDATES_SQL, [keep], floors);
+  const db = openState();
+  db.run("BEGIN");
+  try {
+    refuseUnsafeIds(db);
+    const ids = exportedOrUnsynced(db, NUDGE_TRIM_CANDIDATES_SQL, [keep], floors);
+    db.run("COMMIT");
+    return ids;
+  } finally {
+    if (db.inTransaction) db.run("ROLLBACK");
+  }
 }
 
 /** Delete rows of `stream` by id, TRIM_CHUNK_ROWS per BEGIN IMMEDIATE, in
- * the order given. Returns the rows deleted. */
+ * the order given. Refuses, deleting nothing, an id that is not a safe
+ * integer. Returns the rows deleted. */
 export function deleteRecordIds(stream: Stream, ids: readonly number[]): number {
+  const bad = ids.find((id) => !Number.isSafeInteger(id));
+  if (bad !== undefined) throw new StateReadError(`loop state: log_records id ${bad} is not an integer below 2^53`);
   const db = openState();
   const statement = db.query("DELETE FROM log_records WHERE stream = ?2 AND id IN (SELECT value FROM json_each(?1))");
   let total = 0;
   for (let at = 0; at < ids.length; at += TRIM_CHUNK_ROWS) {
     db.run("BEGIN IMMEDIATE");
     try {
-      total += statement.run(JSON.stringify(ids.slice(at, at + TRIM_CHUNK_ROWS)), stream).changes;
+      total += withDeletePermit(db, () => statement.run(JSON.stringify(ids.slice(at, at + TRIM_CHUNK_ROWS)), stream).changes);
       db.run("COMMIT");
     } finally {
       if (db.inTransaction) db.run("ROLLBACK");

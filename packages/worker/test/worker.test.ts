@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { AliasSemanticConfig, Config as ConfigSchema, fsx, LlmConfig, LockHeld, paths, ProviderError, saveLlm, type Config, type QueueEntry, type World } from "@sil/core";
 import { appendRecord, closeState, readRecords } from "@sil/statedb";
-import { insertLogRow, openState, StoredRecord } from "@sil/statedb/testing";
+import { insertLogRow, openState, StoredRecord, withDeletePermit } from "@sil/statedb/testing";
 import { setTrimBoundsForTest } from "@sil/feedback/testing";
 import { entryPath, listQueue, loadEntry, setQueueCleared, writeEntry } from "@sil/store";
 import { countToolUses } from "@sil/transcript";
@@ -337,7 +337,7 @@ describe("runOnce entry whose session already has a reflection", () => {
     // The crash: the reflection is on disk, nothing written after it is.
     closeState();
     const db = openState();
-    db.run("DELETE FROM log_records WHERE stream IN ('critic', 'reflect_runs')");
+    db.transaction(() => withDeletePermit(db, () => db.run("DELETE FROM log_records WHERE stream IN ('critic', 'reflect_runs')")))();
     closeState();
     rmSync(join(paths.inboxDir("default"), normal.inbox[0]!));
     rmSync(entryPath("done", "sess-cut"), { force: true });
@@ -374,7 +374,7 @@ describe("runOnce entry whose session already has a reflection", () => {
 
     closeState();
     const db = openState();
-    db.run("DELETE FROM log_records WHERE stream IN ('critic', 'reflect_runs')");
+    db.transaction(() => withDeletePermit(db, () => db.run("DELETE FROM log_records WHERE stream IN ('critic', 'reflect_runs')")))();
     closeState();
     rmSync(entryPath("done", "sess-cut"), { force: true });
     const peerRuns = join(paths.syncDir("default"), "machines", "laptop", "events", "reflect_runs");

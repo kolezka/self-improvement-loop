@@ -363,8 +363,9 @@ export class PostgresBackend implements StateBackend {
       let stored: StoredRecord;
       try {
         stored = StoredRecord.fromRecord(record);
-      } catch {
-        throw new StateWriteError(`${label} cannot be written (not a JSON object)`);
+      } catch (error) {
+        // fromRecord names the reason: not an object, or the serializer's own message.
+        throw new StateWriteError(`${label} cannot be written (${(error as Error).message})`);
       }
       const d = deriveColumns(stored, ref.world, false);
       if (holdsNul(d)) throw new StateWriteError(`${label} cannot be written (ts, world, ref or kind holds a NUL character)`);

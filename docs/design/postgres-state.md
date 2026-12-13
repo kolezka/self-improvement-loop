@@ -264,7 +264,7 @@ added first.
   worker) and keep the facade for everything else. That is a subset of the ops registry, which is already
   async at its entry [V packages/ops/src/registry.ts:21].
 
-The second is the safer default; the gate decides whether the first is good enough [U].
+The second is the safer default. Decided 2026-12-13: the async path (open question 9).
 
 ### 2.3 Connection handling
 
@@ -731,6 +731,7 @@ the values taken before, and update the operations notes.
    [V packages/openclaw/src/store.ts:75-78]? Avoiding it means getting the schema name another way.
 7. Will anything outside sil read the `sil` schema? It is private: columns and the spill delay can
    change between releases.
-8. Is "last wins" for a duplicated `ref` or `kind` acceptable as a declared change on both backends
-   (3.2 item 3)?
-9. `sil web`: an async path for its state backed handlers, or a capped stall (2.2)?
+8. Decided 2026-12-13: "last wins" for a duplicated `ref` or `kind` is a declared change on both
+   backends (3.2 item 3).
+9. Decided 2026-12-13: `sil web` gets an async path for its state backed handlers (2.2). No capped
+   stall.

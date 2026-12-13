@@ -27,6 +27,7 @@ import {
   STREAMS,
   updateReflectionIndex,
 } from "../src/index.ts";
+import { closeHookDb, hookWrite } from "../src/hook.ts";
 import { journalPath, MigrateError, migrateBackend, type MigrateResult } from "../src/migrate-backend.ts";
 import { PostgresBackend } from "../src/pg-backend.ts";
 import { openState } from "../src/testing.ts";
@@ -417,6 +418,31 @@ describe.skipIf(pgDsn === null)("sil state migrate-backend", () => {
     expect(() => appendRecord("critic", { n: 2 })).toThrow(
       "loop state: this SQLite file was migrated to postgres at 2026-12-13T00:00:00.000Z and is read-only",
     );
+  });
+
+  test("guard: the hook spills instead of writing to a file carrying migrated_to_postgres_at", () => {
+    appendRecord("critic", { n: 1 });
+    closeState();
+    // Positive control on the same file: the hook writes while the key is absent.
+    expect(hookWrite("usage_events", [{ ts: "2026-12-13T00:00:00.000Z", n: 1 }])).toBe("db");
+    closeHookDb();
+    openState().run("INSERT INTO meta (key, value) VALUES ('migrated_to_postgres_at', '2026-12-13T00:00:00.000Z')");
+    closeState();
+    expect(hookWrite("usage_events", [{ ts: "2026-12-13T00:00:01.000Z", n: 2 }])).toBe("spilled");
+    closeHookDb();
+    const db = new Database(paths.loopStateDb(), { readwrite: true, create: false });
+    expect((db.query("SELECT count(*) AS n FROM log_records WHERE stream = 'usage_events'").get() as { n: number }).n).toBe(1);
+    db.close();
+  });
+
+  test("an id above 2^53 stops the copy before postgres is touched", async () => {
+    appendRecord("critic", { n: 1 });
+    openState().run("INSERT INTO log_records (id, stream, body, recorded_at, cols) VALUES (9007199254740993, 'critic', '{}', 'now', 1)");
+    closeState();
+    const error = await caught(migrateBackend({ to: "postgres" }));
+    expect(error.message).toBe("log_records has an id above 2^53; the copy stops instead of rounding it");
+    expect(await pgState()).toBeNull();
+    expect(configBackend()).toBe("sqlite");
   });
 
   test("guard: a handle opened before the seal cannot write after it", async () => {

@@ -1,6 +1,6 @@
 # Loop state in PostgreSQL: design
 
-Status: proposal, 2026-12-11. Phases 1 and 1b are merged (#149, #148); the rest is not implemented.
+Status: proposal, 2026-12-11. Phases 1, 1b and 2 are merged (#149, #148, #151); the rest is not implemented.
 Base: `origin/main` at `95c86e1` (1.11.0). The first gateway deployment this targets runs 1.10.1 [P].
 
 ## Evidence legend
@@ -641,7 +641,7 @@ error. Independent of everything else.
   passes without any lock, because the processes never overlap); a dead holder's lock is taken over;
   a live holder past 5 s gives the old error.
 
-**Phase 2. `StateBackend` interface and `state.backend` config.** The SQLite backend is the current code
+**Phase 2. `StateBackend` interface and `state.backend` config.** Done in #151. The SQLite backend is the current code
 behind the interface. Add `state_backend` to the hook snapshot. Default `sqlite`. `openState` leaves the
 public barrel [V packages/statedb/src/index.ts:14]; fixtures get a test-only export. Record the exact
 list of synchronous callers (2.2).
@@ -660,6 +660,13 @@ reflection index, sync state, the writer lock trigger, error mapping. New bundle
   document, alias and reflection index suites; import, status and quarantine suites join in Phase 4.
 - Nobody can select the backend in production yet: without `backend_state = 'ready'`, which only
   Phase 5's command writes, every PostgreSQL handle refuses (3.5).
+- Bundle restore onto a fresh host saves the bundle's `config.yaml` only after it writes rows, and
+  selection reads the saved file. Once PostgreSQL is registered, save the config (or select from it)
+  before the first write, or the rows land in SQLite. Phase 2 only refuses a backend the build cannot
+  serve [V apps/cli/src/bundle.ts restore()].
+- Selection is re-read when `config.yaml` changes (inode, size, mtime), so a running `sil web` switches
+  on its next operation. Switching away closes the old backend's handles; test that a PostgreSQL
+  reserved connection is released on that path.
 - Ordering: two connections, the first holds its insert open, the reader must not see the second id
   first. Negative control: the same test without the trigger must fail.
 - Data: a `\u0000` escape, a lone surrogate, a duplicated key, a 1000 deep nesting, mixed case and

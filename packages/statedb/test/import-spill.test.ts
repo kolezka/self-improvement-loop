@@ -5,7 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSy
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fsx, paths, StateReadError, StateWriteError } from "@sil/core";
-import { appendRecord, closeState, exportJsonl, type ImportIo, openState, readRecords, replaceStream, setImportIoForTest, stateStatus, type Stream, STREAMS } from "../src/index.ts";
+import { appendRecord, closeState, exportJsonl, type ImportIo, readRecords, replaceStream, setImportIoForTest, stateStatus, type Stream, STREAMS } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};

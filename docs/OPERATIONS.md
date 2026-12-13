@@ -733,6 +733,18 @@ attempts) and the per-world alias map moved from files into one SQLite file,
 
 An aliases file's backup stays in the data dir, next to where the file was.
 
+`config.yaml` names the backend:
+
+```yaml
+state:
+  backend: sqlite                    # default; postgres is not built yet
+  dsn_env: SIL_STATE_DATABASE_DSN    # variable holding the postgres DSN
+```
+
+`backend: postgres` without that variable set is a config error, and with it
+every state command fails with "this build has no postgres backend yet". Neither
+case falls back to the SQLite file. The DSN never goes in `config.yaml`.
+
 Nothing to do by hand. The first `sil` command, worker pass or `sil web` that
 reads or writes one of these imports the old file and renames it to
 `<file>.imported-<stamp>-<id>`, for example

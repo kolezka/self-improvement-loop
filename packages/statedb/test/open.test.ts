@@ -6,7 +6,8 @@ import { dirname, join } from "node:path";
 import { paths, StateWriteError } from "@sil/core";
 import * as fsProbe from "@sil/core/fs-probe";
 import type { FilesystemClass } from "@sil/core/fs-probe";
-import { closeState, MIGRATIONS, openState, SCHEMA_VERSION } from "../src/index.ts";
+import { closeState, MIGRATIONS, SCHEMA_VERSION } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 import { checkSameDevice, connect, prepare, type Probe, recordProbe } from "../src/open.ts";
 
 // mock.module stays registered for the whole bun test process, so the stub

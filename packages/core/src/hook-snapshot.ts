@@ -32,11 +32,16 @@ export interface WorkerConfig {
   auto_kick: boolean;
 }
 
+/** Config `state.backend`. Declared here, not imported from schemas.ts, which pulls in zod. */
+export type HookStateBackend = "sqlite" | "postgres";
+
 export interface HookSnapshot {
   version: number;
   worlds: HookWorld[];
   worker: WorkerConfig;
   plugin_root: string;
+  /** A snapshot written before the field existed means SQLite. */
+  state_backend: HookStateBackend;
   /** Set when the file was present but its worlds could not be read as
    * written. Ownership is then unknown, so resolveWorld refuses every cwd. */
   malformed?: string;
@@ -139,6 +144,14 @@ function coerceWorld(v: unknown): { world: HookWorld | null; problem: string | n
   };
 }
 
+/** Missing means SQLite, the only backend older snapshots knew. Any value
+ * other than "sqlite" counts as not SQLite: a newer writer may name a backend
+ * this build does not know. Hooks act on the field from Phase 4 of
+ * docs/design/postgres-state.md; until then they still write SQLite. */
+function coerceStateBackend(v: unknown): HookStateBackend {
+  return v === undefined || v === "sqlite" ? "sqlite" : "postgres";
+}
+
 function coerceWorker(v: unknown): WorkerConfig {
   if (!isRecord(v)) return { ...DEFAULT_WORKER };
   return {
@@ -207,7 +220,13 @@ export function duplicateWorldRepoProblem(dup: { repo: string; worlds: [string, 
  * resolveWorld must not route a session by a guess. */
 export function coerceSnapshot(obj: unknown, defaults: { defaultWorld: HookWorld; pluginRoot: string }): HookSnapshot {
   if (!isRecord(obj)) {
-    const snap: HookSnapshot = { version: 1, worlds: [defaults.defaultWorld], worker: { ...DEFAULT_WORKER }, plugin_root: defaults.pluginRoot };
+    const snap: HookSnapshot = {
+      version: 1,
+      worlds: [defaults.defaultWorld],
+      worker: { ...DEFAULT_WORKER },
+      plugin_root: defaults.pluginRoot,
+      state_backend: "sqlite",
+    };
     if (obj !== undefined) snap.malformed = "hook snapshot is not a JSON object";
     return snap;
   }
@@ -231,6 +250,7 @@ export function coerceSnapshot(obj: unknown, defaults: { defaultWorld: HookWorld
     worlds: worlds.length > 0 ? worlds : [defaults.defaultWorld],
     worker: coerceWorker(obj["worker"]),
     plugin_root: str(obj["plugin_root"], "") || defaults.pluginRoot,
+    state_backend: coerceStateBackend(obj["state_backend"]),
   };
   if (problem !== null) snap.malformed = problem;
   return snap;

@@ -23,7 +23,7 @@ test(
     // Each pair of children opens ROUNDS fresh STATE dirs in lockstep, so one
     // run tries PAIRS * ROUNDS simultaneous fresh opens. Measured on 6b20c2d:
     // one fresh pair per run caught the race in about 1 run of 5.
-    const src = join(import.meta.dir, "..", "src", "index.ts");
+    const src = join(import.meta.dir, "..", "src", "testing.ts");
     const startAt = Date.now() + 2000;
     const program =
       `import { join } from "node:path";\nimport { paths } from "@sil/core";\nimport { openState } from ${JSON.stringify(src)};\n` +

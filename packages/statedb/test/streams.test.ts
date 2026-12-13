@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { paths, StateReadError, StateWriteError } from "@sil/core";
-import { appendRecord, closeState, countQuarantined, exportJsonl, openState, readRecords, readRowsAfter, replaceStream } from "../src/index.ts";
+import { appendRecord, closeState, countQuarantined, exportJsonl, readRecords, readRowsAfter, replaceStream } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};

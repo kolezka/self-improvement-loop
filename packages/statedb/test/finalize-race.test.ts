@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fsx, paths } from "@sil/core";
-import { closeState, openState, readRecords, setImportIoForTest, stateStatus } from "../src/index.ts";
+import { closeState, readRecords, setImportIoForTest, stateStatus } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 import { importStreamOn } from "../src/import.ts";
 
 let tmp: string;

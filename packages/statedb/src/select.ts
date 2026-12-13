@@ -1,0 +1,79 @@
+// Which StateBackend serves this process: config.yaml `state.backend`, read
+// again whenever the file changes, so a save from sil web's config editor
+// takes effect on the next operation. A backend that is configured but not
+// registered in this build fails loud; nothing falls back to SQLite.
+
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
+import { type Config, ConfigError, loadConfig, paths, type StateBackendKind, stateBackendChoice } from "@sil/core";
+import type { Capability, StateBackend } from "./backend.ts";
+import { CAPABILITIES } from "./backend.ts";
+import { sqliteBackend } from "./sqlite-backend.ts";
+
+export interface RegisteredBackend {
+  kind: StateBackendKind;
+  backend: StateBackend;
+  capabilities: readonly Capability[];
+}
+
+// A new backend is one more entry here. The contract harness runs every suite
+// once per entry, for the capabilities it declares.
+const REGISTERED: ReadonlyMap<StateBackendKind, RegisteredBackend> = new Map([
+  ["sqlite", { kind: "sqlite", backend: sqliteBackend, capabilities: CAPABILITIES }],
+]);
+
+let selected: { configPath: string; stamp: string; backend: StateBackend } | null = null;
+
+/** Identity of config.yaml's current content: inode, size and mtime in
+ * nanoseconds. saveConfig writes through a rename, so a save changes the inode
+ * even within one mtime tick. null when the file cannot be stat'ed: nothing is
+ * cached, and loadConfig reports the error as a ConfigError. */
+function configStamp(path: string): string | null {
+  try {
+    const st = statSync(path, { bigint: true });
+    return `${st.ino}:${st.size}:${st.mtimeNs}`;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : null;
+  }
+}
+
+/** The registered backend `cfg` selects. Throws ConfigError when postgres has
+ * no DSN and when the backend is not part of this build. */
+function backendFor(cfg: Config): StateBackend {
+  const choice = stateBackendChoice(cfg);
+  const entry = REGISTERED.get(choice.backend);
+  if (entry === undefined) throw new ConfigError(`state.backend is ${choice.backend}, but this build has no ${choice.backend} backend yet`);
+  return entry.backend;
+}
+
+/** The backend config.yaml selects. Throws ConfigError when config.yaml
+ * cannot be read, when postgres has no DSN, and when the selected backend is
+ * not part of this build. */
+export function stateBackend(): StateBackend {
+  const configPath = resolve(paths.configFile());
+  const stamp = configStamp(configPath);
+  if (stamp !== null && selected !== null && selected.configPath === configPath && selected.stamp === stamp) return selected.backend;
+  const previous = selected;
+  selected = null;
+  const backend = backendFor(loadConfig(configPath));
+  if (previous !== null && previous.backend !== backend) previous.backend.close();
+  if (stamp !== null) selected = { configPath, stamp, backend };
+  return backend;
+}
+
+/** Throws the ConfigError stateBackend() would throw once `cfg` is saved.
+ * For a caller that writes state before it saves the config it will run
+ * under, such as a bundle restore onto a fresh host. */
+export function checkStateBackend(cfg: Config): void {
+  backendFor(cfg);
+}
+
+/** Close every registered backend and forget the selection, so the next
+ * call reads config.yaml again. */
+export function closeState(): void {
+  selected = null;
+  for (const entry of REGISTERED.values()) entry.backend.close();
+}
+
+/** Every backend this build can serve, in registration order. */
+export const registeredBackends = (): RegisteredBackend[] => [...REGISTERED.values()];

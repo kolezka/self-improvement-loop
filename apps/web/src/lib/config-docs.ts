@@ -28,6 +28,7 @@ export const SECTIONS: FieldSection[] = [
   { key: "worker", title: "Worker", blurb: "The background process that reflects on sessions and runs the curriculum." },
   { key: "web", title: "Web console", blurb: "Where `sil web` listens." },
   { key: "alias_semantic", title: "Alias second opinion", blurb: "Optional model check on suggested pattern aliases." },
+  { key: "state", title: "Loop state", blurb: "Where logs, documents and the alias map are stored." },
 ];
 
 const PATH_RULE = "Absolute or starting with ~/; a relative path is refused.";
@@ -553,6 +554,31 @@ export const FIELD_DOCS: FieldDoc[] = [
     defaultValue: 0.6,
     summary: "Confidence below which a verdict reads `unsure`.",
     detail: "Whatever the model picked, a lower confidence is reported as unsure.",
+  },
+
+  // --- state ------------------------------------------------------------
+  {
+    path: "state",
+    type: "object",
+    summary: "The loop-state storage backend.",
+    detail: "Every sil process reads this before it touches loop state. The hook snapshot carries a copy for the hooks.",
+  },
+  {
+    path: "state.backend",
+    type: "sqlite | postgres",
+    defaultValue: "sqlite",
+    summary: "Where loop state lives.",
+    detail: "sqlite is the local loop-state.sqlite file. postgres is not built yet: selecting it makes every state command fail, and nothing falls back to SQLite.",
+    readBy: "every sil command, the worker, sil web",
+    caution: "Changing it does not move any data.",
+  },
+  {
+    path: "state.dsn_env",
+    type: "environment variable name",
+    defaultValue: "SIL_STATE_DATABASE_DSN",
+    summary: "The variable that holds the postgres DSN.",
+    detail: "The DSN itself never goes in config.yaml. With backend postgres and this variable unset, loading state is a config error.",
+    readBy: "every sil command, the worker, sil web",
   },
 ];
 

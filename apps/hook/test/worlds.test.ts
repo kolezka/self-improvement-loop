@@ -52,6 +52,7 @@ describe("resolveWorld", () => {
       worlds: [world("outer-world", [outer]), world("inner-world", [inner])],
       worker: { idle_minutes: 10, curriculum_interval_minutes: 60, min_tool_uses: 6, auto_kick: true },
       plugin_root: root,
+      state_backend: "sqlite",
     };
     expect(resolveWorld(snapshot, inner)?.name).toBe("inner-world");
     expect(resolveWorld(snapshot, outer)?.name).toBe("outer-world");
@@ -64,6 +65,7 @@ describe("resolveWorld", () => {
       worlds: [world("specific", [join(root, "specific-repo")]), world("catch-all", [])],
       worker: { idle_minutes: 10, curriculum_interval_minutes: 60, min_tool_uses: 6, auto_kick: true },
       plugin_root: root,
+      state_backend: "sqlite",
     };
     expect(resolveWorld(snapshot, join(root, "elsewhere"))?.name).toBe("catch-all");
   });
@@ -75,6 +77,7 @@ describe("resolveWorld", () => {
       worlds: [world("specific", [join(root, "specific-repo")])],
       worker: { idle_minutes: 10, curriculum_interval_minutes: 60, min_tool_uses: 6, auto_kick: true },
       plugin_root: root,
+      state_backend: "sqlite",
     };
     expect(resolveWorld(snapshot, join(root, "elsewhere"))).toBeNull();
   });

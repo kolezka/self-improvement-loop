@@ -34,6 +34,7 @@ function snapshot(overrides: Partial<HookSnapshot["worker"]> = {}): HookSnapshot
     worlds: [{ name: "default", repos: [], nudges_dir: "", rules_file: "", rules_inject: false }],
     worker: { ...DEFAULT_WORKER, ...overrides },
     plugin_root: hookEnv.pluginRoot,
+    state_backend: "sqlite",
   };
 }
 

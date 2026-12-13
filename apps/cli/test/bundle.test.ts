@@ -6,7 +6,8 @@ import { Config, type HumanFeedback, loadConfig, StateReadError, World } from "@
 import { loadPayloadCorpus } from "@sil/curriculum";
 import { listHuman } from "@sil/feedback";
 import { loadAliases, loadAliasesStrict, saveAliases } from "@sil/store";
-import { appendRecord, closeState, openState, readRecords } from "@sil/statedb";
+import { appendRecord, closeState, readRecords } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import { exportBundle, humanBytes, importBundle, isArchivePath, portableConfig } from "../src/bundle.ts";
 import { run } from "../src/main.ts";
 
@@ -443,6 +444,20 @@ describe("aliases in loop state", () => {
     useRoots("hostB");
     importBundle({ src: dest });
     expect(loadAliases("default")).toEqual({ old: "new" });
+  });
+
+  test("a fresh host refuses a bundle whose config selects a backend this build cannot serve, before writing state", async () => {
+    const dest = await exportAliasesFromHostA();
+    const bundleConfig = join(dest, "config", "config.yaml");
+    const { ConfigError, paths, saveConfig } = await import("@sil/core");
+    saveConfig({ ...loadConfig(bundleConfig), state: { backend: "postgres", dsn_env: "SIL_TEST_BUNDLE_DSN" } }, bundleConfig);
+    expect(loadConfig(bundleConfig).state.backend).toBe("postgres");
+    useRoots("hostB");
+    delete process.env["SIL_TEST_BUNDLE_DSN"];
+    expect(() => importBundle({ src: dest })).toThrow(new ConfigError("state.backend is postgres, but SIL_TEST_BUNDLE_DSN is not set; export the loop-state database DSN"));
+    expect(existsSync(paths.loopStateDb())).toBe(false);
+    expect(existsSync(paths.configFile())).toBe(false);
+    expect(existsSync(paths.llmFile())).toBe(false);
   });
 
   test("a host with aliases keeps them and reports a skip, unless --force", async () => {

@@ -4,7 +4,8 @@ import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { paths, StateReadError } from "@sil/core";
-import { appendRecord, closeState, dropQuarantine, exportLegacy, listQuarantine, openState, replaceAliases, saveDoc, stateStatus } from "../src/index.ts";
+import { appendRecord, closeState, dropQuarantine, exportLegacy, listQuarantine, replaceAliases, saveDoc, stateStatus } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 // A namespace import, so a missing export fails the test, not the module link.
 import * as statedb from "../src/index.ts";
 

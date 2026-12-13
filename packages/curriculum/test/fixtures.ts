@@ -19,7 +19,8 @@ import {
 import { git, setNudgeAdapter, type GateCorpusResult, type NudgeAdapter } from "@sil/curriculum";
 import { recordReflectRun } from "@sil/feedback";
 import { Database } from "bun:sqlite";
-import { closeState, openState } from "@sil/statedb";
+import { closeState } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import { writeReflection } from "@sil/store";
 
 const ENV_KEYS = [

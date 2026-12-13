@@ -8,7 +8,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AliasSemanticConfig, LlmConfig, paths, saveLlm, StateReadError, type Config } from "@sil/core";
-import { closeState, openState, readDoc, saveDoc } from "@sil/statedb";
+import { closeState, readDoc, saveDoc } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import { writeEntry } from "@sil/store";
 import { runOnce, status } from "../src/index.ts";
 import { restoreEnv, setSilDirs, writeSampleTranscript } from "../../transcript/test/fixture.ts";
@@ -58,7 +59,7 @@ function cfg(): Config {
     max_total_rule_chars: 12000, auto_merge: false, retire_after_days: 45, observe_min_sessions: 20, observe_max_days: 14, max_rewords: 2, escalate_ratio: 0.9 },
     worker: { idle_minutes: 10, curriculum_interval_minutes: 60, curriculum_max_patterns: 6, curriculum_max_minutes: 15, reflect_max_sessions: 8, reflect_max_minutes: 20, min_tool_uses: 99, auto_kick: true },
     web: { port: 8766, host: "127.0.0.1", allowed_hosts: [] },
-    alias_semantic: AliasSemanticConfig.parse({}),
+    alias_semantic: AliasSemanticConfig.parse({}), state: { backend: "sqlite", dsn_env: "SIL_STATE_DATABASE_DSN" },
   };
 }
 

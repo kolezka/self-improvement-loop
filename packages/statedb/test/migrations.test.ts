@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { paths, StateWriteError } from "@sil/core";
-import { closeState, MIGRATIONS, openState, SCHEMA_VERSION } from "../src/index.ts";
+import { closeState, MIGRATIONS, SCHEMA_VERSION } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};

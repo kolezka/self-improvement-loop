@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { paths } from "@sil/core";
 import { closeHookDb, hookWrite } from "../src/hook.ts";
-import { closeState, openState, readRecords, setImportIoForTest, stateStatus } from "../src/index.ts";
+import { closeState, readRecords, setImportIoForTest, stateStatus } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};

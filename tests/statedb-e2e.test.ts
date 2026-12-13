@@ -13,7 +13,8 @@ import { Config, fsx, Ledger, ledgerPath, loadConfig, paths, type QueueEntry, sa
 import { serializeSpool, SPOOL_FILE_NAME, SPOOL_VERSION, type SpoolAppend } from "@sil/core/spool";
 import * as feedback from "@sil/feedback";
 import { invoke } from "@sil/ops";
-import { closeState, openSpillPath, openState, readRecords, type StateStatus, type Stream } from "@sil/statedb";
+import { closeState, openSpillPath, readRecords, type StateStatus, type Stream } from "@sil/statedb";
+import { openState } from "@sil/statedb/testing";
 import { listReflectionHeadsStrict, loadAliases, loadQueueCleared, readProposalEvents, saveLedger, writeEntry, writeReflection } from "@sil/store";
 import type { HistorySeries } from "../packages/ops/src/handlers/history.ts";
 import { type HookEnv, MAIN_TS, runHook } from "../apps/hook/test/helpers.ts";

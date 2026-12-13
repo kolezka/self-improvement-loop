@@ -16,7 +16,7 @@ import { z } from "zod";
 import { assertOneHop, type Config, isSlug, ValidationError, fsx, loadConfig, paths, saveConfig, targetRoot, writeHookSnapshot } from "@sil/core";
 import { git } from "@sil/curriculum";
 import { loadAliasesStrict, saveAliases } from "@sil/store";
-import { exportJsonl, replaceStream, type Stream } from "@sil/statedb";
+import { checkStateBackend, exportJsonl, replaceStream, type Stream } from "@sil/statedb";
 import { mergeWorlds } from "./importer.ts";
 
 export const BUNDLE_VERSION = 1;
@@ -462,6 +462,9 @@ function restore(root: string, source: string, manifest: BundleManifest, opts: I
   const fresh = !fsx.exists(paths.configFile());
   const cfg = fresh ? { ...bundleCfg, worlds: [...worlds] } : loadConfig();
   const addedWorlds = fresh ? worlds.length : mergeWorlds(cfg, worlds);
+  // State rows land wherever config.yaml selects, and a fresh host saves the
+  // bundle's config only at the end. Refuse a backend it cannot serve first.
+  checkStateBackend(cfg);
 
   const stats = blank();
   const warnings: string[] = [];

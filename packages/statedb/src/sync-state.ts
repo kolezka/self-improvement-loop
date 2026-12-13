@@ -3,7 +3,7 @@
 // in @sil/sync, so the retention trim validates it with the same reader.
 
 import { StateReadError } from "@sil/core";
-import { readDoc, saveDoc } from "./docs.ts";
+import { readDoc, saveDoc } from "./api.ts";
 
 export interface SyncState {
   last_export: string | null;

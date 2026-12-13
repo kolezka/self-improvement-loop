@@ -10,13 +10,13 @@ import {
   closeState,
   deleteRecordIds,
   nudgeFireTrimCandidates,
-  openState,
   type Stream,
   streamWorlds,
   TRIM_CHUNK_ROWS,
   trimStream,
   usageCompactionCandidates,
 } from "../src/index.ts";
+import { openState } from "../src/testing.ts";
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};

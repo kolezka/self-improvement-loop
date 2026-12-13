@@ -77,6 +77,21 @@ export function stateBackend(): StateBackend {
   return backend;
 }
 
+let named: { configPath: string; stamp: string; kind: StateBackendKind } | null = null;
+
+/** The backend kind config.yaml names, without configuring or opening it:
+ * for sil web, which routes state work by it on every request. Throws the
+ * ConfigError loadConfig throws. */
+export function configuredBackendKind(): StateBackendKind {
+  const configPath = resolve(paths.configFile());
+  const stamp = configStamp(configPath);
+  if (stamp !== null && named !== null && named.configPath === configPath && named.stamp === stamp) return named.kind;
+  named = null;
+  const kind = loadConfig(configPath).state.backend;
+  if (stamp !== null) named = { configPath, stamp, kind };
+  return kind;
+}
+
 /** Throws the ConfigError stateBackend() would throw once `cfg` is saved.
  * For a caller that writes state before it saves the config it will run
  * under, such as a bundle restore onto a fresh host. */

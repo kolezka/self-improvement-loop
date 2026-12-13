@@ -22,6 +22,9 @@ export const BUNDLES: Array<{ entry: string; out: string; target?: "bun" | "brow
   // The postgres state backend's worker thread. pg-bridge.ts loads it by URL
   // from next to the bundle that spawns it, so only that worker carries Bun.SQL.
   { entry: "packages/statedb/src/pg-worker.ts", out: "pg-worker.js" },
+  // sil web's op thread: with the postgres backend, ops run there so a state
+  // call blocks that thread, not the server. op-thread.ts loads it by URL.
+  { entry: "apps/server/src/op-worker.ts", out: "op-worker.js" },
   // Claude Code's function-hooks module sandbox has no Node and no Bun
   // globals. "browser" does not refuse a "node:" import at bundle time: it
   // inlines a full polyfill for it instead (confirmed empirically: a

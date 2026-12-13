@@ -19,7 +19,7 @@ describe.skipIf(!built)("dist/", () => {
     expect(recorded).toBe(sourceHash());
   });
 
-  test.each(["hook.js", "cli.js", "server.js", "gate-runner.js", "hook-module.js", "pg-worker.js"])("dist/%s exists", (name) => {
+  test.each(["hook.js", "cli.js", "server.js", "gate-runner.js", "hook-module.js", "pg-worker.js", "op-worker.js"])("dist/%s exists", (name) => {
     expect(existsSync(join(DIST, name))).toBe(true);
   });
 

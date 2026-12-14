@@ -1,6 +1,6 @@
 {
   "name": "@sil/hook",
-  "version": "1.12.3",
+  "version": "1.12.4",
   "private": true,
   "type": "module",
   "dependencies": {

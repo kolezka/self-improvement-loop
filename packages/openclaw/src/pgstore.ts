@@ -219,6 +219,13 @@ export class PgAgentStore {
       throw new StoreUnavailableError(`agent ${this.agentId}: Postgres schema ${this.schema} is missing or the user has no SELECT grant on it`);
     }
     const present = new Set(rows.map((r) => `${String(r["table_name"])}.${String(r["column_name"])}`));
+    for (const table of Object.keys(IDENTITY)) {
+      // A role granted only the transcript tables sees nothing of these; that
+      // is a grant to fix, not a schema change that fails the session.
+      if (![...present].some((key) => key.startsWith(`${table}.`))) {
+        throw new StoreUnavailableError(`agent ${this.agentId}: Postgres table ${this.schema}.${table} is missing or the user has no SELECT grant on it`);
+      }
+    }
     for (const [table, columns] of [...Object.entries(REQUIRED), ...Object.entries(IDENTITY)]) {
       for (const column of columns) {
         if (!present.has(`${table}.${column}`)) throw new TranscriptSchemaError(table, column, `Postgres schema ${this.schema}`);

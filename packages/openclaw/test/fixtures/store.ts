@@ -63,7 +63,7 @@ export function buildStore(file: string, sessions: FixtureSession[], opts: Build
       db.run("CREATE TABLE schema_meta (meta_key TEXT PRIMARY KEY, role TEXT, schema_version INTEGER, agent_id TEXT)");
       db.query("INSERT INTO schema_meta VALUES ('primary', 'agent', 43, ?)").run(identity.agentId);
       db.query("INSERT INTO schema_meta VALUES ('media-persistence-rows-v1', 'agent', 1, ?)").run(identity.agentId);
-      db.run("CREATE TABLE openclaw_schema_meta (store TEXT PRIMARY KEY, store_id TEXT, version INTEGER)");
+      db.run("CREATE TABLE openclaw_schema_meta (store TEXT, store_id TEXT, version INTEGER)");
       db.query("INSERT INTO openclaw_schema_meta VALUES ('agent', ?, 43)").run(identity.storeId);
     }
     for (const s of sessions) addSession(db, s, omit);

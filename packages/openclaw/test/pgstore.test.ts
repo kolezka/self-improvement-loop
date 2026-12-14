@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -277,11 +278,42 @@ describe("Postgres reader", () => {
     expect(String(err)).toContain(`records agent "sre", not ${AGENT}`);
   });
 
-  test("a schema without its identity tables is a schema change", async () => {
-    buildStore(backing, [session("s1")], { identity: null });
-    const err = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing)).catch((e: unknown) => e);
+  /** Open against the fixture after one SQL change to its identity tables. */
+  async function openAfter(sql: string): Promise<unknown> {
+    buildStore(backing, [session("s1")]);
+    const db = new Database(backing);
+    db.run(sql);
+    db.close();
+    return PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing)).catch((e: unknown) => e);
+  }
+
+  // A role granted only the transcript tables sees no identity columns: a
+  // grant to fix, not a schema change that would retire sessions as failed.
+  for (const table of ["schema_meta", "openclaw_schema_meta"]) {
+    test(`an invisible ${table} is unavailable, not a schema change`, async () => {
+      const err = await openAfter(`DROP TABLE ${table}`);
+      expect(err).toBeInstanceOf(StoreUnavailableError);
+      expect(err).not.toBeInstanceOf(TranscriptSchemaError);
+      expect(String(err)).toContain(`${SCHEMA}.${table} is missing or the user has no SELECT grant on it`);
+    });
+  }
+
+  test("an identity table without its column is a schema change", async () => {
+    const err = await openAfter("ALTER TABLE openclaw_schema_meta DROP COLUMN store_id");
     expect(err).toBeInstanceOf(TranscriptSchemaError);
-    expect(String(err)).toContain("schema_meta.meta_key is missing");
+    expect(String(err)).toContain("openclaw_schema_meta.store_id is missing");
+  });
+
+  test("no primary row is refused", async () => {
+    const err = await openAfter("DELETE FROM schema_meta WHERE meta_key = 'primary'");
+    expect(err).toBeInstanceOf(StoreUnavailableError);
+    expect(String(err)).toContain("records agent (0 rows)");
+  });
+
+  test("two agent store rows are refused", async () => {
+    const err = await openAfter("INSERT INTO openclaw_schema_meta SELECT * FROM openclaw_schema_meta");
+    expect(err).toBeInstanceOf(StoreUnavailableError);
+    expect(String(err)).toContain("records store (2 rows)");
   });
 
   test("a missing column is a schema change", async () => {
@@ -327,6 +359,20 @@ describe("Postgres-anchored agent", () => {
     pgAgent([session("s1")]);
     const status = await storeStatus({ OPENCLAW_CONFIG_DIR: ocDir }, { pgConnect: fakePgConnect(backing) });
     expect(status).toEqual([{ agent: AGENT, sessions: 0, queued: 0, error: expect.stringContaining("OPENCLAW_DATABASE_DSN is not set") }]);
+  });
+
+  test("an anchor without a store_id column is an error for that agent; the next agent is still scanned", async () => {
+    pgAgent([session("s1")]);
+    const other = "aaa-old-stub";
+    const stub = agentStoreFile(other, env());
+    mkdirSync(dirname(stub), { recursive: true });
+    const db = new Database(stub, { create: true });
+    db.run("CREATE TABLE openclaw_engine_anchor (engine TEXT, schema TEXT)");
+    db.query("INSERT INTO openclaw_engine_anchor VALUES ('postgres', ?)").run(SCHEMA);
+    db.close();
+    const results = await scanStore(cfg(), { agents: [other, AGENT], maxAgeHours: 0, env: env(), pgConnect: fakePgConnect(backing) });
+    expect(results.map((r) => [r.session_id, r.status])).toEqual([["", "error"], ["s1", "queued"]]);
+    expect(results[0]!.reason).toContain("has no store_id column");
   });
 
   test("a stale schema makes the scan an error for that agent, not an empty result", async () => {

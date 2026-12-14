@@ -98,6 +98,10 @@ export type StoreAnchor = { engine: "sqlite" } | { engine: "postgres"; schema: s
 
 export function readStoreAnchor(db: Database, file: string): StoreAnchor {
   if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'openclaw_engine_anchor'").get() === null) return { engine: "sqlite" };
+  const columns = new Set((db.query("PRAGMA table_info(openclaw_engine_anchor)").all() as Array<{ name: string }>).map((c) => c.name));
+  for (const column of ["store_id", "engine", "schema"]) {
+    if (!columns.has(column)) throw new StoreUnavailableError(`OpenClaw store anchor in ${file} has no ${column} column`);
+  }
   const rows = db.query("SELECT store_id, engine, schema FROM openclaw_engine_anchor").all() as Array<{ store_id: unknown; engine: unknown; schema: unknown }>;
   if (rows.length === 0) return { engine: "sqlite" };
   const engines = new Set(rows.map((r) => String(r.engine).toLowerCase()));

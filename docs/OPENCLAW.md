@@ -114,6 +114,13 @@ an anchor with engine `postgres` sends `scan`, `enqueue` and `status` to the
 schema it names; any other file is read as SQLite, as before. The schema name
 must match `openclaw_agent_<lowercase hex>` or the store is refused.
 
+OpenClaw can leave an older schema of the same agent behind, so before reading
+sil also checks that the schema belongs to the anchor: its `schema_meta`
+`primary` row must name the agent, and its `openclaw_schema_meta` `agent` row
+must carry the anchor's `store_id`. A schema that fails either check is an
+error for that agent ("records store ..., but the anchor names ..."), never a
+quiet empty store.
+
 | Variable | Meaning |
 | --- | --- |
 | `OPENCLAW_DATABASE_DSN` | the `postgres://` URL, the same variable the gateway reads |
@@ -146,9 +153,16 @@ GRANT USAGE ON SCHEMA openclaw_agent_416b4a95c3474bd6 TO sil_reader;
 GRANT SELECT ON openclaw_agent_416b4a95c3474bd6.transcript_events,
   openclaw_agent_416b4a95c3474bd6.session_windows,
   openclaw_agent_416b4a95c3474bd6.session_transcript_active_events,
-  openclaw_agent_416b4a95c3474bd6.session_transcript_cold_archives
+  openclaw_agent_416b4a95c3474bd6.session_transcript_cold_archives,
+  openclaw_agent_416b4a95c3474bd6.schema_meta,
+  openclaw_agent_416b4a95c3474bd6.openclaw_schema_meta
   TO sil_reader;
 ```
+
+`schema_meta` and `openclaw_schema_meta` are read for the identity check above.
+A role granted only the four transcript tables makes that agent an error
+("... has no SELECT grant on it") until both grants are added. No session is
+marked failed, so the first scan after the grant reads them.
 
 A role without `USAGE` on the schema sees no columns, and `status` reports the
 schema as missing or not granted. A schema OpenClaw adds for a new agent needs

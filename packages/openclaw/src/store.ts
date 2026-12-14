@@ -92,19 +92,28 @@ export function storeVersion(db: Database): string {
 
 /** Where an agent keeps its sessions. OpenClaw 2026.11 with
  * `storage.engine: "postgres"` leaves a stub at the SQLite path whose
- * `openclaw_engine_anchor` table names the agent's Postgres schema. */
-export type StoreAnchor = { engine: "sqlite" } | { engine: "postgres"; schema: string };
+ * `openclaw_engine_anchor` table names the agent's Postgres schema and the
+ * store id that schema records about itself (pgstore.ts checkIdentity). */
+export type StoreAnchor = { engine: "sqlite" } | { engine: "postgres"; schema: string; storeId: string };
 
 export function readStoreAnchor(db: Database, file: string): StoreAnchor {
   if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'openclaw_engine_anchor'").get() === null) return { engine: "sqlite" };
-  const rows = db.query("SELECT engine, schema FROM openclaw_engine_anchor").all() as Array<{ engine: unknown; schema: unknown }>;
+  const columns = new Set((db.query("PRAGMA table_info(openclaw_engine_anchor)").all() as Array<{ name: string }>).map((c) => c.name));
+  for (const column of ["store_id", "engine", "schema"]) {
+    if (!columns.has(column)) throw new StoreUnavailableError(`OpenClaw store anchor in ${file} has no ${column} column`);
+  }
+  const rows = db.query("SELECT store_id, engine, schema FROM openclaw_engine_anchor").all() as Array<{ store_id: unknown; engine: unknown; schema: unknown }>;
   if (rows.length === 0) return { engine: "sqlite" };
   const engines = new Set(rows.map((r) => String(r.engine).toLowerCase()));
   const schemas = new Set(rows.map((r) => String(r.schema)));
   if (engines.size !== 1 || schemas.size !== 1) throw new StoreUnavailableError(`OpenClaw store anchor in ${file} names more than one engine or schema`);
   const engine = [...engines][0]!;
   if (engine === "sqlite") return { engine: "sqlite" };
-  if (engine === "postgres" || engine === "postgresql") return { engine: "postgres", schema: validAgentSchema([...schemas][0]!) };
+  if (engine === "postgres" || engine === "postgresql") {
+    const storeId = rows.length === 1 ? rows[0]!.store_id : null;
+    if (typeof storeId !== "string" || storeId === "") throw new StoreUnavailableError(`OpenClaw store anchor in ${file} does not name exactly one store id`);
+    return { engine: "postgres", schema: validAgentSchema([...schemas][0]!), storeId };
+  }
   throw new StoreUnavailableError(`OpenClaw store anchor in ${file} names engine ${JSON.stringify(engine)}, which sil cannot read`);
 }
 

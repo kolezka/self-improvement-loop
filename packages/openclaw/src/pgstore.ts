@@ -2,7 +2,9 @@
 // `storage.engine: "postgres"` gives each agent a schema
 // `openclaw_agent_<hex>` holding the same tables as the SQLite agent store;
 // the stub SQLite file at the agent's store path names that schema
-// (store.ts readStoreAnchor).
+// (store.ts readStoreAnchor). OpenClaw can leave an older schema of the same
+// agent behind, so the schema must also name that agent and the anchor's
+// store id before anything is read (checkIdentity).
 //
 // Strictly read only: the connection starts with
 // default_transaction_read_only=on, the session is set READ ONLY, and every
@@ -139,6 +141,21 @@ function eventRow(row: Record<string, unknown>): EventRow & { pointer?: number |
   };
 }
 
+/** Where an OpenClaw agent schema says whose it is (OpenClaw 2026.12). */
+export const IDENTITY: Record<string, string[]> = {
+  schema_meta: ["meta_key", "agent_id"],
+  openclaw_schema_meta: ["store", "store_id"],
+};
+
+export interface PgAnchor {
+  schema: string;
+  storeId: string;
+}
+
+function describe(values: unknown[]): string {
+  return values.length === 1 ? JSON.stringify(values[0]) : `(${values.length} rows)`;
+}
+
 const WINDOW_COLUMNS = "session_id, session_key, started_at, ended_at, status, transcript_updated_at";
 
 /** One session read in one snapshot: what the locked materialize step needs,
@@ -163,8 +180,10 @@ export class PgAgentStore {
     this.t = (table) => `"${schema}".${table}`;
   }
 
-  /** Connect, then check the columns the reader needs. */
-  static async open(agentId: string, schema: string, env: NodeJS.ProcessEnv, connect: PgConnect = connectPg): Promise<PgAgentStore> {
+  /** Connect, then check the columns the reader needs and that the schema
+   * is the one the anchor means. */
+  static async open(agentId: string, anchor: PgAnchor, env: NodeJS.ProcessEnv, connect: PgConnect = connectPg): Promise<PgAgentStore> {
+    const { schema, storeId } = anchor;
     const dsn = requireDsn(agentId, schema, env);
     let client: PgClient;
     try {
@@ -175,6 +194,7 @@ export class PgAgentStore {
     const store = new PgAgentStore(agentId, schema, client, dsn);
     try {
       await store.checkSchema();
+      await store.checkIdentity(storeId);
     } catch (err) {
       await store.close();
       throw err;
@@ -199,10 +219,34 @@ export class PgAgentStore {
       throw new StoreUnavailableError(`agent ${this.agentId}: Postgres schema ${this.schema} is missing or the user has no SELECT grant on it`);
     }
     const present = new Set(rows.map((r) => `${String(r["table_name"])}.${String(r["column_name"])}`));
-    for (const [table, columns] of Object.entries(REQUIRED)) {
+    for (const table of Object.keys(IDENTITY)) {
+      // A role granted only the transcript tables sees nothing of these; that
+      // is a grant to fix, not a schema change that fails the session.
+      if (![...present].some((key) => key.startsWith(`${table}.`))) {
+        throw new StoreUnavailableError(`agent ${this.agentId}: Postgres table ${this.schema}.${table} is missing or the user has no SELECT grant on it`);
+      }
+    }
+    for (const [table, columns] of [...Object.entries(REQUIRED), ...Object.entries(IDENTITY)]) {
       for (const column of columns) {
         if (!present.has(`${table}.${column}`)) throw new TranscriptSchemaError(table, column, `Postgres schema ${this.schema}`);
       }
+    }
+  }
+
+  /** Refuse a schema that belongs to another agent or store: a stale schema
+   * read in its place would look like a healthy, quiet agent. */
+  async checkIdentity(storeId: string): Promise<void> {
+    const [agents, stores] = await this.run(async (q) => [
+      await q(`SELECT agent_id FROM ${this.t("schema_meta")} WHERE meta_key = 'primary'`, []),
+      await q(`SELECT store_id FROM ${this.t("openclaw_schema_meta")} WHERE store = 'agent'`, []),
+    ]);
+    const agentIds = agents.map((r) => r["agent_id"]);
+    if (agentIds.length !== 1 || agentIds[0] !== this.agentId) {
+      throw new StoreUnavailableError(`agent ${this.agentId}: Postgres schema ${this.schema} records agent ${describe(agentIds)}, not ${this.agentId}`);
+    }
+    const storeIds = stores.map((r) => r["store_id"]);
+    if (storeIds.length !== 1 || storeIds[0] !== storeId) {
+      throw new StoreUnavailableError(`agent ${this.agentId}: Postgres schema ${this.schema} records store ${describe(storeIds)}, but the anchor names ${storeId}`);
     }
   }
 

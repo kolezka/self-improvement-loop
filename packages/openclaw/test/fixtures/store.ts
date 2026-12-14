@@ -16,9 +16,20 @@ export interface FixtureSession {
   updatedAt: number;
 }
 
+export interface StoreIdentity {
+  agentId: string;
+  storeId: string;
+}
+
+/** What the Postgres schema anchored by buildAnchorStub records about itself. */
+export const FIXTURE_IDENTITY: StoreIdentity = { agentId: "software-factory", storeId: "416b4a95-c347-4bd6-a831-9dd585851fa5" };
+
 export interface BuildOptions {
   /** Columns of transcript_events to leave out, to simulate a schema change. */
   omitEventColumns?: string[];
+  /** The agent and store the schema says it belongs to; null leaves both
+   * identity tables out. */
+  identity?: StoreIdentity | null;
 }
 
 const EVENT_COLUMNS: Array<[string, string]> = [
@@ -47,6 +58,14 @@ export function buildStore(file: string, sessions: FixtureSession[], opts: Build
         event_seq INTEGER NOT NULL, PRIMARY KEY (session_id, active_position))`,
     );
     db.run(`CREATE TABLE session_transcript_cold_archives (session_id TEXT PRIMARY KEY, storage TEXT, archive_blob BLOB)`);
+    const identity = opts.identity === undefined ? FIXTURE_IDENTITY : opts.identity;
+    if (identity !== null) {
+      db.run("CREATE TABLE schema_meta (meta_key TEXT PRIMARY KEY, role TEXT, schema_version INTEGER, agent_id TEXT)");
+      db.query("INSERT INTO schema_meta VALUES ('primary', 'agent', 43, ?)").run(identity.agentId);
+      db.query("INSERT INTO schema_meta VALUES ('media-persistence-rows-v1', 'agent', 1, ?)").run(identity.agentId);
+      db.run("CREATE TABLE openclaw_schema_meta (store TEXT, store_id TEXT, version INTEGER)");
+      db.query("INSERT INTO openclaw_schema_meta VALUES ('agent', ?, 43)").run(identity.storeId);
+    }
     for (const s of sessions) addSession(db, s, omit);
   } finally {
     db.close();
@@ -101,11 +120,11 @@ export function sampleEvents(sessionId: string, cwd: string, prompt = "fix the b
 
 /** The 8 KB stub OpenClaw 2026.11 leaves at the agent's SQLite path when
  * `storage.engine` is "postgres": only the anchor naming the schema. */
-export function buildAnchorStub(file: string, schema: string, engine = "postgres"): void {
+export function buildAnchorStub(file: string, schema: string, engine = "postgres", storeId = FIXTURE_IDENTITY.storeId): void {
   const db = new Database(file, { create: true });
   try {
     db.run("CREATE TABLE openclaw_engine_anchor (store_id TEXT PRIMARY KEY, engine TEXT NOT NULL, schema TEXT NOT NULL)");
-    db.query("INSERT INTO openclaw_engine_anchor (store_id, engine, schema) VALUES ('agent', ?, ?)").run(engine, schema);
+    db.query("INSERT INTO openclaw_engine_anchor (store_id, engine, schema) VALUES (?, ?, ?)").run(storeId, engine, schema);
   } finally {
     db.close();
   }

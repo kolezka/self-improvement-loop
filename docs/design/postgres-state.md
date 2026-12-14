@@ -1,6 +1,6 @@
 # Loop state in PostgreSQL: design
 
-Status: proposal, 2026-12-11. Merged: Phases 1, 1b, 2, 3, 3b, 4, 5 and the SQLite last-wins change (#149, #148, #151, #152, #154, #155, #156, #153). Phase 6 ran on the first gateway host on 2026-12-14. Phase 7 is not implemented.
+Status: proposal, 2026-12-11. Merged: Phases 1, 1b, 2, 3, 3b, 4, 5 and the SQLite last-wins change (#149, #148, #151, #152, #154, #155, #156, #153). Phase 6 ran on the first gateway host on 2026-12-14. Phase 7 is decided: the anchor read stays, with an identity check, and the curation store stays on SQLite.
 Base: `origin/main` at `95c86e1` (1.11.0). The first gateway deployment this targets runs 1.10.1 [P].
 
 ## Evidence legend
@@ -154,7 +154,7 @@ import only queue and lesson files from `@sil/store`, so they probably never ope
 | --- | --- | --- |
 | `packages/store/src/curation/database.ts`, `mutations.ts`, `read.ts`, `projects.ts` | A second file, `DATA/curation/curation.sqlite`, with an identity marker and an init guard file [V database.ts:37-40]. `STRICT` and `WITHOUT ROWID` tables (111), `json_type` (116), six triggers with `RAISE(ABORT)` (135-228), a schema fingerprint from `sqlite_schema` against an in-memory reference (235-250), `journal_mode = DELETE` and `secure_delete = ON` (421-436), `query_only` (782), read-check-write inside `BEGIN IMMEDIATE` with `inTransaction` used to tell "rolled back" from "unknown" [V mutations.ts:214-239] | Phase 7. Whether the file exists on the gateway is [U] |
 | `packages/openclaw/src/delivery.ts:74-94` | `delivery-lock.sqlite`, used only as a cross process mutex (`busy_timeout` 5000, `transaction().immediate()`) | Phase 1b, replace with a lock directory |
-| `packages/openclaw/src/store.ts:75-78, 98-109, 124` | Reads OpenClaw's own per agent file read only, to find the anchor that names the PostgreSQL schema | The file belongs to OpenClaw, which uses it to name the schema [V store.ts:93-96], so it must stay. Open question 6 |
+| `packages/openclaw/src/store.ts:75-78, 98-109, 124` | Reads OpenClaw's own per agent file read only, to find the anchor that names the PostgreSQL schema | The file belongs to OpenClaw, which uses it to name the schema [V store.ts:93-96], so it must stay. Open question 6, Phase 7 |
 | `packages/openclaw/src/materialize.ts:21` | Adapts OpenClaw's session database for reading, not loop state | No, but it is a `bun:sqlite` user to check against the policy (open question 6) |
 | `packages/openclaw/src/pgstore.ts` | Already reads OpenClaw sessions from PostgreSQL with `Bun.SQL`, read only, one reserved connection [V pgstore.ts:14, 127-160] | Reuse its TLS, DSN scrubbing and URL handling |
 | `scripts/bench-hook-state.ts:16`, test fixtures | Benchmarks and tests | No |
@@ -710,7 +710,26 @@ next 20851. The sealed file is read-only next to the guard directory, and a seco
 the same sha256 and passes `integrity_check`. Three hours later `sil state status` reads postgres
 schema 1 with more rows than the copy, and a worker run reflected 30 sessions with 0 failed.
 
-**Phase 7. Later, each with its own design.** The curation store, and the OpenClaw anchor read.
+**Phase 7. The OpenClaw anchor read and the curation store.** Decided 2026-12-14.
+
+The anchor read stays. A read-only look at the first gateway found two PostgreSQL schemas for one
+agent: the live one at OpenClaw schema version 43, which the anchor names, and an older one at version
+38 that still holds sessions. OpenClaw names these schemas itself from a store id, and keeps
+`restore_*` schemas next to them. A schema name pinned in config would go stale with no error the next
+time OpenClaw recreates a store, and sil would quietly read old transcripts. The anchor is OpenClaw's
+own pointer, so sil keeps reading it (one 8 KB stub, opened read only, one table).
+
+What is new is a check that the schema is the one the anchor means. Before reading, the reader requires
+exactly one `schema_meta` row with `meta_key = 'primary'` whose `agent_id` is the agent, and exactly one
+`openclaw_schema_meta` row with `store = 'agent'` whose `store_id` is the anchor's `store_id`. Any other
+answer refuses that agent with `StoreUnavailableError`; missing identity columns are a schema change
+(`TranscriptSchemaError`). On the first gateway all nine anchored agents pass both checks, and the older
+schema fails the store id check.
+
+The curation store is not moved. `DATA/curation` does not exist on the gateway (open question 4), and
+moving it needs a promise about purged content that PostgreSQL cannot keep the way `secure_delete` does
+(risk 9). It stays SQLite on every host. If a postgres host ever needs curation, that move gets its own
+design.
 
 ### Risks
 
@@ -746,8 +765,9 @@ schema 1 with more rows than the copy, and a worker run reflected 30 sessions wi
 4. Answered 2026-12-13: `DATA/curation` does not exist on the gateway.
 5. Decided 2026-12-13: the sealed `loop-state.sqlite.migrated-<stamp>` stays on the gateway, and a
    checksummed second copy goes to the operator's machine; both are kept 30 days.
-6. Decided 2026-12-13: sil must not read OpenClaw's anchor file. The schema name comes from config
-   (Phase 7).
+6. Decided 2026-12-13: sil must not read OpenClaw's anchor file, and the schema name comes from config.
+   Reversed 2026-12-14: a pinned name goes stale without an error (Phase 7). sil keeps reading the
+   anchor and checks that the schema records the same agent and store id.
 7. Decided 2026-12-13: nothing outside sil reads the `sil` schema; it stays private. Revised the same
    day: an OpenClaw plugin may read skill uses from it, read-only. The contract it relies on is PG schema
    version 1: `meta` keys `backend_state` (read rows only when `ready`) and `schema_version`, and

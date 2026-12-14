@@ -95,6 +95,7 @@ const EXPECTED: Record<string, [Tier, GateKind]> = {
   "artifacts.rebuild": ["local", "none"],
   "feedback.add": ["local", "none"],
   "lessons.list": ["read", "none"],
+  "lessons.inbox": ["read", "none"],
   "logs.tail": ["read", "none"],
   // web console: live logs and revise
   "review.revise": ["local", "reviewed_state"],

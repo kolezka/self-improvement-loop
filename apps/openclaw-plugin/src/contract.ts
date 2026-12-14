@@ -60,6 +60,7 @@ export const OP_POLICY: Readonly<Record<string, OpPolicy>> = Object.freeze({
   "artifacts.rebuild": "world",
   "feedback.add": "world",
   "lessons.list": "world",
+  "lessons.inbox": "world",
   "logs.tail": "installation",
   "review.revise": "world",
   "artifacts.preview": "world",

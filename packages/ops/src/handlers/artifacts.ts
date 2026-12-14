@@ -34,6 +34,44 @@ export function lessonsList(args: WorldArgs) {
   return listLessonsStrict(world.name);
 }
 
+// The reply is JSON-encoded twice on its way to the console (sil web's body,
+// then the plugin's result), under the 262144 bytes OpenClaw passes on.
+export const INBOX_MAX_BYTES = 200 * 1024;
+
+export interface ConsoleInbox {
+  world: string;
+  /** Every lesson in the inbox, counted before any is left out. */
+  total: number;
+  /** Older lessons left out to fit the reply cap. */
+  omitted: number;
+  /** Newest first, only the fields the console shows. */
+  lessons: { pattern: string; text: string }[];
+}
+
+function travelBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(JSON.stringify(value)), "utf8");
+}
+
+/** The inbox as the console reads it: the newest lessons that fit maxBytes,
+ * with the full count. lessons.list stays the whole inbox for other callers. */
+export function consoleInbox(world: string, all: { pattern: string; text: string }[], maxBytes = INBOX_MAX_BYTES): ConsoleInbox {
+  const lessons = all.map(({ pattern, text }) => ({ pattern, text }));
+  const page = (n: number): ConsoleInbox => ({ world, total: all.length, omitted: all.length - n, lessons: lessons.slice(0, n) });
+  let lo = 0;
+  let hi = lessons.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (travelBytes(page(mid)) <= maxBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  return page(lo);
+}
+
+export function lessonsInbox(args: WorldArgs) {
+  const [, world] = cfgWorld(args.world);
+  return consoleInbox(world.name, listLessonsStrict(world.name));
+}
+
 // web console: preview and verify
 export function artifactsPreview(args: PatternArgs) {
   const [cfg, world] = cfgWorld(args.world);

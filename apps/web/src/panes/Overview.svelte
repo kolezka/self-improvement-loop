@@ -152,7 +152,7 @@
         }
       })(),
       countOf("artifacts.scorecards", { world }),
-      countOf("lessons.list", { world }),
+      totalOf("lessons.inbox", { world }),
     ]);
 
     pending = pendingStat;

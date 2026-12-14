@@ -79,6 +79,9 @@
   let requestError = $state<string | null>(null);
   let requestBusy = $state<Set<string>>(new Set());
   let lessons = $state<Lesson[]>([]);
+  // From lessons.inbox: every lesson queued, and how many older ones it left out.
+  let lessonTotal = $state(0);
+  let lessonsOmitted = $state(0);
   let loaded = $state(false);
   let refInput = $state("");
   let noteInput = $state("");
@@ -125,7 +128,10 @@
       loaded = true;
     }
     try {
-      lessons = (await call("lessons.list", { world: appState.world })) as Lesson[];
+      const inbox = (await call("lessons.inbox", { world: appState.world })) as { total: number; omitted: number; lessons: Lesson[] };
+      lessons = inbox.lessons;
+      lessonTotal = inbox.total;
+      lessonsOmitted = inbox.omitted;
     } catch (e) {
       toast(`Could not load lessons: ${(e as Error).message}`);
     }
@@ -575,10 +581,13 @@
 <div class="panel">
   <div class="panel__head">
     <h3>Lessons waiting for delivery</h3>
-    <span class="chip"><strong>{lessons.length}</strong> queued</span>
+    <span class="chip"><strong>{lessonTotal}</strong> queued</span>
   </div>
   <div class="panel__body lessons-card__body">
-    {#if lessons.length === 0}
+    {#if lessonsOmitted > 0}
+      <p class="muted">Showing the newest {lessons.length}. {plural(lessonsOmitted, "older lesson")} left out to fit the console's reply limit; <code>sil lessons</code> lists them all.</p>
+    {/if}
+    {#if lessonTotal === 0}
       <div class="empty">
         <strong>Nothing waiting.</strong>
         A lesson is queued here when a pattern has advice for you, and it clears once your next session picks it up.

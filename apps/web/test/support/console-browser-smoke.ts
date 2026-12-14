@@ -68,7 +68,7 @@ const hostRows = Array.from({ length: 12 }, (_, index) => ({
 function ops(names: string[]) {
   return Response.json(names.map((name) => ({
     name,
-    tier: ["worlds.list", "worker.status", "review.queue", "curriculum.plan", "health.build", "router.inventory", "lessons.list", "requests.list", "artifacts.external", "artifacts.preview", "review.detail", "review.diff"].includes(name) ? "read" : "local",
+    tier: ["worlds.list", "worker.status", "review.queue", "curriculum.plan", "health.build", "router.inventory", "lessons.inbox", "requests.list", "artifacts.external", "artifacts.preview", "review.detail", "review.diff"].includes(name) ? "read" : "local",
     gate: name === "requests.retire" ? "confirm" : "none",
     doc: "fixture",
   })));
@@ -78,7 +78,7 @@ async function withBrowser<T>(fetch: (req: Request, pathname: string) => Promise
   const profileDir = mkdtempSync(join(tmpdir(), "sil-console-smoke-profile-"));
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const url = new URL(req.url);
-    if (url.pathname === "/api/ops") return ops(["worlds.list", "worker.status", "review.queue", "curriculum.plan", "health.build", "router.inventory", "lessons.list", "requests.list", "requests.refine", "requests.retire", "requests.cancel", "artifacts.external", "artifacts.rebuild", "artifacts.preview", "artifacts.verify", "router.delete", "feedback.add", "artifacts.externalPreview", "review.detail", "review.diff", "skill.accept", "skill.reject"]);
+    if (url.pathname === "/api/ops") return ops(["worlds.list", "worker.status", "review.queue", "curriculum.plan", "health.build", "router.inventory", "lessons.inbox", "requests.list", "requests.refine", "requests.retire", "requests.cancel", "artifacts.external", "artifacts.rebuild", "artifacts.preview", "artifacts.verify", "router.delete", "feedback.add", "artifacts.externalPreview", "review.detail", "review.diff", "skill.accept", "skill.reject"]);
     if (url.pathname.startsWith("/api/")) return await fetch(req, url.pathname);
     if (url.pathname.startsWith("/assets/")) return new Response(Bun.file(join(import.meta.dir, "../../../../dist/web", url.pathname.slice(1))));
     if (url.pathname === "/" || url.pathname === "/index.html") return new Response(Bun.file(join(import.meta.dir, "../../../../dist/web/index.html")));
@@ -139,7 +139,7 @@ export async function smokeConsole(): Promise<ConsoleSmokeResult> {
     if (path === "/api/curriculum/plan") return Response.json({ actions: [] });
     if (path === "/api/health/build") return Response.json({ build: "fixture", server_stale: false });
     if (path === "/api/router/inventory") return Response.json(inventory);
-    if (path === "/api/lessons/list") return Response.json([]);
+    if (path === "/api/lessons/inbox") return Response.json({ world: "default", total: 0, omitted: 0, lessons: [] });
     if (path === "/api/requests/list") return Response.json({ requests: serverRequest.current ? [serverRequest.current] : [] });
     if (path === "/api/artifacts/external") return Response.json({ rows: hostRows, truncated: false });
     if (path === "/api/artifacts/rebuild") return Response.json({ path: "fixture" });

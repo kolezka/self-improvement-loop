@@ -63,6 +63,7 @@ register({ name: "artifacts.external", tier: "read", gate: "none", args: Args.Wo
 register({ name: "artifacts.externalPreview", tier: "read", gate: "none", args: Args.ExternalPreviewArgs, fn: external.artifactsExternalPreview, doc: "The body of one artifacts.external row, looked up by ref in the current list; never takes a path." });
 register({ name: "feedback.add", tier: "local", gate: "none", args: Args.FeedbackArgs, fn: artifacts.feedbackAdd, doc: "Record a human good/bad vote on an artifact." });
 register({ name: "lessons.list", tier: "read", gate: "none", args: Args.WorldArgs, fn: artifacts.lessonsList, doc: "Inbox lessons for a world." });
+register({ name: "lessons.inbox", tier: "read", gate: "none", args: Args.WorldArgs, fn: artifacts.lessonsInbox, doc: "The web console's inbox: total, and the newest lessons' pattern and text that fit 200 KiB, with omitted." });
 register({ name: "logs.tail", tier: "read", gate: "none", args: Args.LogArgs, fn: logs.logsTail, doc: "Last N lines of one engine log." });
 
 // web console: live logs and revise

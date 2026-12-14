@@ -12,9 +12,15 @@ import { join } from "node:path";
 import { invoke } from "@sil/ops";
 import { closeState } from "@sil/statedb";
 import { putLesson } from "@sil/store";
+import * as inboxHandlers from "../packages/ops/src/handlers/artifacts.ts";
 
 // OpenClaw's maxSerializedBytes; the plugin wraps sil web's body as a JSON string.
+// The fixture must exceed it; the console's replies must stay within the op's
+// own budget, INBOX_MAX_BYTES, which leaves room for the plugin's envelope.
 const OPENCLAW_RESULT_BYTES = 262_144;
+// Read at run time, not as a named import, so a tree without the bounded op
+// still loads this file and fails at the size check instead of at import.
+const INBOX_MAX_BYTES = ((inboxHandlers as Record<string, unknown>)["INBOX_MAX_BYTES"] as number | undefined) ?? OPENCLAW_RESULT_BYTES;
 const WORLD = "default";
 const LESSONS = 800;
 
@@ -66,7 +72,7 @@ describe("the console's lesson reads on a big inbox", () => {
     expect(ops.length).toBe(1);
     const reply = await invoke(ops[0]!, { world: WORLD });
 
-    expect(travelBytes(reply)).toBeLessThanOrEqual(OPENCLAW_RESULT_BYTES);
+    expect(travelBytes(reply)).toBeLessThanOrEqual(INBOX_MAX_BYTES);
     const inbox = reply as { total: number; omitted: number; lessons: { pattern: string; text: string }[] };
     expect(inbox.total).toBe(LESSONS);
     expect(inbox.omitted).toBe(LESSONS - inbox.lessons.length);
@@ -82,7 +88,7 @@ describe("the console's lesson reads on a big inbox", () => {
     const [, helper, op] = m!;
     const reply = await invoke(op!, { world: WORLD });
 
-    expect(travelBytes(reply)).toBeLessThanOrEqual(OPENCLAW_RESULT_BYTES);
+    expect(travelBytes(reply)).toBeLessThanOrEqual(INBOX_MAX_BYTES);
     // The pane's own readers: countOf takes an array's length, totalOf reads total.
     const count = helper === "countOf" ? (Array.isArray(reply) ? reply.length : 0) : (reply as { total: number }).total;
     expect(count).toBe(LESSONS);

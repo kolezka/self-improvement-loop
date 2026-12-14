@@ -114,6 +114,13 @@ an anchor with engine `postgres` sends `scan`, `enqueue` and `status` to the
 schema it names; any other file is read as SQLite, as before. The schema name
 must match `openclaw_agent_<lowercase hex>` or the store is refused.
 
+OpenClaw can leave an older schema of the same agent behind, so before reading
+sil also checks that the schema belongs to the anchor: its `schema_meta`
+`primary` row must name the agent, and its `openclaw_schema_meta` `agent` row
+must carry the anchor's `store_id`. A schema that fails either check is an
+error for that agent ("records store ..., but the anchor names ..."), never a
+quiet empty store.
+
 | Variable | Meaning |
 | --- | --- |
 | `OPENCLAW_DATABASE_DSN` | the `postgres://` URL, the same variable the gateway reads |

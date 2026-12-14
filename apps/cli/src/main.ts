@@ -531,7 +531,23 @@ export async function run(argv: string[], deps: Deps = defaultDeps): Promise<num
   return exitCode;
 }
 
+/** Resolve once stdout and stderr have handed everything queued to the OS, or after
+ * `timeoutMs`. Bun drops output still queued on a pipe when `process.exit` runs: sil-wake
+ * read 96 KiB of a 125 KiB `sil review show --json` and failed to parse it. */
+export function endStdio(timeoutMs = 5000): Promise<void> {
+  const end = (stream: NodeJS.WriteStream) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      stream.end(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  return Promise.all([end(process.stdout), end(process.stderr)]).then(() => undefined);
+}
+
 if (import.meta.main) {
   const code = await run(process.argv.slice(2));
+  await endStdio();
   process.exit(code);
 }

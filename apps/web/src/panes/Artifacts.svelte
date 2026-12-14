@@ -82,6 +82,8 @@
   // From lessons.inbox: every lesson queued, and how many older ones it left out.
   let lessonTotal = $state(0);
   let lessonsOmitted = $state(0);
+  // The world the lessons were read for, named in the CLI hint.
+  let lessonWorld = $state("");
   let loaded = $state(false);
   let refInput = $state("");
   let noteInput = $state("");
@@ -132,6 +134,7 @@
       lessons = inbox.lessons;
       lessonTotal = inbox.total;
       lessonsOmitted = inbox.omitted;
+      lessonWorld = appState.world;
     } catch (e) {
       toast(`Could not load lessons: ${(e as Error).message}`);
     }
@@ -584,15 +587,15 @@
     <span class="chip"><strong>{lessonTotal}</strong> queued</span>
   </div>
   <div class="panel__body lessons-card__body">
-    {#if lessonsOmitted > 0}
-      <p class="muted">Showing the newest {lessons.length}. {plural(lessonsOmitted, "older lesson")} left out to fit the console's reply limit; <code>sil lessons</code> lists them all.</p>
-    {/if}
     {#if lessonTotal === 0}
       <div class="empty">
         <strong>Nothing waiting.</strong>
         A lesson is queued here when a pattern has advice for you, and it clears once your next session picks it up.
       </div>
+    {:else if lessons.length === 0}
+      <p class="muted">No lesson fits the console's reply limit; {plural(lessonTotal, "lesson")} queued. <code>sil lessons --world {lessonWorld}</code> lists them all.</p>
     {:else}
+      {@render omittedNotice()}
       <div class="field lessons-search">
         <label for="lesson-search">Search lessons</label>
         <input id="lesson-search" type="search" placeholder="Pattern or lesson text" bind:value={lessonQuery} />
@@ -661,7 +664,14 @@
 
 <CuratedLessons />
 
+{#snippet omittedNotice()}
+  {#if lessonsOmitted > 0}
+    <p class="muted">Showing the newest {lessons.length}. {plural(lessonsOmitted, "older lesson")} left out to fit the console's reply limit; <code>sil lessons --world {lessonWorld}</code> lists them all.</p>
+  {/if}
+{/snippet}
+
 <Drawer bind:open={allLessonsOpen} title="Lessons waiting for delivery">
+  {@render omittedNotice()}
   <div class="field lessons-search">
     <label for="all-lesson-search">Search lessons</label>
     <input id="all-lesson-search" type="search" placeholder="Pattern or lesson text" bind:value={lessonQuery} />

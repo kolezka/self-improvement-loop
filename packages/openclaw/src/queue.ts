@@ -315,7 +315,7 @@ async function openAgentStore(agentId: string, env: NodeJS.ProcessEnv, connect: 
     };
   }
   db.close();
-  const pg = await PgAgentStore.open(agentId, anchor.schema, env, connect);
+  const pg = await PgAgentStore.open(agentId, anchor, env, connect);
   return {
     engine: "postgres",
     listWindows: (since) => pg.listWindows(since),

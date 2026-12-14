@@ -23,10 +23,11 @@ import {
   TranscriptSchemaError,
   validAgentSchema,
 } from "../src/store.ts";
-import { buildAnchorStub, buildStore, fakePgConnect, sampleEvents, type FixtureSession } from "./fixtures/store.ts";
+import { buildAnchorStub, buildStore, fakePgConnect, FIXTURE_IDENTITY, sampleEvents, type FixtureSession } from "./fixtures/store.ts";
 
 const AGENT = "software-factory";
 const SCHEMA = "openclaw_agent_416b4a95c3474bd6";
+const ANCHOR = { schema: SCHEMA, storeId: FIXTURE_IDENTITY.storeId };
 const DSN = "postgres://sil_reader:s3cr%3Ft@db.example.internal:5432/openclaw?sslmode=require";
 
 let tmp: string;
@@ -87,7 +88,15 @@ describe("store anchor", () => {
     const file = join(tmp, "stub.sqlite");
     buildAnchorStub(file, SCHEMA);
     const db = openStore(file);
-    expect(readStoreAnchor(db, file)).toEqual({ engine: "postgres", schema: SCHEMA });
+    expect(readStoreAnchor(db, file)).toEqual({ engine: "postgres", schema: SCHEMA, storeId: FIXTURE_IDENTITY.storeId });
+    db.close();
+  });
+
+  test("a postgres anchor without a store id is refused", () => {
+    const file = join(tmp, "stub.sqlite");
+    buildAnchorStub(file, SCHEMA, "postgres", "");
+    const db = openStore(file);
+    expect(() => readStoreAnchor(db, file)).toThrow(/does not name exactly one store id/);
     db.close();
   });
 
@@ -183,7 +192,7 @@ describe("Postgres configuration", () => {
     const failing = async () => {
       throw new Error(`could not connect to ${DSN}`);
     };
-    const err = await PgAgentStore.open(AGENT, SCHEMA, env(), failing).catch((e: unknown) => e);
+    const err = await PgAgentStore.open(AGENT, ANCHOR, env(), failing).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(StoreUnavailableError);
     expect((err as Error).message).not.toContain("s3cr");
     expect((err as Error).message).not.toContain("db.example.internal");
@@ -196,7 +205,7 @@ describe("Postgres reader", () => {
     const db = openStore(backing);
     const expected = [...readSessionEvents(db, id)];
     db.close();
-    const store = await PgAgentStore.open(AGENT, SCHEMA, env(), fakePgConnect(backing));
+    const store = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing));
     try {
       const snap = await store.readSession(id);
       expect([...snapshotReader(snap).events(id)]).toEqual(expected);
@@ -222,7 +231,7 @@ describe("Postgres reader", () => {
   test("every statement is schema-qualified and read only", async () => {
     buildStore(backing, [session("s1", { active: [0, 1, 2] })]);
     const log: string[] = [];
-    const store = await PgAgentStore.open(AGENT, SCHEMA, env(), fakePgConnect(backing, log));
+    const store = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing, log));
     await store.listWindows(0);
     await store.readSession("s1");
     await store.close();
@@ -238,7 +247,7 @@ describe("Postgres reader", () => {
 
   test("windows come back as numbers, newest first", async () => {
     buildStore(backing, [session("old", { updatedAt: 1000 }), session("new", { updatedAt: 3000 })]);
-    const store = await PgAgentStore.open(AGENT, SCHEMA, env(), fakePgConnect(backing));
+    const store = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing));
     const windows = await store.listWindows(500);
     await store.close();
     expect(windows.map((w) => [w.session_id, w.transcript_updated_at])).toEqual([["new", 3000], ["old", 1000]]);
@@ -246,15 +255,38 @@ describe("Postgres reader", () => {
 
   test("cold-archived and missing sessions", async () => {
     buildStore(backing, [session("cold", { coldOnly: true })]);
-    const store = await PgAgentStore.open(AGENT, SCHEMA, env(), fakePgConnect(backing));
+    const store = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing));
     expect((await store.readSession("cold")).source).toEqual({ kind: "cold-archived" });
     expect((await store.readSession("nope")).source).toEqual({ kind: "missing" });
     await store.close();
   });
 
+  // Regression: OpenClaw left an older schema of the same agent next to the
+  // live one; only the anchor's store id tells them apart.
+  test("a schema that records another store is refused", async () => {
+    buildStore(backing, [session("s1")], { identity: { agentId: AGENT, storeId: "e55144f4-847f-435d-0000-000000000000" } });
+    const err = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StoreUnavailableError);
+    expect(String(err)).toContain(`records store "e55144f4-847f-435d-0000-000000000000", but the anchor names ${FIXTURE_IDENTITY.storeId}`);
+  });
+
+  test("a schema that records another agent is refused", async () => {
+    buildStore(backing, [session("s1")], { identity: { agentId: "sre", storeId: FIXTURE_IDENTITY.storeId } });
+    const err = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StoreUnavailableError);
+    expect(String(err)).toContain(`records agent "sre", not ${AGENT}`);
+  });
+
+  test("a schema without its identity tables is a schema change", async () => {
+    buildStore(backing, [session("s1")], { identity: null });
+    const err = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TranscriptSchemaError);
+    expect(String(err)).toContain("schema_meta.meta_key is missing");
+  });
+
   test("a missing column is a schema change", async () => {
     buildStore(backing, [], { omitEventColumns: ["event_zstd"] });
-    const err = await PgAgentStore.open(AGENT, SCHEMA, env(), fakePgConnect(backing)).catch((e: unknown) => e);
+    const err = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing)).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(TranscriptSchemaError);
   });
 });
@@ -297,6 +329,15 @@ describe("Postgres-anchored agent", () => {
     expect(status).toEqual([{ agent: AGENT, sessions: 0, queued: 0, error: expect.stringContaining("OPENCLAW_DATABASE_DSN is not set") }]);
   });
 
+  test("a stale schema makes the scan an error for that agent, not an empty result", async () => {
+    const stub = pgAgent([session("s1")]);
+    rmSync(stub);
+    buildAnchorStub(stub, SCHEMA, "postgres", "03b81f6c-8f18-4f58-bd52-582ff1e2a670");
+    const results = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env(), pgConnect: fakePgConnect(backing) });
+    expect(results.map((r) => [r.status, r.reason])).toEqual([["error", expect.stringContaining("but the anchor names 03b81f6c-8f18-4f58-bd52-582ff1e2a670")]]);
+    expect(loadEntry("pending", "s1")).toBeNull();
+  });
+
   test("status counts its sessions", async () => {
     pgAgent([session("s1"), session("s2")]);
     const status = await storeStatus(env(), { pgConnect: fakePgConnect(backing) });
@@ -327,6 +368,10 @@ describe.skipIf(!PG)("Postgres integration (SIL_TEST_PG_DSN)", () => {
       );
       await admin.unsafe(`CREATE TABLE "${schema}".session_transcript_active_events (session_id text, active_position bigint, event_seq bigint)`);
       await admin.unsafe(`CREATE TABLE "${schema}".session_transcript_cold_archives (session_id text, storage text, archive_blob bytea)`);
+      await admin.unsafe(`CREATE TABLE "${schema}".schema_meta (meta_key text, role text, schema_version bigint, agent_id text)`);
+      await admin.unsafe(`INSERT INTO "${schema}".schema_meta VALUES ('primary', 'agent', 43, '${AGENT}')`);
+      await admin.unsafe(`CREATE TABLE "${schema}".openclaw_schema_meta (store text, store_id text, version bigint)`);
+      await admin.unsafe(`INSERT INTO "${schema}".openclaw_schema_meta VALUES ('agent', '${FIXTURE_IDENTITY.storeId}', 43)`);
       const events = sampleEvents("s1", work);
       await admin.unsafe(`INSERT INTO "${schema}".session_windows VALUES ('s1', 'k', 1, NULL, 'active', 1760000000000)`);
       await admin.unsafe(`INSERT INTO "${schema}".transcript_events (session_id, seq, event_json) VALUES ('s1', 0, $1)`, [JSON.stringify(events[0])]);
@@ -336,7 +381,7 @@ describe.skipIf(!PG)("Postgres integration (SIL_TEST_PG_DSN)", () => {
       await admin.unsafe(`INSERT INTO "${schema}".transcript_events (session_id, seq, event_json) VALUES ('s1', 2, $1)`, [JSON.stringify(events[2])]);
 
       const e = { SIL_TEST_DSN: PG!, SIL_OPENCLAW_PG_DSN_ENV: "SIL_TEST_DSN" };
-      const store = await PgAgentStore.open(AGENT, schema, e);
+      const store = await PgAgentStore.open(AGENT, { schema, storeId: FIXTURE_IDENTITY.storeId }, e);
       try {
         const windows = await store.listWindows(0);
         expect(windows).toEqual([{ session_id: "s1", session_key: "k", started_at: 1, ended_at: null, status: "active", transcript_updated_at: 1760000000000 }]);

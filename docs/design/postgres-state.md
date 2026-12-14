@@ -1,6 +1,6 @@
 # Loop state in PostgreSQL: design
 
-Status: proposal, 2026-12-11. Merged: Phases 1, 1b, 2, 3, 3b, 4, 5 and the SQLite last-wins change (#149, #148, #151, #152, #154, #155, #156, #153). Phases 6 and 7 are not implemented.
+Status: proposal, 2026-12-11. Merged: Phases 1, 1b, 2, 3, 3b, 4, 5 and the SQLite last-wins change (#149, #148, #151, #152, #154, #155, #156, #153). Phase 6 ran on the first gateway host on 2026-12-14. Phase 7 is not implemented.
 Base: `origin/main` at `95c86e1` (1.11.0). The first gateway deployment this targets runs 1.10.1 [P].
 
 ## Evidence legend
@@ -702,6 +702,13 @@ reflection index, sync state, the writer lock trigger, error mapping. New bundle
 **Phase 6. Gateway deployment (a PR in the deployment repo and a runbook).** Section 4.4, the rehearsal
 of 3.7, then one approved cutover run. Afterwards compare the parity report and `sil state status` with
 the values taken before, and update the operations notes.
+
+Done on 2026-12-14 with 1.12.1 on the first gateway host, TLS unverified. A dry run, then the cutover:
+journal steps quiesce through guard all recorded, `status: done`. Both parity reports are `ok`: 20850
+`log_records`, 3434 reflection index rows, 2 documents, no mismatches, 8 positive controls, sequence
+next 20851. The sealed file is read-only next to the guard directory, and a second copy off the host has
+the same sha256 and passes `integrity_check`. Three hours later `sil state status` reads postgres
+schema 1 with more rows than the copy, and a worker run reflected 30 sessions with 0 failed.
 
 **Phase 7. Later, each with its own design.** The curation store, and the OpenClaw anchor read.
 

@@ -101,9 +101,10 @@ describe("actionTarget", () => {
 
 describe("escalationRows", () => {
   const actions = [
-    { pattern: "flaky-test", action: "escalate", reason: "revised 2 time(s) and still recurring", sources: ["a", "b", "c"] },
-    { pattern: "timeout", action: "promote", reason: "3 new reflection(s)", sources: ["x"] },
-    { pattern: "no-grep", action: "escalate", reason: "revised 3 time(s) and still recurring", sources: [] },
+    // flaky-test arrives without its ids, as when the plan reply was trimmed to fit.
+    { pattern: "flaky-test", action: "escalate", reason: "revised 2 time(s) and still recurring", source_count: 3 },
+    { pattern: "timeout", action: "promote", reason: "3 new reflection(s)", sources: ["x"], source_count: 1 },
+    { pattern: "no-grep", action: "escalate", reason: "revised 3 time(s) and still recurring", sources: [], source_count: 0 },
   ];
 
   test("keeps only the escalate actions, sorted by pattern", () => {
@@ -130,7 +131,7 @@ describe("escalationRows", () => {
   });
 
   test("returns an empty list when nothing is escalated", () => {
-    expect(escalationRows([{ pattern: "timeout", action: "promote", reason: "", sources: [] }], [])).toEqual([]);
+    expect(escalationRows([{ pattern: "timeout", action: "promote", reason: "", source_count: 0 }], [])).toEqual([]);
   });
 });
 

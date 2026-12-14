@@ -98,7 +98,7 @@ async function withBrowser<T>(fetch: (req: Request, pathname: string) => Promise
 export async function smokeReviewEscalation(existingProposal: boolean): Promise<ReviewEscalationSmokeResult> {
   const displayedPattern = "queue-on-lock";
   const liveRows = [{ pattern: displayedPattern, artifact_type: "skill", served_by: "skills/queue-on-lock", status: "promoted", reflections: 3, scorecard: null, live_state: LIVE_STATE }];
-  const actions = [{ pattern: displayedPattern, count: 3, watermark: 0, action: "escalate", sources: ["reflection-a"], reason: "still recurs", feedback: null }];
+  const actions = [{ pattern: displayedPattern, count: 3, watermark: 0, action: "escalate", sources: ["reflection-a"], source_count: 1, reason: "still recurs", feedback: null }];
   const proposal = { world: "default", pattern: displayedPattern, branch: "proposal-branch", artifact_type: "skill", status: "staged", artifact_path: null, count: 1, staged_at: "2026-12-01T00:00:00.000Z", commit: null, body: "# proposal", sources: [], reviewed_state: LIVE_STATE, accept_blocked: null, live: false };
   let requestCalls = 0;
   let openedPattern: string | null = null;

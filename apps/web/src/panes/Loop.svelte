@@ -4,7 +4,7 @@
   import type { HistorySeries, WorkerRun } from "../lib/api-types.ts";
   import { appState, toast } from "../lib/state.svelte.ts";
   import { formatTime } from "../lib/format.ts";
-  import { noRunHeadline, runAdvanced } from "../lib/loop.ts";
+  import { noRunHeadline, runAdvanced, sourcesLine } from "../lib/loop.ts";
   import { runtime } from "../lib/runtime.ts";
   import WorkerStatus from "../components/WorkerStatus.svelte";
   import Skeleton from "../components/Skeleton.svelte";
@@ -16,7 +16,9 @@
     count: number;
     watermark: number;
     action: string;
-    sources: string[];
+    // Absent when curriculum.plan left the ids out to fit OpenClaw's reply cap.
+    sources?: string[];
+    source_count: number;
     reason: string;
     feedback: string | null;
     escalation_proposal?: "refine" | "split";
@@ -334,7 +336,7 @@
                 <details class="plan-detail">
                   <summary>Evidence and decision details</summary>
                   <div><strong>Decision:</strong> {actionLabel(a.action)}{a.escalation_proposal ? `, candidate ${a.escalation_proposal}` : ""}</div>
-                  <div><strong>Sources:</strong> {a.sources.length ? a.sources.join(", ") : "unavailable"}</div>
+                  <div><strong>Sources:</strong> {sourcesLine(a)}</div>
                   {#if a.feedback}<div><strong>Feedback:</strong> {a.feedback}</div>{/if}
                 </details>
               {/if}

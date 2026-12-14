@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { noRunHeadline, runAdvanced, worldsBlurb } from "../src/lib/loop.ts";
+import { noRunHeadline, runAdvanced, sourcesLine, worldsBlurb } from "../src/lib/loop.ts";
 
 const LOOP_SRC = readFileSync(join(import.meta.dir, "../src/panes/Loop.svelte"), "utf8");
 
@@ -13,7 +13,21 @@ describe("curriculum plan presentation", () => {
     expect(LOOP_SRC).toContain("<details class=\"plan-detail\">");
     expect(LOOP_SRC).toContain('a.proposal.kind === "split"');
     expect(LOOP_SRC).toContain("appState.openReviewPattern = a.proposal!.pattern");
-    expect(LOOP_SRC).toContain("a.sources.join(\", \")");
+    expect(LOOP_SRC).toContain("{sourcesLine(a)}");
+  });
+});
+
+describe("sourcesLine", () => {
+  test("lists the ids when the plan sent them", () => {
+    expect(sourcesLine({ sources: ["r1", "r2"], source_count: 2 })).toBe("r1, r2");
+  });
+
+  test("says how many when the ids were left out to fit the reply", () => {
+    expect(sourcesLine({ source_count: 41 })).toBe("41 reflection(s), ids left out to fit the console reply");
+  });
+
+  test("reads unavailable when there are none", () => {
+    expect(sourcesLine({ sources: [], source_count: 0 })).toBe("unavailable");
   });
 });
 

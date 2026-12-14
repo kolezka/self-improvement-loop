@@ -30,3 +30,11 @@ export function worldsBlurb(gateway: boolean): string {
     ? "config.yaml is read only here. The pattern aliases for this world can still be edited."
     : "Edit config.yaml and the pattern aliases for this world.";
 }
+
+/** The Sources line of a plan action. curriculum.plan leaves the ids out when
+ * the reply would pass OpenClaw's cap; the count still says how many there are. */
+export function sourcesLine(action: { sources?: readonly string[]; source_count: number }): string {
+  if (action.sources?.length) return action.sources.join(", ");
+  if (action.source_count > 0) return `${action.source_count} reflection(s), ids left out to fit the console reply`;
+  return "unavailable";
+}

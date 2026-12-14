@@ -42,7 +42,9 @@ export interface PlanActionLike {
   pattern: string;
   action: string;
   reason: string;
-  sources: readonly string[];
+  // curriculum.plan sends the ids only while the reply fits OpenClaw's cap;
+  // the count is always there.
+  source_count: number;
 }
 
 export interface LiveStateRow {
@@ -76,7 +78,7 @@ export function escalationRows(
     .map((a) => ({
       pattern: a.pattern,
       reason: a.reason,
-      evidenceCount: a.sources.length,
+      evidenceCount: a.source_count,
       hasProposal: staged.has(a.pattern),
       ...(liveStateByPattern.get(a.pattern) ? { liveState: liveStateByPattern.get(a.pattern) } : {}),
     }))

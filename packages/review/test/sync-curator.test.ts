@@ -421,13 +421,17 @@ describe("a synced reject is bound to the reviewed digest", () => {
     expect(git.refExists(repo, branchRef())).toBe(true);
   });
 
-  test("a sync-off reject needs no digest and ignores a wrong one", async () => {
+  test("a sync-off reject needs no digest but refuses a wrong one", async () => {
+    // A caller that names the revision it decided on (the synergy maintainer
+    // gate) gets that check under the worker lock; one that names none keeps
+    // the old behaviour.
     const world = makeWorld();
     const repo = initTarget(world);
     await stage(world, P);
     await stage(world, Q);
     expect(review.reject(world, cfg(), P).commit).toBe(git.head(repo).slice(0, 12));
-    expect(review.reject(world, cfg(), Q, { reviewedState: "0".repeat(64) }).commit).toBe(git.head(repo).slice(0, 12));
+    expect(() => review.reject(world, cfg(), Q, { reviewedState: "0".repeat(64) })).toThrow("reviewed state changed since preview");
+    expect(review.reject(world, cfg(), Q, seen(world, Q)).commit).toBe(git.head(repo).slice(0, 12));
   });
 });
 

@@ -811,6 +811,29 @@ describe("reject", () => {
     expect(events[events.length - 1]).toMatchObject({ world: world.name, pattern: PATTERN, event: "rejected" });
   });
 
+  test("on a sync-off world it refuses a digest the branch moved past", async () => {
+    // The maintainer gate reads the branch, then rejects. A re-stage between
+    // the two must not let the old decision delete the new revision.
+    const world = makeWorld();
+    const repo = seed(world);
+    await stage(world);
+    const branch = branchName(world.name, PATTERN);
+    const stale = review.detail(world, cfg(), PATTERN).reviewed_state;
+
+    git.withScratchWorktree(repo, branch, "main", (tree) => {
+      git.git(tree, ["commit", "-q", "--allow-empty", "-m", "chore: re-stage"]);
+    });
+    const restaged = git.git(repo, ["rev-parse", `refs/heads/${branch}`]);
+
+    expect(() => review.reject(world, cfg(), PATTERN, { reviewedState: stale })).toThrow(/reviewed state changed/);
+    expect(git.git(repo, ["rev-parse", `refs/heads/${branch}`])).toBe(restaged);
+    expect(loadLedger(ledgerPath(world)).entries[PATTERN]?.status).not.toBe("rejected");
+
+    const fresh = review.detail(world, cfg(), PATTERN).reviewed_state;
+    expect(review.reject(world, cfg(), PATTERN, { reviewedState: fresh }).rejected_at_count).toBe(3);
+    expect(git.refExists(repo, `refs/heads/${branch}`)).toBe(false);
+  });
+
   test("it counts the extra reflection roots plan() reads", async () => {
     // plan() honours `extraDirs` (a V1 mirror read without copying), so a
     // rejection that ignores them writes a watermark below the count the

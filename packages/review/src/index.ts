@@ -883,7 +883,9 @@ function ledgerAt(world: World, repo: string, ref: string): Ledger {
  * genuinely improve on a second attempt. */
 export interface RejectOptions extends ReviewOptions {
   /** The digest of the snapshot the human saw. Required on a synced world,
-   * where a reject publishes; ignored on a sync-off one. */
+   * where a reject publishes. Optional on a sync-off one, but checked when
+   * given: under the worker lock it is the only guard against rejecting a
+   * revision the worker re-staged after the caller read the branch. */
   reviewedState?: string;
 }
 
@@ -900,13 +902,11 @@ function rejectInner(world: World, cfg: Config, pattern: string, opts: RejectOpt
   const defaultRef = git.worldDefaultBranch(world, repo);
   const snap = snapshot(world, repo, defaultRef, pattern);
   if (!snap.branch_sha) throw new ReviewError(`${snap.branch} has no resolvable commit; nothing to reject`);
-  if (syncOn(world)) {
-    if (!opts.reviewedState) {
-      throw new ReviewError("a synced reject needs the reviewed_state of the proposal you saw; reload the review and reject again");
-    }
-    if (opts.reviewedState !== snap.reviewed_state) {
-      throw new ReviewError("reviewed state changed since preview; reload the review and reject again");
-    }
+  if (syncOn(world) && !opts.reviewedState) {
+    throw new ReviewError("a synced reject needs the reviewed_state of the proposal you saw; reload the review and reject again");
+  }
+  if (opts.reviewedState !== undefined && opts.reviewedState !== snap.reviewed_state) {
+    throw new ReviewError("reviewed state changed since preview; reload the review and reject again");
   }
   requireLiveReady(world, repo, defaultRef);
 

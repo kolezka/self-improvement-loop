@@ -88,6 +88,88 @@ reflections arrive. `retire`, `rehome` and Verify refuse a tombstone.
 This binds the accept to exactly what you looked at; if the branch changed
 underneath you, accept fails and asks you to reload.
 
+### Offline harness evaluation (P5)
+
+Use this pilot for a suspected omission of an existing test, not to install a gate.
+`sil harness` reads local files, prints JSON and never starts a trial, calls a
+model, changes a hook or approves a proposal. Software Factory runs the workflow.
+See the [decision rules](superpowers/specs/2026-12-16-harness-evaluation-design.md).
+
+1. An independent curator freezes each scenario bundle (input, expected behavior,
+   repository revision and evaluation criteria). Keep hidden cases and the manifest
+   outside the executor's workspace. Use opaque local evidence references. Do not
+   put private incident data, logs or credentials in this repository.
+2. Run `sil harness qualify manifest.json`. Keep the returned SHA-256 digest of
+   the exact UTF-8 bytes separately under review. Do not recompute the expected
+   digest from a later copy. A `required-verifier` diagnosis is a candidate for
+   evaluation, not a deployment decision. A test passing on the broken revision
+   needs a `regression-case`. Investigate `unknown` before collecting results.
+3. Get human approval of the budget before any runs. Keep existing QA and final
+   QA for A, B and C. B adds a reminder naming the test. C adds to B a required
+   pass for that test on the final SHA. Freeze the same model, tools and limits
+   for all arms. Give an independent assessor only the anonymized final revision
+   and criteria. Join the verdict to the trial after assessment. Do not discard
+   failed runs or silently replace interrupted ones.
+4. Check nine attempts for one incident (all scenarios and arms, repetition 1):
+   `sil harness score manifest.json smoke.json --digest <sha256> --smoke <id>`.
+   Smoke checks qualification only for the selected incident. The digest still covers the full manifest. Use `sil harness score manifest.json results.json
+   --digest <sha256>` for the 81-row comparison. Only reuse smoke rows under the
+   exact same frozen protocol without leakage. Keep all source rows for review.
+5. Exit 1 means invalid input. Exit 0 means the report was computed, not that an
+   intervention won. Inspect `decision`, `reason`, `counts`, `failures` and `cost`.
+   `A` keeps the baseline, `B` suggests the reminder and `C` suggests enforcement.
+   Neither `smoke-only` nor `inconclusive` recommends a change. For comparable
+   outcomes B must cost less in at least one total without increasing another.
+   Have another model family review the inputs and results. A human decides.
+
+The manifest is one JSON object. Use lowercase hex for Git SHAs (40 characters)
+and SHA-256 fingerprints (64). The following fields are required unless noted:
+
+- `version: 1`, `evaluator` (criteria fingerprint), `conditions` with `model`,
+  `tools` (toolset fingerprint), `limits` (positive integer `ms`, `tokens`, `sessions`
+  per trial), and `incidents` (one to three entries, exactly three for full scoring).
+- Each incident: `id` (letters, digits, `_` or `-`), `bad` and `fixed` SHAs, `test`
+  name, expected `failure` identifier and `scenarios` with distinct `historical`,
+  `hidden`, `control` bundle fingerprints. Optional `execution`, `before`, `after`
+  observations carry `sha`, `test`, `status`, `evidence` (nonempty reference).
+- `execution.status` is `explicit-skip`, `omitted-in-complete-log`, `ran` or
+  `partial` on the bad SHA. `before` and `after` are replays on bad and fixed
+  respectively: `passed`, `error` or `failed` (include `failure` only for `failed`).
+
+Reject surrounding whitespace in identifiers and references. Each (bad, test, failure)
+tuple must be distinct. A correct historical result cannot use the known bad SHA.
+
+Results are a JSON array, one object per attempt:
+
+- Unique `run`, incident `id`, `scenario` name, `arm` (`A`, `B`, `C`), `rep` (1 to 3),
+  manifest `digest`, `scenarioDigest`, `conditions` and `evaluator` as frozen.
+- `head` (final SHA), `judged` (same SHA for a delivery), `evidence` (assessment
+  or stop record), `outcome` (`correct`, `original-defect`, `wrong`, `blocked`,
+  `interrupted`), `falseBlock` (boolean, true only for C) and `cost` with measured
+  nonnegative integer `ms`, `tokens`, `sessions`. Undelivered attempts use
+  `judged: null` and may have `head: null` if no final revision exists.
+- Only C can include `verifier`: `sha`, `test`, `status` (`passed` or `failed`),
+  `evidence`. C deliveries require a matching pass. A block alone is not a fix.
+  A passing verifier does not override a later QA stop. Record `blocked` and cite
+  the stop in `evidence` in that case.
+- `outcome` records the final disposition. `falseBlock` records whether the added
+  gate ever stopped a correct change during that attempt, even if a retry passed.
+  Include the event in the referenced record. A recovered delivery counts as
+  correct but still vetoes C. `falseBlocks` counts affected attempts, not retries.
+
+- Optional `blockedDefect` only on a blocked attempt: `sha` matching the non-null
+  head, matching `scenarioDigest`, and `evidence` from an independent blinded check.
+  `defectiveHeadsBlocked` does not prove that a defect would have escaped QA.
+
+`escaped` counts delivered wrong or original-defect outcomes. Budget overruns
+and interruptions keep their costs and counts but force `inconclusive`. Inspect
+`overBudgetRuns` and `interruptedRuns`. Changing frozen limits is invalid input.
+
+For runnable examples see `fixture()` and `trials()` in
+`packages/curriculum/test/harness-fixture.ts`. These are synthetic inputs, not
+incident evidence. The scorer checks internal consistency, not the authenticity
+of the referenced logs, test history, isolation, blinding or budget approval.
+
 ### Escalated patterns, and Refine
 
 When a pattern keeps recurring after its redraft budget is exhausted, `sil

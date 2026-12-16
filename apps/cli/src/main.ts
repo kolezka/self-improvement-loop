@@ -16,6 +16,7 @@ import { cmdExport, cmdImportBundle } from "./commands/bundle.ts";
 import { cmdCodexInstall } from "./commands/codex.ts";
 import { cmdCurriculumPlan, cmdCurriculumRepairPromotedAt, cmdCurriculumRun } from "./commands/curriculum.ts";
 import { cmdFeedbackAdd, cmdFeedbackList } from "./commands/feedback.ts";
+import { cmdHarnessQualify, cmdHarnessScore } from "./commands/harness.ts";
 import { cmdHookSnapshot } from "./commands/hookSnapshot.ts";
 import { cmdImportLedger, cmdImportPayloads, cmdImportReflections } from "./commands/import.ts";
 import { cmdInit } from "./commands/init.ts";
@@ -96,6 +97,18 @@ function buildProgram(deps: Deps, onExit: (code: number) => void, onRun: () => v
         return cmdWorker({ ...rest, noCurriculum: curriculum === false }, deps);
       }),
     );
+
+  const harness = program.command("harness").description("Evaluate frozen Software Factory trials offline");
+  harness
+    .command("qualify <manifest>")
+    .description("Diagnose omitted or ineffective tests and fingerprint the inputs")
+    .action(wire((path: string) => cmdHarnessQualify(path)));
+  harness
+    .command("score <manifest> <results>")
+    .description("Compare delivered outcomes against a reviewed manifest")
+    .requiredOption("--digest <sha256>", "manifest digest frozen before collection")
+    .option("--smoke <incident>", "check nine attempts without recommending an arm")
+    .action(wire((path: string, results: string, opts) => cmdHarnessScore(path, results, opts)));
 
   const curriculum = program.command("curriculum");
   curriculum

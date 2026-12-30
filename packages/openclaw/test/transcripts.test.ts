@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Config, paths, SKIPPED_BELOW_MIN_TOOL_USES, SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX } from "@sil/core";
+import { Config, paths, SKIPPED_BELOW_MIN_TOOL_USES, SKIPPED_TOO_OLD, SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX } from "@sil/core";
 import { DirLockTimeout } from "@sil/nudges";
 import { loadEntry, writeEntry } from "@sil/store";
 import { evidencePack } from "@sil/transcript";
@@ -323,6 +323,17 @@ describe("review fixes", () => {
     rmSync(join(paths.queueDir("pending"), "s1.json"));
     appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
     expect((await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() }))[0]!.status).toBe("queued");
+  });
+
+  test("a session closed for its age is queued again only once it has new activity", async () => {
+    const file = store(AGENT, [session("s1", { updatedAt: Date.now() - 2000 })]);
+    const scan = async () => (await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() }))[0]!.status;
+    await scan();
+    writeEntry("done", { ...loadEntry("pending", "s1")!, result: SKIPPED_TOO_OLD });
+    rmSync(join(paths.queueDir("pending"), "s1.json"));
+    expect(await scan()).toBe("skipped");
+    appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "more" } }], Date.now() + 1000);
+    expect(await scan()).toBe("queued");
   });
 
   test("an automatic enqueue keeps an explicitly forced world", async () => {

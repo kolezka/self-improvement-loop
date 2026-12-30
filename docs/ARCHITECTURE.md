@@ -269,6 +269,7 @@ worker:
   idle_minutes: 10                 # a session is reflected once idle this long
   curriculum_interval_minutes: 60
   min_tool_uses: 6                 # skip trivial sessions
+  reflect_max_age_days: 0          # close pending sessions idle longer than this; 0 = never
 web:
   port: 8766
   host: 127.0.0.1                  # 0.0.0.0 or a LAN/tailscale address to reach it remotely
@@ -488,6 +489,10 @@ Under `worker.lock`:
    in the world inbox when `lesson_short` is present. Move the entry to `done`, or
    to `failed` with a reason. A provider or configuration error keeps the entry
    queued for up to three attempts, so a proxy outage does not lose the session.
+   A pass takes the most recently active sessions first, up to
+   `reflect_max_sessions`. With `reflect_max_age_days` set, a pending session
+   with no activity for longer than that is closed as
+   `skipped: older than reflect_max_age_days`, without a critic call.
    An entry that stays below `min_tool_uses` after the session is over (`ended`,
    or the transcript untouched for 7 days) retires to `done` as
    `skipped: below min_tool_uses`, so the pending queue drains instead of

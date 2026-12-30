@@ -13,7 +13,7 @@ import {
   paths,
   ProviderError,
   QueueEntry as QueueEntrySchema,
-  SKIPPED_BELOW_MIN_TOOL_USES,
+  SKIPPED_BELOW_MIN_TOOL_USES, SKIPPED_TOO_OLD,
   StateReadError,
   isSyncCurator,
   syncOn,
@@ -58,7 +58,9 @@ export interface RunCounts { reflected: number; failed: number; skipped: number 
 /** `errors`: session id to the reason, for entries this pass moved to failed
  * because worker state of theirs could not be read (an unreadable
  * finalize-deferred.json). Absent when there were none. */
-export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string>; sync?: Record<string, SyncPassResult> }
+export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[];
+  /** Pending sessions closed for being past worker.reflect_max_age_days. */
+  expired?: number; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string>; sync?: Record<string, SyncPassResult> }
 export interface WorkerStatus { lock_held: boolean; lock_pid: number | null; pending: number; done: number; failed: number; last_run: string | null; last_summary: RunSummary | null; last_curriculum: Record<string, string>; world?: string }
 export interface RunOnceOptions { worldName?: string; reflect?: boolean; curriculum?: boolean; chat?: ChatFn; requestsOnly?: boolean;
   /** How OpenClaw transcripts are reached. Tests inject a connection. */
@@ -242,13 +244,20 @@ export function reapStaleSessionDirs(now: Date, maxAgeDays = ABANDONED_AFTER_DAY
   return removed;
 }
 
+// An OpenClaw scan looks back 24 hours and knows a session is finished only by
+// its done or failed row. Twice that, so a pruned session is out of its reach.
+const PRUNE_MIN_AGE_MS = 48 * 3_600_000;
+
 /** Keep only the newest `keep` entries (by last_stop) in a queue bucket so
- * done/failed cannot grow without bound. */
-export function pruneQueueBucket(bucket: Bucket, keep = 500): number {
+ * done/failed cannot grow without bound. An entry a scan could still queue
+ * again is kept past that count: without its row the session would be
+ * reflected on twice. */
+export function pruneQueueBucket(bucket: Bucket, keep = 500, now = new Date()): number {
   const entries = listQueue(bucket);
   if (entries.length <= keep) return 0;
   const sorted = [...entries].sort((a, b) => (a.last_stop < b.last_stop ? 1 : a.last_stop > b.last_stop ? -1 : 0));
-  const stale = sorted.slice(keep);
+  const stale = sorted.slice(keep).filter((e) => !(now.getTime() - Date.parse(e.last_stop) < PRUNE_MIN_AGE_MS));
+  if (stale.length === 0) return 0;
   for (const e of stale) {
     try {
       rmSync(entryPath(bucket, e.session_id), { force: true });
@@ -281,6 +290,16 @@ const NO_TRANSCRIPT = "skipped: transcript not persisted";
 // Same window as reapStaleSessionDirs, which drops the session dir anyway.
 export const ABANDONED_AFTER_DAYS = 7;
 
+/** When the session was last active, in ms: OpenClaw's own time, or the last
+ * write to the transcript file. The queue's times are only the fallback: a
+ * resumed session writes before its next Stop, and a SessionEnd queues an old
+ * transcript under the current time. An unreadable date counts as the oldest,
+ * so the entry cannot sit behind newer ones for ever. */
+function lastActivity(entry: QueueEntry): number {
+  const file = storeAgentOf(entry) === null ? fsx.mtimeMs(entry.transcript_path) : null;
+  return entry.transcript_updated_at ?? file ?? (Date.parse(entry.last_stop) || 0);
+}
+
 /** The same verdicts for a session whose transcript is in the OpenClaw store,
  * from an update time and a tool count. Called with what the entry recorded,
  * so a pass over a long backlog opens no store for a session it will not
@@ -297,7 +316,7 @@ export function eligibleStored(entry: QueueEntry, cfg: Config, now: Date, update
 export function eligible(entry: QueueEntry, cfg: Config, now: Date): [boolean, string] {
   if (storeAgentOf(entry) !== null) {
     // Entries queued from a transcript copy carry no store time; last_stop is at most a scan later.
-    return eligibleStored(entry, cfg, now, entry.transcript_updated_at ?? Date.parse(entry.last_stop), entry.tool_uses);
+    return eligibleStored(entry, cfg, now, lastActivity(entry), entry.tool_uses);
   }
   if (!fsx.exists(entry.transcript_path)) return [false, NO_TRANSCRIPT];
   const mtime = fsx.mtimeMs(entry.transcript_path);
@@ -534,6 +553,12 @@ async function reflectPending(
     return seen;
   };
 
+  /** This world holds a reflection that covers the entry's work. */
+  const alreadyReflected = (entry: QueueEntry): boolean => {
+    const at = reflectedIn(entry.world).get(entry.session_id);
+    return at !== undefined && !(at < Date.parse(entry.first_stop));
+  };
+
   // A world that just raised ModelNotConfigured will raise the identical
   // error for every other entry of that world this pass: the model role
   // resolution it failed on depends only on llm.yaml and the world, never on
@@ -551,8 +576,19 @@ async function reflectPending(
   const maxSessions = cfg.worker.reflect_max_sessions;
   const deadline = cfg.worker.reflect_max_minutes > 0 ? now.getTime() + cfg.worker.reflect_max_minutes * 60_000 : undefined;
   let attempted = 0;
+  // Past the budget the walk goes on only to apply deferred finalizes and to
+  // close sessions past the age limit: both sit behind newer sessions, cost no
+  // model call, and would otherwise never be reached.
+  let overBudget = false;
+  const maxAgeMs = cfg.worker.reflect_max_age_days * 86_400_000;
+  let expired = 0;
 
-  for (let entry of listQueue("pending")) {
+  // Newest first: when more sessions arrive than a pass can take, the ones left
+  // waiting are the ones that matter least.
+  const pending = listQueue("pending")
+    .map((entry) => ({ entry, at: lastActivity(entry) }))
+    .sort((a, b) => b.at - a.at);
+  for (let { entry } of pending) {
     if (worldName !== undefined && entry.world !== worldName) continue;
     sessionWorlds.set(entry.session_id, entry.world);
 
@@ -597,6 +633,16 @@ async function reflectPending(
       if (current === null) continue;
       entry = current;
     }
+
+    const tooOld = maxAgeMs > 0 && now.getTime() - lastActivity(entry) > maxAgeMs;
+    if (tooOld && !(worldByName.has(entry.world) && alreadyReflected(entry))) {
+      // Counted, not listed: the first pass over an old backlog closes thousands.
+      if (finalize(entry, "done", SKIPPED_TOO_OLD) === "moved") expired += 1;
+      continue;
+    }
+    // One past the limit that already has its reflection goes on: completing an
+    // interrupted one below costs no model call, and closing it would lose it.
+    if (overBudget && !tooOld) continue;
 
     const world = worldByName.get(entry.world);
     if (world === undefined) {
@@ -673,7 +719,7 @@ async function reflectPending(
     // pattern and buys a promotion with one event. An older reflection does not
     // count: a resumed session keeps its id and the new work is new evidence.
     const writtenAt = reflectedIn(entry.world).get(entry.session_id);
-    if (writtenAt !== undefined && !(writtenAt < Date.parse(entry.first_stop))) {
+    if (writtenAt !== undefined && alreadyReflected(entry)) {
       // The reflection file is written before its feedback lines, its lesson
       // and the reflect run below. A crash in between left those missing, and
       // a plain "done" here would lose them for good, so they are completed
@@ -703,11 +749,13 @@ async function reflectPending(
 
     if (maxSessions > 0 && attempted >= maxSessions) {
       log({ action: "reflect", result: `over the reflection budget of ${maxSessions} session(s); the rest wait for the next pass` });
-      break;
+      overBudget = true;
+      continue;
     }
     if (deadline !== undefined && Date.now() >= deadline) {
       log({ action: "reflect", result: "over the reflection time budget; the rest wait for the next pass" });
-      break;
+      overBudget = true;
+      continue;
     }
 
     let transcript: Array<Record<string, unknown>> | undefined;
@@ -793,6 +841,10 @@ async function reflectPending(
       summary.failed.push(entry.session_id);
       log({ action: "reflect", session_id: entry.session_id, result: reason });
     }
+  }
+  if (expired > 0) {
+    summary.expired = expired;
+    log({ action: "expire_pending", result: `closed ${expired} session(s) with no activity for over ${cfg.worker.reflect_max_age_days} day(s)` });
   }
 }
 

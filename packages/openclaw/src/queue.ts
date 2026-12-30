@@ -7,7 +7,7 @@ import { join } from "node:path";
 import {
   fsx,
   paths,
-  SKIPPED_BELOW_MIN_TOOL_USES,
+  SKIPPED_BELOW_MIN_TOOL_USES, SKIPPED_TOO_OLD,
   SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX,
   worldForCwd,
   worldNamed,
@@ -116,9 +116,10 @@ function enqueueLocked(cfg: Config, session: EnqueueSource, opts: EnqueueOptions
     // min_tool_uses. An OpenClaw session keeps writing to the same transcript
     // and has no Stop hook to re-queue it, so the next scan must be able to,
     // or a session that grows past the bar is never reflected on.
-    // Same for a session OpenClaw reported unavailable at session_end: once a
+    // Same for a session closed for its age that is active again, and for one
+    // OpenClaw reported unavailable at session_end: once a
     // scan finds its events it is reflected like any other.
-    if (bucket === "done" && (prior.result === SKIPPED_BELOW_MIN_TOOL_USES || prior.result?.startsWith(SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX) === true)) {
+    if (bucket === "done" && (prior.result === SKIPPED_BELOW_MIN_TOOL_USES || prior.result === SKIPPED_TOO_OLD || prior.result?.startsWith(SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX) === true)) {
       retired = prior;
       continue;
     }
@@ -135,9 +136,11 @@ function enqueueLocked(cfg: Config, session: EnqueueSource, opts: EnqueueOptions
 
   // Only growth can lift a session over min_tool_uses. Requeueing the same
   // transcript would retire it again on every scan, with pending and done
-  // both on disk in between.
-  if (existing === null && retired?.result === SKIPPED_BELOW_MIN_TOOL_USES && session.mtime_ms <= versionOf(retired)) {
-    return { session_id: session.session_id, status: "skipped", world, reason: "unchanged since retired below min_tool_uses" };
+  // both on disk in between. The same holds for one closed for its age.
+  if (existing === null && retired !== null && session.mtime_ms <= versionOf(retired)) {
+    const kept = retired.result === SKIPPED_BELOW_MIN_TOOL_USES ? "retired below min_tool_uses"
+      : retired.result === SKIPPED_TOO_OLD ? "closed for its age" : null;
+    if (kept !== null) return { session_id: session.session_id, status: "skipped", world, reason: `unchanged since ${kept}` };
   }
 
   const now = fsx.nowIso();

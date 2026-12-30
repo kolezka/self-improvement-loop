@@ -26,6 +26,10 @@ export const HOOK_SNAPSHOT = "hook-config.json";
 // a host that re-scans its own sessions (OpenClaw) may queue it again.
 export const SKIPPED_BELOW_MIN_TOOL_USES = "skipped: below min_tool_uses";
 
+// A pending session older than worker.reflect_max_age_days is closed under this
+// result. New activity queues it again, as for one below min_tool_uses.
+export const SKIPPED_TOO_OLD = "skipped: older than reflect_max_age_days";
+
 // OpenClaw store sessions retired without a reflection: the prefix carries the
 // reason. A later scan that finds events queues the session again.
 export const SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX = "skipped: transcript unavailable: ";

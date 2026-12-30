@@ -114,13 +114,13 @@ function world(name = "default"): World {
   };
 }
 
-function cfg(opts: { idleMinutes?: number; minToolUses?: number; maxPatterns?: number; maxMinutes?: number; maxSessions?: number } = {}): Config {
+function cfg(opts: { idleMinutes?: number; minToolUses?: number; maxPatterns?: number; maxMinutes?: number; maxSessions?: number; maxAgeDays?: number } = {}): Config {
   return {
     version: 1,
     worlds: [world()],
     promotion: { threshold: 3, per_run_cap: 3, max_rule_chars: 500,
     max_total_rule_chars: 12000, auto_merge: false, retire_after_days: 45, observe_min_sessions: 20, observe_max_days: 14, max_rewords: 2, escalate_ratio: 0.9 },
-    worker: { idle_minutes: opts.idleMinutes ?? 10, curriculum_interval_minutes: 60, curriculum_max_patterns: opts.maxPatterns ?? 6, curriculum_max_minutes: opts.maxMinutes ?? 15, reflect_max_sessions: opts.maxSessions ?? 8, reflect_max_minutes: 20, min_tool_uses: opts.minToolUses ?? 1, auto_kick: true },
+    worker: { idle_minutes: opts.idleMinutes ?? 10, curriculum_interval_minutes: 60, curriculum_max_patterns: opts.maxPatterns ?? 6, curriculum_max_minutes: opts.maxMinutes ?? 15, reflect_max_sessions: opts.maxSessions ?? 8, reflect_max_minutes: 20, reflect_max_age_days: opts.maxAgeDays ?? 0, min_tool_uses: opts.minToolUses ?? 1, auto_kick: true },
     web: { port: 8766, host: "127.0.0.1", allowed_hosts: [] },
     alias_semantic: AliasSemanticConfig.parse({}), state: { backend: "sqlite", dsn_env: "SIL_STATE_DATABASE_DSN", schema: "sil" },
   };
@@ -138,8 +138,10 @@ describe("curriculum budget", () => {
 test("operator requests do not take every turn before reflection work", async () => {
   prepareEnv();
   initTarget(world());
-  writePending("sess-first", { ended: true });
+  // Newest first: the one written last is reflected first.
   writePending("sess-second", { ended: true });
+  writePending("sess-first", { ended: true });
+  utimesSync(loadEntry("pending", "sess-second")!.transcript_path, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
   for (let i = 0; i < 6; i++) {
     submitOperatorRequest({ id: `11111111-2222-4333-8444-55555555555${i}`, world: "default", pattern: "absent", kind: "retire", live_state: "a".repeat(64) });
   }
@@ -258,6 +260,120 @@ describe("runOnce reflection budget", () => {
 
     expect(summary.reflected).toHaveLength(3);
     expect(listQueue("pending")).toHaveLength(0);
+  });
+});
+
+describe("runOnce order and age limit", () => {
+  const daysAgo = (n: number): string => new Date(Date.now() - n * 86_400_000).toISOString();
+  function queued(id: string, days: number): QueueEntry {
+    const at = daysAgo(days);
+    const entry = { ...writePending(id, { ended: true }), first_stop: at, last_stop: at };
+    writeEntry("pending", entry);
+    utimesSync(entry.transcript_path, new Date(at), new Date(at));
+    return entry;
+  }
+
+  test("reflects the newest sessions first, whatever their ids", async () => {
+    prepareEnv();
+    queued("a-oldest", 5);
+    queued("b-newest", 1);
+    queued("c-middle", 3);
+
+    const summary = await runOnce(cfg({ maxSessions: 2 }), { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(summary.reflected).toEqual(["b-newest", "c-middle"]);
+    expect(listQueue("pending").map((e) => e.session_id)).toEqual(["a-oldest"]);
+  });
+
+  test("orders an OpenClaw session by the store's time, not by when it was queued", async () => {
+    prepareEnv();
+    writeEntry("pending", { ...queued("a-stale", 1), transcript_path: "openclaw://main/a-stale", transcript_updated_at: Date.now() - 6 * 86_400_000 });
+    queued("b-newer", 2);
+
+    const summary = await runOnce(cfg({ maxSessions: 1 }), { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(summary.reflected).toEqual(["b-newer"]);
+  });
+
+  test("closes sessions past the age limit even when the budget is spent", async () => {
+    prepareEnv();
+    queued("a-new", 1);
+    queued("b-waits", 13);
+    queued("c-old", 15);
+    let calls = 0;
+    const summary = await runOnce(cfg({ maxSessions: 1, maxAgeDays: 14 }), {
+      reflect: true, curriculum: false, chat: async () => { calls += 1; return goodAnswer(); },
+    });
+
+    expect(summary.reflected).toEqual(["a-new"]);
+    expect(calls).toBe(1);
+    expect(summary.expired).toBe(1);
+    expect(listQueue("pending").map((e) => e.session_id)).toEqual(["b-waits"]);
+    expect(loadEntry("done", "c-old")!.result).toBe("skipped: older than reflect_max_age_days");
+  });
+
+  test("takes the age of a Claude Code session from its transcript, not from the queue", async () => {
+    prepareEnv();
+    // Resumed: written to since, no Stop yet.
+    const resumed = queued("a-resumed", 15);
+    utimesSync(resumed.transcript_path, new Date(), new Date());
+    // Closed without another turn: SessionEnd queued the old transcript as of now.
+    const closed = queued("b-closed", 15);
+    writeEntry("pending", { ...closed, last_stop: new Date().toISOString() });
+
+    const summary = await runOnce(cfg({ maxAgeDays: 14 }), { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(summary.reflected).toEqual(["a-resumed"]);
+    expect(loadEntry("done", "b-closed")!.result).toBe("skipped: older than reflect_max_age_days");
+  });
+
+  test("closes an entry whose date cannot be read", async () => {
+    prepareEnv();
+    writeEntry("pending", { ...queued("a-undated", 1), transcript_path: "openclaw://main/a-undated", last_stop: "not a date" });
+    const summary = await runOnce(cfg({ maxAgeDays: 14 }), { reflect: true, curriculum: false, chat: goodChat });
+    expect(summary.expired).toBe(1);
+    expect(listQueue("pending")).toEqual([]);
+  });
+
+  test("completes a reflection cut off by a crash instead of closing the session for its age", async () => {
+    prepareEnv();
+    const old = queued("a-cut", 15);
+    await runOnce(cfg(), { reflect: true, curriculum: false, chat: goodChat });
+    closeState();
+    const db = openState();
+    db.transaction(() => withDeletePermit(db, () => db.run("DELETE FROM log_records WHERE stream = 'reflect_runs'")))();
+    closeState();
+    rmSync(entryPath("done", "a-cut"), { force: true });
+    writeEntry("pending", old);
+    queued("b-new", 1);
+    queued("c-second", 2);
+
+    await runOnce(cfg({ maxSessions: 1, maxAgeDays: 14 }), { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(loadEntry("done", "a-cut")!.result).toContain("recorded its reflect run");
+    expect(loadEntry("pending", "c-second")).not.toBeNull();
+  });
+
+  test("closes nothing for age by default", async () => {
+    prepareEnv();
+    queued("a-old", 400);
+    const summary = await runOnce(cfg(), { reflect: true, curriculum: false, chat: goodChat });
+    expect(summary.reflected).toEqual(["a-old"]);
+    expect(summary.expired).toBeUndefined();
+  });
+
+  test("applies a deferred result behind the budget instead of closing the session for its age", async () => {
+    prepareEnv();
+    queued("a-new", 1);
+    const old = queued("b-deferred", 15);
+    fsx.writeJson(join(paths.sessionDir("b-deferred"), "finalize-deferred.json"), { entry: old, to: "done", result: "recorded:some-lesson" });
+    // Spends the budget before the deferred session is reached.
+    queued("a-second", 2);
+
+    await runOnce(cfg({ maxSessions: 1, maxAgeDays: 14 }), { reflect: true, curriculum: false, chat: goodChat });
+
+    expect(loadEntry("done", "b-deferred")!.result).toBe("recorded:some-lesson");
+    expect(loadEntry("pending", "a-second")).not.toBeNull();
   });
 });
 
@@ -1127,6 +1243,22 @@ describe("pruneQueueBucket", () => {
     const remaining = new Set(listQueue("done").map((e) => e.session_id));
     expect(remaining).toEqual(new Set(["sess-2", "sess-3", "sess-4"]));
   });
+
+  // The scan tells a finished session only by its row. Pruned inside the
+  // scan's window, it was queued again with a new first_stop and reflected twice.
+  test("keeps every entry an OpenClaw scan could still queue again", () => {
+    prepareEnv();
+    const base = writePending("sess-x", { ended: true });
+    const put = (id: string, hours: number) =>
+      writeEntry("done", { ...base, session_id: id, last_stop: new Date(Date.now() - hours * 3_600_000).toISOString() });
+    put("h1", 1);
+    put("h20", 20);
+    put("h47", 47);
+    put("h49", 49);
+
+    expect(pruneQueueBucket("done", 1)).toBe(1);
+    expect(listQueue("done").map((e) => e.session_id)).toEqual(["h1", "h20", "h47"]);
+  });
 });
 
 describe("invalid critic output", () => {
@@ -1247,6 +1379,8 @@ describe("ModelNotConfigured does not burn attempts", () => {
     const entryCfg = cfg({ minToolUses: 0 });
     writeEntry("pending", pendingEntry("s-config-a"));
     writeEntry("pending", pendingEntry("s-config-b"));
+    const older = new Date(Date.now() - 3_600_000);
+    utimesSync(loadEntry("pending", "s-config-b")!.transcript_path, older, older);
 
     const summary = await runOnce(entryCfg, { curriculum: false });
     expect(summary.failed).toEqual([]);

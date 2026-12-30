@@ -142,6 +142,10 @@ export const WorkerConfig = z.object({
   // costs a provider session. Entries past the budget stay pending, untouched.
   reflect_max_sessions: z.number().int().min(0).default(8),
   reflect_max_minutes: z.number().int().min(0).default(20),
+  // A pending session with no activity for longer than this is closed without a
+  // reflection. A pass takes the newest sessions first, so when more arrive than
+  // the budget covers, the oldest would otherwise wait for ever. 0 turns it off.
+  reflect_max_age_days: z.number().int().min(0).default(0),
   min_tool_uses: z.number().int().min(0).default(6),
   auto_kick: z.boolean().default(true),
 });

@@ -70,7 +70,7 @@ function cfg(worlds: World[]): Config {
       curriculum_max_patterns: 6,
       curriculum_max_minutes: 15,
       reflect_max_sessions: 8,
-      reflect_max_minutes: 20,
+      reflect_max_minutes: 20, reflect_max_age_days: 0,
       min_tool_uses: 1,
       auto_kick: true,
     },

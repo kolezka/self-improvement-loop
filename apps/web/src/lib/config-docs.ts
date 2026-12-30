@@ -448,6 +448,14 @@ export const FIELD_DOCS: FieldDoc[] = [
     readBy: "worker",
   },
   {
+    path: "worker.reflect_max_age_days",
+    type: "integer, min 0, days",
+    defaultValue: 0,
+    summary: "Close pending sessions with no activity for longer than this, without reflecting on them.",
+    detail: "A pass takes the newest sessions first, so a backlog larger than the budget would leave the oldest waiting for ever. Also applies to sessions put back with `sil queue requeue`. 0 means never.",
+    readBy: "worker",
+  },
+  {
     path: "worker.min_tool_uses",
     type: "integer, min 0",
     defaultValue: 6,

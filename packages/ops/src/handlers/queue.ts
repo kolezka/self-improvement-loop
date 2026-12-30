@@ -1,7 +1,8 @@
-import { fsx, ValidationError } from "@sil/core";
+import { fsx, ValidationError, type QueueEntry } from "@sil/core";
 import { SECRET_RE } from "@sil/curriculum";
 import { isHidden, listQueueStrict, listReflectionHeadsStrict, loadEntryStrict, loadQueueCleared, setQueueCleared, type Bucket } from "@sil/store";
-import { readEvidenceRecordsStrict } from "@sil/transcript";
+import { storeAgentOf, StoreUnavailableError, TranscriptDecodeError, TranscriptStores } from "@sil/openclaw";
+import { iterEvidenceRecords, readEvidenceRecordsStrict, type TranscriptRead } from "@sil/transcript";
 import type { ClearArgs, QueueListArgs, SessionArgs, WorldArgs, WorldFilterArgs } from "../args.ts";
 import { cfgWorld } from "../cfg-world.ts";
 import { deps } from "../deps.ts";
@@ -132,7 +133,26 @@ function transcriptMessages(records: Record<string, unknown>[], limit: number, m
   return out.slice(-limit);
 }
 
-export function queueDetail(args: SessionArgs) {
+/** The preview's records, or why there are none. The store's error text names
+ * schemas and hosts, so only its kind is shown. */
+async function readTranscript(entry: QueueEntry): Promise<TranscriptRead> {
+  const agent = storeAgentOf(entry);
+  if (agent === null) return readEvidenceRecordsStrict(entry.transcript_path);
+  const stores = new TranscriptStores();
+  try {
+    const read = await stores.read(agent, entry.session_id);
+    if ("skipped" in read) return { ok: false, reason: read.skipped.replace(/^skipped: /, "") };
+    return { ok: true, records: [...iterEvidenceRecords(read.events)] };
+  } catch (err) {
+    if (err instanceof TranscriptDecodeError) return { ok: false, reason: "transcript malformed in the OpenClaw store" };
+    if (err instanceof StoreUnavailableError) return { ok: false, reason: "transcript unreadable: the OpenClaw store is unavailable" };
+    throw err;
+  } finally {
+    await stores.close();
+  }
+}
+
+export async function queueDetail(args: SessionArgs) {
   for (const bucket of DETAIL_BUCKETS) {
     const entry = loadEntryStrict(bucket, args.session_id);
     if (!entry) continue;
@@ -141,7 +161,7 @@ export function queueDetail(args: SessionArgs) {
       .map((r) => r.id);
     // One read supplies both the messages and, when it fails, the reason:
     // never an empty transcript with no reason.
-    const read = readEvidenceRecordsStrict(entry.transcript_path);
+    const read = await readTranscript(entry);
     return {
       bucket,
       entry,

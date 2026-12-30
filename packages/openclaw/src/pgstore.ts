@@ -15,12 +15,18 @@
 import { CLIENT_ONLY_PARAMS, driverUrl, type PgTls, scrubDsn, tlsOption as sharedTlsOption } from "@sil/core/pg-url";
 import { SQL } from "bun";
 import {
+  COLD_COLUMNS,
+  decodeArchive,
   decodeSessionRows,
+  OPTIONAL,
   REQUIRED,
   StoreUnavailableError,
   TranscriptDecodeError,
   TranscriptSchemaError,
   validAgentSchema,
+  type ArchiveRow,
+  type ColdArchive,
+  type ColdPiece,
   type EventRow,
   type SessionReader,
   type SessionSource,
@@ -141,6 +147,18 @@ function eventRow(row: Record<string, unknown>): EventRow & { pointer?: number |
   };
 }
 
+function coldPiece(row: Record<string, unknown>): ColdPiece {
+  const blob = row["archive_blob"];
+  return {
+    archive_name: String(row["archive_name"]),
+    archive_sha256: String(row["archive_sha256"]),
+    archive_bytes: num(row["archive_bytes"]) as number,
+    event_count: num(row["event_count"]) as number,
+    last_seq: num(row["last_seq"]) as number,
+    archive_blob: blob == null ? null : (blob as Uint8Array),
+  };
+}
+
 /** Where an OpenClaw agent schema says whose it is (OpenClaw 2026.12). */
 export const IDENTITY: Record<string, string[]> = {
   schema_meta: ["meta_key", "agent_id"],
@@ -158,17 +176,22 @@ function describe(values: unknown[]): string {
 
 const WINDOW_COLUMNS = "session_id, session_key, started_at, ended_at, status, transcript_updated_at";
 
-/** One session read in one snapshot: what the locked materialize step needs,
+/** One session read in one snapshot: what the locked enqueue step needs,
  * so no await happens while the session lock is held. */
 export interface PgSessionSnapshot {
   window: StoreWindow | null;
   source: SessionSource;
   offBranchFirst: EventRow | null;
   rows: Array<EventRow & { pointer?: number | null }>;
+  /** Set when the source is `deleted`. */
+  archive?: ArchiveRow;
+  /** Set when the source is `cold`. */
+  cold?: ColdArchive;
 }
 
 export class PgAgentStore {
   private readonly t: (table: string) => string;
+  private readonly optional = new Set<string>();
 
   constructor(
     readonly agentId: string,
@@ -226,10 +249,27 @@ export class PgAgentStore {
         throw new StoreUnavailableError(`agent ${this.agentId}: Postgres table ${this.schema}.${table} is missing or the user has no SELECT grant on it`);
       }
     }
+    const visible = (table: string) => [...present].some((key) => key.startsWith(`${table}.`));
+    // pg_class lists a table without a grant on it. That is a grant to fix:
+    // reading on would retire sessions as gone or broken.
+    for (const table of [...Object.keys(REQUIRED), ...Object.keys(OPTIONAL)]) {
+      if (visible(table)) continue;
+      const hidden = await this.run((q) =>
+        q("SELECT 1 AS x FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2", [this.schema, table]),
+      );
+      if (hidden.length > 0) throw new StoreUnavailableError(`agent ${this.agentId}: the user has no SELECT grant on Postgres table ${this.schema}.${table}`);
+    }
     for (const [table, columns] of [...Object.entries(REQUIRED), ...Object.entries(IDENTITY)]) {
       for (const column of columns) {
         if (!present.has(`${table}.${column}`)) throw new TranscriptSchemaError(table, column, `Postgres schema ${this.schema}`);
       }
+    }
+    for (const [table, columns] of Object.entries(OPTIONAL)) {
+      if (!visible(table)) continue;
+      for (const column of columns) {
+        if (!present.has(`${table}.${column}`)) throw new TranscriptSchemaError(table, column, `Postgres schema ${this.schema}`);
+      }
+      this.optional.add(table);
     }
   }
 
@@ -268,9 +308,24 @@ export class PgAgentStore {
       const win = await q(`SELECT ${WINDOW_COLUMNS} FROM ${this.t("session_windows")} WHERE session_id = $1`, [sessionId]);
       const window = win.length === 0 ? null : windowRow(win[0]!);
       const none: PgSessionSnapshot = { window, source: { kind: "missing" }, offBranchFirst: null, rows: [] };
+      // Cold storage first: it leaves rows without content in transcript_events.
+      const [cold] = await q(`SELECT generation, storage, ${COLD_COLUMNS} FROM ${this.t("session_transcript_cold_archives")} WHERE session_id = $1`, [sessionId]);
+      if (cold !== undefined) {
+        const chunks = this.optional.has("session_transcript_cold_archive_chunks")
+          ? await q(`SELECT ${COLD_COLUMNS} FROM ${this.t("session_transcript_cold_archive_chunks")} WHERE session_id = $1 ORDER BY chunk_index`, [sessionId])
+          : [];
+        const pieces = (chunks.length > 0 ? chunks : [cold]).map(coldPiece);
+        return { ...none, source: { kind: "cold" }, cold: { generation: String(cold["generation"]), storage: String(cold["storage"]), event_count: num(cold["event_count"]) as number, pieces } };
+      }
       if ((await q(`SELECT 1 AS x FROM ${this.t("transcript_events")} WHERE session_id = $1 LIMIT 1`, [sessionId])).length === 0) {
-        const cold = await q(`SELECT 1 AS x FROM ${this.t("session_transcript_cold_archives")} WHERE session_id = $1 LIMIT 1`, [sessionId]);
-        return cold.length > 0 ? { ...none, source: { kind: "cold-archived" } } : none;
+        if (!this.optional.has("session_transcript_archives")) return none;
+        const [archive] = await q(
+          `SELECT encoding, archive_blob FROM ${this.t("session_transcript_archives")} WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1`,
+          [sessionId],
+        );
+        if (archive === undefined) return none;
+        const blob = archive["archive_blob"];
+        return { ...none, source: { kind: "deleted" }, archive: { encoding: String(archive["encoding"]), archive_blob: blob == null ? null : (blob as Uint8Array) } };
       }
       const hasActive = (await q(`SELECT 1 AS x FROM ${this.t("session_transcript_active_events")} WHERE session_id = $1 LIMIT 1`, [sessionId])).length > 0;
       let offBranchFirst: EventRow | null = null;
@@ -301,10 +356,10 @@ export class PgAgentStore {
   }
 }
 
-/** A sync reader over one pre-read session, for materializeSession. */
+/** A sync reader over one pre-read session. */
 export function snapshotReader(snap: PgSessionSnapshot): SessionReader {
   return {
     source: () => snap.source,
-    events: (sessionId) => decodeSessionRows(sessionId, snap.offBranchFirst, snap.rows),
+    events: (sessionId) => snap.archive !== undefined ? decodeArchive(sessionId, snap.archive) : decodeSessionRows(sessionId, snap.offBranchFirst, snap.rows),
   };
 }

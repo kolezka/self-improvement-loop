@@ -282,7 +282,11 @@ export type LlmConfig = z.infer<typeof LlmConfig>;
 
 export const QueueEntry = z.object({
   session_id: z.string().min(1),
+  // A file, or `openclaw://<agent>/<session>` for a session read from the
+  // OpenClaw store (packages/openclaw/src/transcripts.ts).
   transcript_path: z.string(),
+  // The store's update time (ms) the entry was written for. Store sessions only.
+  transcript_updated_at: z.number().optional(),
   cwd: z.string(),
   world: z.string(),
   // Set when an operator chose `world` explicitly (`sil openclaw --world`).

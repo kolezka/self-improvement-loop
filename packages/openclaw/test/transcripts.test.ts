@@ -1,27 +1,28 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Config, paths, SKIPPED_BELOW_MIN_TOOL_USES, SKIPPED_COLD_ARCHIVED, SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX } from "@sil/core";
+import { Config, paths, SKIPPED_BELOW_MIN_TOOL_USES, SKIPPED_TRANSCRIPT_UNAVAILABLE_PREFIX } from "@sil/core";
 import { DirLockTimeout } from "@sil/nudges";
 import { loadEntry, writeEntry } from "@sil/store";
-import { evidencePack, isOpenclawRecord } from "@sil/transcript";
-import { materializedFile, materializeSession } from "../src/materialize.ts";
+import { evidencePack } from "@sil/transcript";
 import { enqueueStoreSession, scanStore, SKIPPED_NOT_IN_STORE } from "../src/queue.ts";
-import { agentStoreFile, openStore, TranscriptDecodeError, type StoreWindow } from "../src/store.ts";
-import { appendEvents, buildStore, sampleEvents, type FixtureSession } from "./fixtures/store.ts";
+import { agentStoreFile, StoreUnavailableError, TranscriptDecodeError } from "../src/store.ts";
+import { SKIPPED_NOT_KEPT, storeAgentOf, transcriptRef, TranscriptStores } from "../src/transcripts.ts";
+import { openAgentStore } from "../src/agent-store.ts";
+import { coldDir } from "../src/cold.ts";
+import { appendEvents, buildStore, deleteSession, freezeSession, sampleEvents, type FixtureSession } from "./fixtures/store.ts";
 
 const AGENT = "software-factory";
 let tmp: string;
 let ocDir: string;
 let work: string;
-const opened: Database[] = [];
 const saved: Record<string, string | undefined> = {};
 const ENV_KEYS = ["SIL_CONFIG_DIR", "SIL_STATE_DIR", "SIL_DATA_DIR", "OPENCLAW_CONFIG_DIR"];
 
 beforeEach(() => {
-  tmp = mkdtempSync(join(tmpdir(), "sil-oc-mat-"));
+  tmp = mkdtempSync(join(tmpdir(), "sil-oc-tr-"));
   for (const k of ENV_KEYS) saved[k] = process.env[k];
   process.env["SIL_CONFIG_DIR"] = join(tmp, "config");
   process.env["SIL_STATE_DIR"] = join(tmp, "state");
@@ -33,7 +34,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const db of opened.splice(0)) db.close();
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -51,96 +51,21 @@ function store(agentId: string, sessions: FixtureSession[]): string {
   return file;
 }
 
-function open(file: string): Database {
-  const db = openStore(file);
-  opened.push(db);
-  return db;
-}
-
 function session(id: string, over: Partial<FixtureSession> = {}): FixtureSession {
   return { id, key: `agent:${AGENT}:${id}`, events: sampleEvents(id, work), updatedAt: 1_760_000_000_000, ...over };
 }
 
-function windowOf(db: Database, id: string): StoreWindow {
-  return db.query("SELECT session_id, session_key, started_at, ended_at, status, transcript_updated_at FROM session_windows WHERE session_id = ?").get(id) as StoreWindow;
-}
-
-function lines(file: string): Array<Record<string, unknown>> {
-  return readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
-}
-
-describe("materialize", () => {
-  test("materializes a session as OpenClaw JSONL", () => {
-    const file = store(AGENT, [session("s1")]);
-    const db = open(file);
-    const out = materializeSession(db, AGENT, windowOf(db, "s1"));
-    if ("skipped" in out) throw new Error(out.skipped);
-    expect(out.file).toBe(materializedFile(AGENT, "s1"));
-    expect(out.cwd).toBe(work);
-    const recs = lines(out.file);
-    expect(recs).toHaveLength(3);
-    expect(recs[0]!["type"]).toBe("session");
-    expect(recs[0]!["cwd"]).toBe(work);
-    expect(isOpenclawRecord(recs[0]!)).toBe(true);
-  });
-
-  test("sets mtime to transcript_updated_at", () => {
-    const file = store(AGENT, [session("s1")]);
-    const db = open(file);
-    const out = materializeSession(db, AGENT, windowOf(db, "s1"));
-    if ("skipped" in out) throw new Error(out.skipped);
-    expect(statSync(out.file).mtimeMs).toBe(1_760_000_000_000);
-    expect(out.mtime_ms).toBe(1_760_000_000_000);
-  });
-
-  test("rewrites, never appends, on a second run", () => {
-    const file = store(AGENT, [session("s1")]);
-    let db = open(file);
-    const first = materializeSession(db, AGENT, windowOf(db, "s1"));
-    if ("skipped" in first) throw new Error(first.skipped);
-    db.close();
-    opened.length = 0;
-
-    appendEvents(file, "s1", [
-      { type: "message", message: { role: "user", content: "and the tests" } },
-      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
-    ], 1_760_000_060_000);
-    db = open(file);
-    const second = materializeSession(db, AGENT, windowOf(db, "s1"));
-    if ("skipped" in second) throw new Error(second.skipped);
-    expect(lines(second.file)).toHaveLength(5);
-    expect(statSync(second.file).mtimeMs).toBe(1_760_000_060_000);
-    expect(second.mtime_ms).toBeGreaterThan(first.mtime_ms);
-  });
-
-  test("a component that tries to escape the transcripts dir stays inside it", () => {
-    const target = materializedFile("../../evil", "../x");
-    expect(dirname(dirname(target))).toBe(join(tmp, "state", "openclaw", "transcripts"));
-    expect(target.split("/").slice(-2).every((c) => c !== ".." && c !== ".")).toBe(true);
-  });
-
-  test("a session without a cwd header fails loud", () => {
-    const file = store(AGENT, [session("s1", { events: [{ type: "message", message: { role: "user", content: "hi" } }] })]);
-    const db = open(file);
-    expect(() => materializeSession(db, AGENT, windowOf(db, "s1"))).toThrow(TranscriptDecodeError);
-    expect(() => materializeSession(db, AGENT, windowOf(db, "s1"))).toThrow(/s1.*cwd/);
-  });
-});
-
 describe("enqueue store sessions", () => {
-  test("cold-archived session is skipped with a reason", async () => {
-    const file = store(AGENT, [session("s1", { coldOnly: true })]);
-    const db = open(file);
-    expect(materializeSession(db, AGENT, windowOf(db, "s1"))).toEqual({ skipped: SKIPPED_COLD_ARCHIVED });
+  test("a session in cold storage is queued like any other", async () => {
+    const file = store(AGENT, [session("s1")]);
+    freezeSession(file, "s1", { dir: coldDir(AGENT, env()) });
     const result = await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() });
-    expect(result.status).toBe("skipped");
-    expect(loadEntry("done", "s1")?.result).toBe(SKIPPED_COLD_ARCHIVED);
-    expect(loadEntry("pending", "s1")).toBeNull();
+    expect([result.status, loadEntry("pending", "s1")?.cwd]).toEqual(["queued", work]);
   });
 
   test("a retired entry carries the agent workspace as cwd and its owning world", async () => {
-    store(AGENT, [session("s1", { coldOnly: true })]);
-    const result = await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() });
+    store(AGENT, [session("s1", { events: [] })]);
+    const result = await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, unavailable: "incognito", env: env() });
     const entry = loadEntry("done", "s1");
     expect(entry?.cwd).toBe(join(ocDir, "workspace"));
     expect(entry?.world).not.toBe("");
@@ -166,7 +91,7 @@ describe("enqueue store sessions", () => {
     appendEvents(file, "s1", sampleEvents("s1", work), 1_760_000_100_000);
     const [result] = await scanStore(cfg(), { agents: [AGENT], maxAgeHours: 0, env: env() });
     expect(result!.status).toBe("queued");
-    expect(loadEntry("pending", "s1")?.transcript_path).toBe(materializedFile(AGENT, "s1"));
+    expect(loadEntry("pending", "s1")?.transcript_path).toBe(transcriptRef(AGENT, "s1"));
   });
 
   test("a session with no events and no reason is reported, not retired", async () => {
@@ -264,30 +189,24 @@ describe("enqueue store sessions", () => {
     expect(results.map((r) => r.session_id)).toEqual(["new"]);
   });
 
-  test("queue entry points at the materialized file", async () => {
+  test("queue entry names the store session and no copy is written", async () => {
     store(AGENT, [session("s1")]);
     await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, world: "default", env: env() });
     const entry = loadEntry("pending", "s1")!;
-    expect(entry.transcript_path).toBe(materializedFile(AGENT, "s1"));
+    expect(entry.transcript_path).toBe("openclaw://software-factory/s1");
+    expect(entry.transcript_updated_at).toBe(1_760_000_000_000);
+    expect(existsSync(join(paths.stateDir(), "openclaw", "transcripts"))).toBe(false);
     expect(entry.world).toBe("default");
     expect(entry.world_forced).toBe(true);
     expect(entry.cwd).toBe(work);
     expect(entry.ended).toBe(true);
-  });
-
-  test("worker reads a materialized session end to end", async () => {
-    store(AGENT, [session("s1")]);
-    await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
-    const entry = loadEntry("pending", "s1")!;
-    const pack = evidencePack(entry.transcript_path, entry.cwd);
-    expect(pack.counts.user_prompts).toBeGreaterThanOrEqual(1);
   });
 });
 
 describe("tool_uses", () => {
   const call = (id: string, name: string, args: Record<string, unknown>) => ({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }] } });
 
-  test("a store enqueue counts the toolCall blocks of the materialized transcript", async () => {
+  test("a store enqueue counts the toolCall blocks of the stored transcript", async () => {
     const file = store(AGENT, [session("s1", { events: [...sampleEvents("s1", work), call("t1", "exec", { command: "ls" }), call("t2", "read", { path: "/x/SKILL.md" })], updatedAt: Date.now() - 2000 })]);
     await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
     expect(loadEntry("pending", "s1")?.tool_uses).toBe(2);
@@ -341,25 +260,6 @@ describe("review fixes", () => {
     expect(again["busy"]).toBe("queued");
   });
 
-  test("an older snapshot is not published over a newer one", () => {
-    const file = store(AGENT, [session("s1")]);
-    const stale = windowOf(open(file), "s1");
-    appendEvents(file, "s1", [{ type: "message", message: { role: "user", content: "newer" } }], 1_760_000_060_000);
-    const db = open(file);
-    materializeSession(db, AGENT, windowOf(db, "s1"));
-    materializeSession(db, AGENT, stale);
-    expect(statSync(materializedFile(AGENT, "s1")).mtimeMs).toBe(1_760_000_060_000);
-  });
-
-  test("an unchanged snapshot does not rewrite the transcript", () => {
-    const file = store(AGENT, [session("s1")]);
-    const db = open(file);
-    materializeSession(db, AGENT, windowOf(db, "s1"));
-    const ino = statSync(materializedFile(AGENT, "s1")).ino;
-    materializeSession(db, AGENT, windowOf(db, "s1"));
-    expect(statSync(materializedFile(AGENT, "s1")).ino).toBe(ino);
-  });
-
   test("a decode failure moves a queued older snapshot to failed", async () => {
     const file = store(AGENT, [session("s1", { zstd: true })]);
     await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
@@ -369,6 +269,27 @@ describe("review fixes", () => {
     rw.close();
     const result = await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
     expect([result.status, loadEntry("pending", "s1"), loadEntry("failed", "s1")?.result]).toEqual(["failed", null, expect.stringContaining("s1#1")]);
+  });
+
+  test("a decode failure of an older version leaves the newer queued one alone", async () => {
+    const file = store(AGENT, [session("s1")]);
+    await enqueueStoreSession(cfg(), AGENT, "s1", { env: env() });
+    const newer = { ...loadEntry("pending", "s1")!, transcript_updated_at: 1_760_000_000_001 };
+    writeEntry("pending", newer);
+    const rw = new Database(file);
+    rw.query("UPDATE transcript_events SET event_json = '{broken' WHERE seq = 1").run();
+    rw.close();
+    expect((await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() })).status).toBe("skipped");
+    expect(loadEntry("pending", "s1")).toEqual(newer);
+  });
+
+  test("a store that goes away mid-scan is an error for that agent only", async () => {
+    const file = store(AGENT, [session("s1")]);
+    store("sre", [session("s2")]);
+    freezeSession(file, "s1", { dir: coldDir(AGENT, env()) });
+    rmSync(coldDir(AGENT, env()), { recursive: true });
+    const results = await scanStore(cfg(), { agents: [AGENT, "sre"], maxAgeHours: 0, env: env() });
+    expect(results.map((r) => r.status)).toEqual(["error", "queued"]);
   });
 
   test("a decode failure on a reflected session is reported as an error", async () => {
@@ -414,17 +335,98 @@ describe("review fixes", () => {
     const entry = loadEntry("pending", "s1")!;
     expect([result.world, entry.world, entry.world_forced, entry.ended]).toEqual(["gateway", "gateway", true, true]);
   });
+});
 
-  test("transcripts are private to the user", () => {
-    const old = process.umask(0o022);
+describe("reading a queued session", () => {
+  async function read(sessionId: string, agentId = AGENT) {
+    const stores = new TranscriptStores({ env: env() });
     try {
-      const file = store(AGENT, [session("s1")]);
-      const db = open(file);
-      materializeSession(db, AGENT, windowOf(db, "s1"));
+      return await stores.read(agentId, sessionId);
     } finally {
-      process.umask(old);
+      await stores.close();
     }
-    const out = materializedFile(AGENT, "s1");
-    expect([statSync(out).mode & 0o777, statSync(dirname(out)).mode & 0o777, statSync(dirname(dirname(out))).mode & 0o777]).toEqual([0o600, 0o700, 0o700]);
+  }
+
+  test("returns the store's events and its update time, as evidence", async () => {
+    store(AGENT, [session("s1")]);
+    const out = await read("s1");
+    if ("skipped" in out) throw new Error(out.skipped);
+    expect(out).toEqual({ events: sampleEvents("s1", work), updated_at: 1_760_000_000_000 });
+    expect(evidencePack(out.events, work).counts.user_prompts).toBe(1);
+  });
+
+  test("a session deleted after it was queued is read from OpenClaw's archive", async () => {
+    const file = store(AGENT, [session("s1")]);
+    await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env() });
+    deleteSession(file, "s1");
+    expect(await read("s1")).toEqual({ events: sampleEvents("s1", work), updated_at: null });
+  });
+
+  test("an expired session says why there is no transcript", async () => {
+    store(AGENT, [session("s1")]);
+    expect(await read("expired")).toEqual({ skipped: SKIPPED_NOT_KEPT });
+  });
+
+  // Regression: cold storage leaves the rows in transcript_events and empties
+  // them, so reading those first failed almost every session older than 4 days.
+  for (const [name, inFiles, chunk] of [["one file", true, undefined], ["chunk files", true, 2], ["the store", false, undefined], ["chunks in the store", false, 2]] as const) {
+    test(`a session in cold storage reads the same as before: ${name}`, async () => {
+      const events = [...sampleEvents("s1", work), { type: "message", message: { role: "user", content: "rewound" } }];
+      const file = store(AGENT, [session("s1", { events, active: [1, 3] }), session("s2")]);
+      const before = [await read("s1"), await read("s2")];
+      for (const id of ["s1", "s2"]) freezeSession(file, id, { ...(inFiles ? { dir: coldDir(AGENT, env()) } : {}), ...(chunk === undefined ? {} : { chunk }) });
+      expect([await read("s1"), await read("s2")]).toEqual(before);
+      expect(before[0]).toEqual({ events: [events[0]!, events[1]!, events[3]!], updated_at: 1_760_000_000_000 });
+    });
+  }
+
+  test("a damaged or missing cold archive is the session's fault, an unreadable directory is not", async () => {
+    const file = store(AGENT, [session("s1")]);
+    const dir = coldDir(AGENT, env());
+    freezeSession(file, "s1", { dir });
+    const archive = join(dir, readdirSync(dir)[0]!);
+    writeFileSync(archive, "damaged");
+    await expect(read("s1")).rejects.toThrow(/size or checksum/);
+    rmSync(archive);
+    await expect(read("s1")).rejects.toThrow(TranscriptDecodeError);
+    rmSync(dir, { recursive: true });
+    await expect(read("s1")).rejects.toThrow(StoreUnavailableError);
+  });
+
+  test("a session frozen after it was prepared still has its events", async () => {
+    const file = store(AGENT, [session("s1")]);
+    const agent = await openAgentStore(AGENT, env());
+    try {
+      const { reader } = await agent.prepare("s1");
+      freezeSession(file, "s1", { dir: coldDir(AGENT, env()) });
+      expect([...reader.events("s1")]).toEqual(sampleEvents("s1", work));
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("a cold session that lost a chunk row is broken, not shorter", async () => {
+    const file = store(AGENT, [session("s1")]);
+    freezeSession(file, "s1", { dir: coldDir(AGENT, env()), chunk: 1 });
+    const rw = new Database(file);
+    rw.run("DELETE FROM session_transcript_cold_archive_chunks WHERE chunk_index = (SELECT MAX(chunk_index) FROM session_transcript_cold_archive_chunks)");
+    rw.close();
+    await expect(read("s1")).rejects.toThrow(/cold archives hold/);
+  });
+
+  test("a broken archive is the session's fault, a missing store is not", async () => {
+    const file = store(AGENT, [session("s1", { deleted: true })]);
+    const rw = new Database(file);
+    rw.query("UPDATE session_transcript_archives SET archive_blob = ?").run(new Uint8Array([1, 2, 3, 4]));
+    rw.close();
+    await expect(read("s1")).rejects.toThrow(TranscriptDecodeError);
+    await expect(read("s1", "ghost")).rejects.toThrow(StoreUnavailableError);
+  });
+
+  test("a queue entry from before 1.13.0, which names sil's copy, resolves to the store", () => {
+    const copy = join(paths.stateDir(), "openclaw", "transcripts", AGENT, "s1.jsonl");
+    expect(storeAgentOf({ transcript_path: copy })).toBe(AGENT);
+    expect(storeAgentOf({ transcript_path: transcriptRef(AGENT, "s1") })).toBe(AGENT);
+    expect(storeAgentOf({ transcript_path: "/home/x/.claude/projects/p/s1.jsonl" })).toBeNull();
   });
 });

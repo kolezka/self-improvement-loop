@@ -229,6 +229,7 @@
         "@sil/curriculum": "workspace:*",
         "@sil/feedback": "workspace:*",
         "@sil/nudges": "workspace:*",
+        "@sil/openclaw": "workspace:*",
         "@sil/providers": "workspace:*",
         "@sil/review": "workspace:*",
         "@sil/statedb": "workspace:*",

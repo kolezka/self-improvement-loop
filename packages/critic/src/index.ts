@@ -25,7 +25,7 @@ import type { ChatFn, ChatMessage } from "@sil/providers";
 import { chat as defaultChat } from "@sil/providers";
 import { appendRecord, readRecords } from "@sil/statedb";
 import { listReflectionHeads, loadLedger, patternCounts, putLesson, splitFrontMatter, writeReflection } from "@sil/store";
-import { evidencePack, loadRedactionPatterns, redactEvidencePack, type EvidencePack, type RedactionPattern } from "@sil/transcript";
+import { evidencePack, loadRedactionPatterns, redactEvidencePack, type EvidencePack, type RedactionPattern, type TranscriptSource } from "@sil/transcript";
 
 export interface CriticAnswer {
   record: boolean; pattern: string | null; mechanism: string | null; what_worked: string; what_failed: string; lesson: string; verification: string;
@@ -34,7 +34,9 @@ export interface CriticAnswer {
 }
 export interface ReflectResult { recorded: boolean; reflection_id: string | null; pattern: string | null; path: string | null; reason: string }
 export interface BuildOptions { world: World; existingPatterns: Record<string, number>; installedArtifacts: string[]; recentTitles: string[] }
-export interface ReflectOptions { cfg: Config; world: World; llm?: LlmConfig; chat?: ChatFn }
+export interface ReflectOptions { cfg: Config; world: World; llm?: LlmConfig; chat?: ChatFn;
+  /** Where the transcript is. Default: the file at entry.transcript_path. */
+  transcript?: TranscriptSource }
 
 // A closed pattern is a category, not a mechanism: it absorbed every claim
 // failure it was shown, so the rule written for it grew to the cap and could
@@ -441,7 +443,7 @@ export async function reflectSession(entry: QueueEntry, opts: ReflectOptions): P
   const llmCfg = opts.llm ?? loadLlm(opts.world);
   const model = modelFor(llmCfg, "critic", opts.world); // raises on misconfig; enforces locality
 
-  let pack = evidencePack(entry.transcript_path, entry.cwd, { gitHeadAtStart: entry.git_head });
+  let pack = evidencePack(opts.transcript ?? entry.transcript_path, entry.cwd, { gitHeadAtStart: entry.git_head });
   const patternsFile = process.env["SIL_REDACTION_PATTERNS"];
   if (patternsFile !== undefined) {
     let patterns = redactionPatterns.get(patternsFile);

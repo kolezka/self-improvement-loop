@@ -20,7 +20,7 @@ import { openState } from "@sil/statedb/testing";
 import * as store from "@sil/store";
 import * as worker from "@sil/worker";
 import { createDeliveryReader } from "../apps/openclaw-plugin/src/delivery.ts";
-import { buildStore } from "../packages/openclaw/test/fixtures/store.ts";
+import { buildStore, deleteSession } from "../packages/openclaw/test/fixtures/store.ts";
 
 const REPO = join(import.meta.dir, "..");
 const CLI = join(REPO, "apps/cli/src/main.ts");
@@ -296,6 +296,98 @@ describe("OpenClaw gateway: a periodic scan during reflection", () => {
     expect((await worker.runOnce(cfg, { curriculum: false, chat: scanningChat })).reflected).toEqual([]);
     expect(criticCalls).toBe(1);
     expect(store.loadEntry("pending", "oc-2")).toBeNull();
+  });
+});
+
+describe("OpenClaw gateway: the worker reads OpenClaw's own transcript", () => {
+  const HOUR = 3_600_000;
+
+  /** Queue ended sessions of one agent and return its store file. */
+  async function queued(ids: string[], agent = AGENT): Promise<string> {
+    const workspace = join(tmp, "openclaw", "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const file = agentStoreFile(agent, process.env);
+    mkdirSync(dirname(file), { recursive: true });
+    const at = Date.now() - 2 * HOUR;
+    buildStore(file, ids.map((id) => ({ id, key: `agent:${agent}:${id}`, events: workedSession(id, workspace), updatedAt: at, endedAt: at })));
+    const results = await scanStore(loadConfig(), { agents: [agent], maxAgeHours: 24 });
+    expect(results.map((r) => r.status)).toEqual(ids.map(() => "queued"));
+    return file;
+  }
+  let criticSaw = "";
+  const run = () => {
+    criticSaw = "";
+    const chat: ChatFn = async (role, ...rest) => {
+      if (role === "critic") criticSaw += JSON.stringify(rest);
+      return fakeChat(role, ...rest);
+    };
+    return worker.runOnce(loadConfig(), { curriculum: false, chat });
+  };
+
+  test("a session OpenClaw deleted after the scan is still reflected, and sil keeps no copy", async () => {
+    const file = await queued(["oc-del"]);
+    deleteSession(file, "oc-del");
+    expect((await run()).reflected).toEqual(["oc-del"]);
+    expect(criticSaw).toContain("the build broke after the rename");
+    expect(existsSync(join(tmp, "state", "openclaw", "transcripts"))).toBe(false);
+  });
+
+  test("an entry queued by an older sil is reflected from the store, not from its copy", async () => {
+    await queued(["oc-old"]);
+    const { transcript_updated_at: _, ...entry } = store.loadEntry("pending", "oc-old")!;
+    store.writeEntry("pending", { ...entry, transcript_path: join(tmp, "state", "openclaw", "transcripts", AGENT, "oc-old.jsonl") });
+    expect((await run()).reflected).toEqual(["oc-old"]);
+    expect(criticSaw).toContain("the build broke after the rename");
+  });
+
+  test("a session whose archive expired is retired with the reason", async () => {
+    const file = await queued(["oc-exp"]);
+    rmSync(file);
+    buildStore(file, []);
+    expect((await run()).reflected).toEqual([]);
+    expect(store.loadEntry("done", "oc-exp")?.result).toContain("no longer in the OpenClaw store or its archive");
+  });
+
+  // An unreachable database says nothing about a session. Failing the entries
+  // would drop the whole backlog after three passes.
+  test("an unreadable store leaves its sessions pending; other agents go on", async () => {
+    const file = await queued(["a-1", "a-2"]);
+    await queued(["b-1"], "sre");
+    rmSync(file);
+    for (let pass = 0; pass < worker.MAX_ATTEMPTS + 1; pass++) {
+      const summary = await run();
+      expect(summary.failed).toEqual([]);
+      expect(summary.reflected).toEqual(pass === 0 ? ["b-1"] : []);
+    }
+    for (const id of ["a-1", "a-2"]) expect(store.loadEntry("pending", id)?.attempts).toBe(0);
+  });
+
+  test("an outage does not bring back a row another writer retired", async () => {
+    await queued(["oc-gone"]);
+    const entry = store.loadEntry("pending", "oc-gone")!;
+    store.moveEntry(entry, "pending", "failed", "failed: broken");
+    worker.rewritePending(entry, { ...entry, result: "store unavailable" });
+    expect(store.loadEntry("pending", "oc-gone")).toBeNull();
+  });
+
+  test("a session that went on after it was queued waits until it is idle", async () => {
+    const workspace = join(tmp, "openclaw", "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const file = agentStoreFile(AGENT, process.env);
+    mkdirSync(dirname(file), { recursive: true });
+    buildStore(file, [{ id: "oc-live", key: `agent:${AGENT}:oc-live`, events: workedSession("oc-live", workspace), updatedAt: Date.now() }]);
+    await scanStore(loadConfig(), { agents: [AGENT], maxAgeHours: 24 });
+    store.writeEntry("pending", { ...store.loadEntry("pending", "oc-live")!, transcript_updated_at: Date.now() - 24 * HOUR });
+    expect((await run()).reflected).toEqual([]);
+    expect(store.loadEntry("pending", "oc-live")).not.toBeNull();
+  });
+
+  test("queue.detail shows the messages from the store, or why there are none", async () => {
+    const file = await queued(["oc-view"]);
+    const detail = () => invoke("queue.detail", { session_id: "oc-view" }) as Promise<Record<string, unknown>>;
+    expect(JSON.stringify(await detail())).toContain("the build broke after the rename");
+    rmSync(file);
+    expect(JSON.stringify(await detail())).toContain("the OpenClaw store is unavailable");
   });
 });
 

@@ -134,18 +134,20 @@ export function readEvidenceRecordsStrict(path: string, maxBytes = 50_000_000): 
   return { ok: true, records: first !== undefined && isOpenclawRecord(first) ? [...adaptOpenclawRecords(records)] : records };
 }
 
+/** A transcript file, or records already read from a host's own store. */
+export type TranscriptSource = string | readonly Record<string, unknown>[];
+
 /** Records in Claude Code shape, whatever the host wrote. An OpenClaw
  * transcript is detected from its first record and translated on the fly. */
-export function* iterEvidenceRecords(path: string, maxBytes = 50_000_000): Generator<Record<string, unknown>> {
-  const raw = iterRecords(path, maxBytes);
+export function* iterEvidenceRecords(source: TranscriptSource, maxBytes = 50_000_000): Generator<Record<string, unknown>> {
+  const raw = typeof source === "string" ? iterRecords(source, maxBytes) : source[Symbol.iterator]();
   const first = raw.next();
   if (first.done) return;
   if (isOpenclawRecord(first.value)) {
     yield* adaptOpenclawRecords(prepend(first.value, raw));
     return;
   }
-  yield first.value;
-  yield* raw;
+  yield* prepend(first.value, raw);
 }
 
 function* prepend<T>(head: T, rest: Iterator<T>): Generator<T> {
@@ -153,9 +155,9 @@ function* prepend<T>(head: T, rest: Iterator<T>): Generator<T> {
   for (let step = rest.next(); !step.done; step = rest.next()) yield step.value;
 }
 
-export function countToolUses(path: string): number {
+export function countToolUses(source: TranscriptSource): number {
   let count = 0;
-  for (const rec of iterEvidenceRecords(path)) {
+  for (const rec of iterEvidenceRecords(source)) {
     if (rec["type"] !== "assistant") continue;
     for (const block of contentBlocks(rec)) {
       const b = asRecord(block);
@@ -254,7 +256,7 @@ function recordUser(
   }
 }
 
-export function evidencePack(transcriptPath: string, cwd: string, opts: EvidenceOptions = {}): EvidencePack {
+export function evidencePack(transcript: TranscriptSource, cwd: string, opts: EvidenceOptions = {}): EvidencePack {
   const maxChars = opts.maxChars ?? 24_000;
   const gitHeadAtStart = opts.gitHeadAtStart ?? null;
 
@@ -269,7 +271,7 @@ export function evidencePack(transcriptPath: string, cwd: string, opts: Evidence
   const errors: string[] = [];
   const counts = { tool_uses: 0, turns: 0, user_prompts: 0, attachments: 0 };
 
-  for (const raw of iterEvidenceRecords(transcriptPath)) {
+  for (const raw of iterEvidenceRecords(transcript)) {
     // Blank credentials before any field is cut to length below: a cut through
     // a token leaves a prefix the shape matchers in providers.chat no longer
     // recognise, and that prefix would reach the model.

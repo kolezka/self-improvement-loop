@@ -5,5 +5,7 @@ export * from "./workspace.ts";
 export * from "./install.ts";
 export * from "./store.ts";
 export * from "./pgstore.ts";
-export * from "./materialize.ts";
+export * from "./agent-store.ts";
+export * from "./cold.ts";
+export * from "./transcripts.ts";
 export { buildDeliveryCache, deliveryCacheFile, recordSessionDelivery, writeDeliveryCache, type DeliveryCache } from "./delivery.ts";

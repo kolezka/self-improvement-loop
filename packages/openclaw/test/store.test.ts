@@ -14,7 +14,7 @@ import {
   TranscriptDecodeError,
   TranscriptSchemaError,
 } from "../src/store.ts";
-import { buildStore, type FixtureSession } from "./fixtures/store.ts";
+import { buildStore, freezeSession, type FixtureSession } from "./fixtures/store.ts";
 
 let tmp: string;
 let file: string;
@@ -93,9 +93,10 @@ describe("store reader", () => {
     expect(sessionSource(open(), "s1")).toEqual({ kind: "events" });
   });
 
-  test("reports a cold-archived session", () => {
-    buildStore(file, [session({ coldOnly: true })]);
-    expect(sessionSource(open(), "s1")).toEqual({ kind: "cold-archived" });
+  test("reports a session in cold storage, whose emptied rows are still there", () => {
+    buildStore(file, [session()]);
+    freezeSession(file, "s1");
+    expect(sessionSource(open(), "s1")).toEqual({ kind: "cold" });
   });
 
   test("reports a missing session", () => {

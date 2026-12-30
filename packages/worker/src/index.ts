@@ -29,6 +29,7 @@ import { compactUsageEvents, rebuild as rebuildScorecards, recordReflectRun, tri
 import { entryPath, listQueue, listQueueStrict, loadEntry, moveEntry, pendingGenerationState, reflectedSessions, writeEntry, type Bucket } from "@sil/store";
 import { DirLockTimeout, withDirLock } from "@sil/nudges";
 import { readDoc, readRecords, saveDoc } from "@sil/statedb";
+import { storeAgentOf, StoreUnavailableError, TranscriptDecodeError, TranscriptStores, type TranscriptStoreOptions } from "@sil/openclaw";
 import { countToolUses } from "@sil/transcript";
 import { run as curriculumRun } from "@sil/curriculum";
 import { pidAlive, withLock } from "@sil/core/worker-lock";
@@ -59,7 +60,9 @@ export interface RunCounts { reflected: number; failed: number; skipped: number 
  * finalize-deferred.json). Absent when there were none. */
 export interface RunSummary { reflected: string[]; failed: string[]; skipped: string[]; curriculum: Record<string, unknown>; duration_s: number; locked?: boolean; counts?: RunCounts; errors?: Record<string, string>; sync?: Record<string, SyncPassResult> }
 export interface WorkerStatus { lock_held: boolean; lock_pid: number | null; pending: number; done: number; failed: number; last_run: string | null; last_summary: RunSummary | null; last_curriculum: Record<string, string>; world?: string }
-export interface RunOnceOptions { worldName?: string; reflect?: boolean; curriculum?: boolean; chat?: ChatFn; requestsOnly?: boolean }
+export interface RunOnceOptions { worldName?: string; reflect?: boolean; curriculum?: boolean; chat?: ChatFn; requestsOnly?: boolean;
+  /** How OpenClaw transcripts are reached. Tests inject a connection. */
+  openclaw?: TranscriptStoreOptions }
 
 export const MAX_ATTEMPTS = 3;
 
@@ -117,10 +120,13 @@ export function moveToTerminal(entry: QueueEntry, to: "done" | "failed", result:
 
 /** Write `next`, the worker's update of the pending row it read as `seen`.
  * When a hook rewrote the row in between, only the worker's own fields
- * (attempts, result) go onto the newer row, so the hook's Stop survives. */
+ * (attempts, result) go onto the newer row, so the hook's Stop survives. A row
+ * another writer retired in between stays where it went. */
 export function rewritePending(seen: QueueEntry, next: QueueEntry): void {
   withSessionLock(seen.session_id, () => {
-    const current = pendingGenerationState(seen) === "changed" ? loadEntry("pending", seen.session_id) : null;
+    const state = pendingGenerationState(seen);
+    if (state === "gone") return;
+    const current = state === "changed" ? loadEntry("pending", seen.session_id) : null;
     writeEntry("pending", current === null ? next : { ...current, attempts: next.attempts, result: next.result });
   });
 }
@@ -275,7 +281,24 @@ const NO_TRANSCRIPT = "skipped: transcript not persisted";
 // Same window as reapStaleSessionDirs, which drops the session dir anyway.
 export const ABANDONED_AFTER_DAYS = 7;
 
+/** The same verdicts for a session whose transcript is in the OpenClaw store,
+ * from an update time and a tool count. Called with what the entry recorded,
+ * so a pass over a long backlog opens no store for a session it will not
+ * reflect, and again with what the store returned. `updatedAt` null: the
+ * session is deleted there and cannot change. */
+export function eligibleStored(entry: QueueEntry, cfg: Config, now: Date, updatedAt: number | null, toolUses: number): [boolean, string] {
+  const age = updatedAt === null ? Infinity : now.getTime() - updatedAt;
+  if (!entry.ended && age / 60_000 < cfg.worker.idle_minutes) return [false, "not idle"];
+  if (toolUses >= cfg.worker.min_tool_uses) return [true, "eligible"];
+  const closed = entry.ended || age >= ABANDONED_AFTER_DAYS * 86_400_000;
+  return [false, closed ? SKIPPED_BELOW_MIN_TOOL_USES : "below min_tool_uses"];
+}
+
 export function eligible(entry: QueueEntry, cfg: Config, now: Date): [boolean, string] {
+  if (storeAgentOf(entry) !== null) {
+    // Entries queued from a transcript copy carry no store time; last_stop is at most a scan later.
+    return eligibleStored(entry, cfg, now, entry.transcript_updated_at ?? Date.parse(entry.last_stop), entry.tool_uses);
+  }
   if (!fsx.exists(entry.transcript_path)) return [false, NO_TRANSCRIPT];
   const mtime = fsx.mtimeMs(entry.transcript_path);
   if (mtime === null) return [false, NO_TRANSCRIPT];
@@ -394,7 +417,12 @@ export async function runOnce(cfg?: Config, opts: RunOnceOptions = {}): Promise<
         logSync(world.name, result);
       }
       if (opts.reflect ?? true) {
-        await reflectPending(config, worldByName, opts.worldName, now, opts.chat, summary, sessionWorlds, drain);
+        const stores = new TranscriptStores(opts.openclaw);
+        try {
+          await reflectPending(config, worldByName, opts.worldName, now, opts.chat, summary, sessionWorlds, drain, stores);
+        } finally {
+          await stores.close();
+        }
       }
 
       reapStaleSessionDirs(now);
@@ -491,6 +519,7 @@ async function reflectPending(
   summary: RunSummary,
   sessionWorlds: Map<string, string>,
   drainRequests: () => Promise<void>,
+  stores: TranscriptStores,
 ): Promise<void> {
   // Per world, read once and only when an entry gets as far as reflecting: a
   // full listing of the reflections directory is not free, and most runs walk
@@ -511,6 +540,9 @@ async function reflectPending(
   // the session. Recorded here so the rest of this pass skips straight past
   // them instead of repeating the same failing call once per entry.
   const configBrokenWorlds = new Set<string>();
+  // The same for an agent whose OpenClaw store cannot be read: that says
+  // nothing about its sessions, so they stay pending for the next pass.
+  const unreadableAgents = new Set<string>();
 
   // One pass is bounded, like a curriculum tick: a backlog of sessions put back
   // in line costs a provider session each and would otherwise hold the worker
@@ -608,8 +640,13 @@ async function reflectPending(
       continue;
     }
 
-    const [ok, reason] = eligible(entry, cfg, now);
-    if (!ok) {
+    const agent = storeAgentOf(entry);
+    if (agent !== null && unreadableAgents.has(agent)) {
+      summary.skipped.push(entry.session_id);
+      continue;
+    }
+
+    const refuse = (reason: string): void => {
       if (reason.startsWith("failed")) {
         finalize(entry, "failed", reason);
         summary.failed.push(entry.session_id);
@@ -622,6 +659,10 @@ async function reflectPending(
         summary.skipped.push(entry.session_id);
       }
       log({ action: "reflect", session_id: entry.session_id, result: reason });
+    };
+    const [ok, reason] = eligible(entry, cfg, now);
+    if (!ok) {
+      refuse(reason);
       continue;
     }
 
@@ -668,10 +709,41 @@ async function reflectPending(
       log({ action: "reflect", result: "over the reflection time budget; the rest wait for the next pass" });
       break;
     }
+
+    let transcript: Array<Record<string, unknown>> | undefined;
+    if (agent !== null) {
+      try {
+        const read = await stores.read(agent, entry.session_id);
+        if ("skipped" in read) {
+          refuse(read.skipped);
+          continue;
+        }
+        // The session may have moved on since it was queued.
+        const [still, why] = eligibleStored(entry, cfg, now, read.updated_at, countToolUses(read.events));
+        if (!still) {
+          refuse(why);
+          continue;
+        }
+        transcript = read.events;
+      } catch (e) {
+        if (e instanceof TranscriptDecodeError) {
+          refuse(`failed: ${e.message}`.slice(0, 300));
+          continue;
+        }
+        if (!(e instanceof StoreUnavailableError)) throw e;
+        const reason = `${CONFIG_ERROR_RESULT_PREFIX} ${e.message}`.slice(0, 300);
+        unreadableAgents.add(agent);
+        tryRewritePending(entry, { ...entry, result: reason });
+        summary.skipped.push(entry.session_id);
+        log({ action: "reflect", session_id: entry.session_id, result: `${reason}; no session of agent ${agent} is read this pass` });
+        continue;
+      }
+    }
+
     if (attempted > 0) await drainRequests();
     attempted += 1;
     try {
-      const result = await reflectSession(entry, { cfg, world, chat });
+      const result = await reflectSession(entry, { cfg, world, chat, transcript });
       if (result.recorded) reflectedIn(entry.world).set(entry.session_id, Date.now());
       // The one place a critic outcome is finalised: recorded or not, this
       // session's critic run finished, so it counts in the scorecard rate

@@ -33,6 +33,7 @@ export interface HistorySeries {
 export interface QueueEntry {
   session_id: string;
   transcript_path: string;
+  transcript_updated_at?: number;
   cwd: string;
   world: string;
   git_head: string | null;

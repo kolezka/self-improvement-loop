@@ -1,6 +1,6 @@
 // Put an OpenClaw session into the same reflection queue Claude Code sessions
 // use. The worker reads one queue and does not care which host wrote it: the
-// transcript parser detects the format from the file.
+// transcript parser detects the format from the records.
 
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -16,26 +16,14 @@ import {
 } from "@sil/core";
 import { DirLockTimeout, withDirLock } from "@sil/nudges";
 import { loadEntry, moveEntry, writeEntry } from "@sil/store";
-import { countToolUses } from "@sil/transcript";
+import { countToolUses, type TranscriptSource } from "@sil/transcript";
 import * as ocPaths from "./paths.ts";
 import type { OpenclawSession } from "./sessions.ts";
 import { listSessions } from "./sessions.ts";
-import { materializedFile, materializeSession, SKIPPED_NO_EVENTS } from "./materialize.ts";
-import { connectPg, PgAgentStore, snapshotReader, type PgConnect } from "./pgstore.ts";
-import {
-  agentStoreFile,
-  checkSchema,
-  getWindow,
-  listWindows,
-  openStore,
-  readStoreAnchor,
-  sqliteReader,
-  StoreUnavailableError,
-  TranscriptDecodeError,
-  TranscriptSchemaError,
-  type SessionReader,
-  type StoreWindow,
-} from "./store.ts";
+import { openAgentStore, type AgentStore } from "./agent-store.ts";
+import type { PgConnect } from "./pgstore.ts";
+import { agentStoreFile, StoreUnavailableError, TranscriptDecodeError, TranscriptSchemaError, type SessionReader, type StoreWindow } from "./store.ts";
+import { decodeSession, SKIPPED_NO_EVENTS, transcriptRef } from "./transcripts.ts";
 
 /** `failed`: the session was written to the failed bucket. `error`: nothing
  * was written (an agent without a store), the caller reports it and exits 1. */
@@ -87,7 +75,25 @@ export function withSessionLock<T>(sessionId: string, fn: () => T): T {
 /** Queue one session. A session already reflected (done or failed) stays that
  * way; a session already pending has its stop counters refreshed. */
 export function enqueueSession(cfg: Config, session: OpenclawSession, opts: EnqueueOptions = {}): EnqueueResult {
-  return withSessionLock(session.session_id, () => enqueueLocked(cfg, session, opts));
+  return withSessionLock(session.session_id, () =>
+    enqueueLocked(cfg, { session_id: session.session_id, transcript_path: session.file, cwd: session.cwd, mtime_ms: session.mtime_ms, records: session.file }, opts),
+  );
+}
+
+interface EnqueueSource {
+  session_id: string;
+  transcript_path: string;
+  cwd: string;
+  mtime_ms: number;
+  /** The store's own update time. Unset for a transcript file, which has an mtime. */
+  transcript_updated_at?: number;
+  records: TranscriptSource;
+}
+
+/** The transcript version an entry was written for. The store time is exact;
+ * a file entry, or one queued before 1.13.0, only has the time it was queued. */
+function versionOf(entry: QueueEntry): number {
+  return entry.transcript_updated_at ?? Date.parse(entry.last_stop);
 }
 
 /** The world an entry goes to. An explicit --world wins; without one, a
@@ -100,7 +106,7 @@ function resolveWorld(cfg: Config, cwd: string, opts: EnqueueOptions, priors: Ar
   return { world: worldForCwd(cfg, cwd).name, forced: false };
 }
 
-function enqueueLocked(cfg: Config, session: OpenclawSession, opts: EnqueueOptions): EnqueueResult {
+function enqueueLocked(cfg: Config, session: EnqueueSource, opts: EnqueueOptions): EnqueueResult {
   const existing = loadEntry("pending", session.session_id);
   let retired: QueueEntry | null = null;
   for (const bucket of ["done", "failed"] as const) {
@@ -121,12 +127,16 @@ function enqueueLocked(cfg: Config, session: OpenclawSession, opts: EnqueueOptio
     const { world } = resolveWorld(cfg, session.cwd, opts, [existing, prior]);
     return { session_id: session.session_id, status: "skipped", world, reason: `already ${bucket}` };
   }
-  const { world, forced } = resolveWorld(cfg, session.cwd, opts, [existing, retired]);
+  // The store is read before the lock, so a session_end can hold an older read
+  // than the scan that just wrote this entry: keep the newer facts.
+  const stale = existing?.transcript_updated_at !== undefined && session.mtime_ms < existing.transcript_updated_at;
+  const cwd = stale ? existing.cwd : session.cwd;
+  const { world, forced } = resolveWorld(cfg, cwd, opts, [existing, retired]);
 
   // Only growth can lift a session over min_tool_uses. Requeueing the same
   // transcript would retire it again on every scan, with pending and done
   // both on disk in between.
-  if (existing === null && retired?.result === SKIPPED_BELOW_MIN_TOOL_USES && session.mtime_ms <= Date.parse(retired.last_stop)) {
+  if (existing === null && retired?.result === SKIPPED_BELOW_MIN_TOOL_USES && session.mtime_ms <= versionOf(retired)) {
     return { session_id: session.session_id, status: "skipped", world, reason: "unchanged since retired below min_tool_uses" };
   }
 
@@ -135,13 +145,15 @@ function enqueueLocked(cfg: Config, session: OpenclawSession, opts: EnqueueOptio
   // that has not changed must leave the entry alone: rewriting it while the
   // worker reflects would make the worker reflect the same evidence again.
   const newlyEnded = opts.ended === true && existing?.ended !== true;
-  if (existing && !newlyEnded && session.mtime_ms <= Date.parse(existing.last_stop)) {
+  if (existing && !newlyEnded && session.mtime_ms <= versionOf(existing)) {
     return { session_id: session.session_id, status: "skipped", world, reason: "unchanged since queued" };
   }
+  const updatedAt = stale ? existing.transcript_updated_at : session.transcript_updated_at;
   const entry: QueueEntry = {
     session_id: session.session_id,
-    transcript_path: session.file,
-    cwd: session.cwd,
+    transcript_path: session.transcript_path,
+    ...(updatedAt === undefined ? {} : { transcript_updated_at: updatedAt }),
+    cwd,
     world,
     world_forced: forced,
     git_head: existing?.git_head ?? null,
@@ -150,7 +162,7 @@ function enqueueLocked(cfg: Config, session: OpenclawSession, opts: EnqueueOptio
     stops: (existing?.stops ?? 0) + 1,
     ended: opts.ended === true || existing?.ended === true,
     // Counted only here, past the unchanged skips, so a scan pays for changed transcripts alone.
-    tool_uses: countToolUses(session.file),
+    tool_uses: stale ? existing.tool_uses : countToolUses(session.records),
     attempts: existing?.attempts ?? 0,
     result: existing?.result ?? null,
   };
@@ -201,14 +213,18 @@ export interface StoreEnqueueOptions extends EnqueueOptions {
  * events) leaves a session already queued or reflected alone. `failed` (the
  * store could not be decoded) must surface: a queued older snapshot moves to
  * failed so the worker does not reflect a stale transcript, and a session
- * already reflected reports an error. Must run under the session lock. */
-function retireLocked(cfg: Config, agentId: string, sessionId: string, bucket: "done" | "failed", result: string, opts: StoreEnqueueOptions): EnqueueResult {
+ * already reflected reports an error. `updatedAt` is the version that could not
+ * be decoded: a newer one queued meanwhile stays. Must run under the session lock. */
+function retireLocked(cfg: Config, agentId: string, sessionId: string, bucket: "done" | "failed", result: string, opts: StoreEnqueueOptions, updatedAt: number | null = null): EnqueueResult {
   // No session header was decoded, so the agent workspace stands in for the
   // cwd, the same fallback the JSONL reader uses for a headerless session.
   const cwd = ocPaths.workspaceDir(opts.env ?? process.env);
   const pending = loadEntry("pending", sessionId);
   const { world, forced } = resolveWorld(cfg, cwd, opts, [pending]);
   if (bucket === "failed" && pending !== null) {
+    if (updatedAt !== null && pending.transcript_updated_at !== undefined && updatedAt < pending.transcript_updated_at) {
+      return { session_id: sessionId, status: "skipped", world: pending.world, reason: "a newer version is queued" };
+    }
     moveEntry(pending, "pending", "failed", result);
     return { session_id: sessionId, status: "failed", world: pending.world, reason: result };
   }
@@ -220,7 +236,7 @@ function retireLocked(cfg: Config, agentId: string, sessionId: string, bucket: "
   const now = fsx.nowIso();
   writeEntry(bucket, {
     session_id: sessionId,
-    transcript_path: materializedFile(agentId, sessionId),
+    transcript_path: transcriptRef(agentId, sessionId),
     cwd,
     world,
     world_forced: forced,
@@ -236,23 +252,20 @@ function retireLocked(cfg: Config, agentId: string, sessionId: string, bucket: "
   return { session_id: sessionId, status: bucket === "done" ? "skipped" : "failed", world, reason: result };
 }
 
-/** Read the session, then publish the transcript and update the queue under
- * the session lock, so neither a concurrent scan nor the worker's terminal
- * move can interleave with the publish. A Postgres session is read before the
- * lock (the lock is synchronous); materializeSession only publishes a snapshot
- * newer than the one on disk, so a stale read cannot win. */
+/** Read the session, then update the queue under the session lock, so neither
+ * a concurrent scan nor the worker's terminal move can interleave with it. */
 async function enqueueWindow(cfg: Config, store: AgentStore, agentId: string, window: StoreWindow, opts: StoreEnqueueOptions): Promise<EnqueueResult> {
-  const prepared = await store.prepare(window);
-  return withSessionLock(window.session_id, () => enqueueWindowLocked(cfg, prepared.reader, agentId, prepared.window, opts));
+  const prepared = await store.prepare(window.session_id);
+  return withSessionLock(window.session_id, () => enqueueWindowLocked(cfg, prepared.reader, agentId, prepared.window ?? window, opts));
 }
 
 function enqueueWindowLocked(cfg: Config, reader: SessionReader, agentId: string, window: StoreWindow, opts: StoreEnqueueOptions): EnqueueResult {
   const sessionId = window.session_id;
   let out;
   try {
-    out = materializeSession(reader, agentId, window);
+    out = decodeSession(reader, window);
   } catch (err) {
-    if (err instanceof TranscriptDecodeError) return retireLocked(cfg, agentId, sessionId, "failed", err.message, opts);
+    if (err instanceof TranscriptDecodeError) return retireLocked(cfg, agentId, sessionId, "failed", err.message, opts, window.transcript_updated_at);
     throw err;
   }
   if ("skipped" in out) {
@@ -264,7 +277,7 @@ function enqueueWindowLocked(cfg: Config, reader: SessionReader, agentId: string
   }
   return enqueueLocked(
     cfg,
-    { agent_id: agentId, session_id: sessionId, file: out.file, cwd: out.cwd, mtime_ms: out.mtime_ms },
+    { session_id: sessionId, transcript_path: transcriptRef(agentId, sessionId), cwd: out.cwd, mtime_ms: out.updated_at, transcript_updated_at: out.updated_at, records: out.events },
     // A window the store already closed is over, whether or not the plugin
     // saw its session_end.
     { ended: opts.ended === true || window.ended_at !== null, world: opts.world },
@@ -278,55 +291,6 @@ export interface StoreStatus {
   /** Where the sessions live: the SQLite file, or Postgres for an anchored agent. */
   engine?: "sqlite" | "postgres";
   error?: string;
-}
-
-/** One agent's session store, SQLite or Postgres, behind the calls the queue
- * makes. `prepare` reads one session completely, so the locked publish step
- * stays synchronous. */
-interface AgentStore {
-  engine: "sqlite" | "postgres";
-  listWindows(sinceMs: number): Promise<StoreWindow[]>;
-  getWindow(sessionId: string): Promise<StoreWindow | null>;
-  prepare(window: StoreWindow): Promise<{ reader: SessionReader; window: StoreWindow }>;
-  close(): Promise<void>;
-}
-
-/** Open an agent's store and check its schema. The SQLite file is always the
- * entry point: when its `openclaw_engine_anchor` names Postgres, the sessions
- * are read from that schema, and a missing DSN is a StoreUnavailableError. */
-async function openAgentStore(agentId: string, env: NodeJS.ProcessEnv, connect: PgConnect = connectPg): Promise<AgentStore> {
-  const file = agentStoreFile(agentId, env);
-  const db = openStore(file);
-  let anchor;
-  try {
-    anchor = readStoreAnchor(db, file);
-    if (anchor.engine === "sqlite") checkSchema(db);
-  } catch (err) {
-    db.close();
-    throw err;
-  }
-  if (anchor.engine === "sqlite") {
-    return {
-      engine: "sqlite",
-      listWindows: async (since) => listWindows(db, since),
-      getWindow: async (id) => getWindow(db, id),
-      prepare: async (window) => ({ reader: sqliteReader(db), window }),
-      close: async () => db.close(),
-    };
-  }
-  db.close();
-  const pg = await PgAgentStore.open(agentId, anchor, env, connect);
-  return {
-    engine: "postgres",
-    listWindows: (since) => pg.listWindows(since),
-    getWindow: (id) => pg.getWindow(id),
-    prepare: async (window) => {
-      const snap = await pg.readSession(window.session_id);
-      // The snapshot's own window: its events and transcript_updated_at match.
-      return { reader: snapshotReader(snap), window: snap.window ?? window };
-    },
-    close: () => pg.close(),
-  };
 }
 
 export interface StoreStatusOptions {
@@ -427,6 +391,10 @@ export async function scanStore(cfg: Config, opts: StoreScanOptions): Promise<En
       for (const window of await store.listWindows(since)) {
         out.push(await scanOne(window.session_id, opts.world ?? "", () => enqueueWindow(cfg, store, agentId, window, { world: opts.world, env })));
       }
+    } catch (err) {
+      // The store went away mid-scan. The next scan reads what is left.
+      if (!(err instanceof TranscriptSchemaError) && !(err instanceof StoreUnavailableError)) throw err;
+      out.push({ session_id: "", status: "error", world: opts.world ?? "", reason: `agent ${agentId}: ${err.message}` });
     } finally {
       await store.close();
     }

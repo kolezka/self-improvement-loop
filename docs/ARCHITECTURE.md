@@ -393,10 +393,11 @@ delivery.
 ## Other hosts (`@sil/openclaw`)
 
 The engine is host neutral below the hook. Everything above reads a queue entry
-and a transcript path, so a second host only has to write those two things.
+and a transcript, a file or records read from the host's own store, so a second
+host only has to provide those two things.
 
 OpenClaw is the first one. `@sil/openclaw` reads a session from the agent's
-SQLite store and materializes it as a JSONL transcript, and `@sil/transcript`
+SQLite or Postgres store when it is needed, without a copy, and `@sil/transcript`
 translates OpenClaw records into the Claude Code shape, so the worker, the
 critic and the evidence pack see one format. The OpenClaw plugin queues a
 session on `session_end`, injects rules and lessons on `before_prompt_build`

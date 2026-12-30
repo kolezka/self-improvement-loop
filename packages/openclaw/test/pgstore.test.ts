@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Config } from "@sil/core";
@@ -14,6 +14,7 @@ import {
   snapshotReader,
   tlsOption,
 } from "../src/pgstore.ts";
+import { coldDir } from "../src/cold.ts";
 import { enqueueStoreSession, scanStore, storeStatus } from "../src/queue.ts";
 import {
   agentStoreFile,
@@ -24,7 +25,8 @@ import {
   TranscriptSchemaError,
   validAgentSchema,
 } from "../src/store.ts";
-import { buildAnchorStub, buildStore, fakePgConnect, FIXTURE_IDENTITY, sampleEvents, type FixtureSession } from "./fixtures/store.ts";
+import { TranscriptStores } from "../src/transcripts.ts";
+import { buildAnchorStub, buildStore, fakePgConnect, FIXTURE_IDENTITY, freezeSession, sampleEvents, type FixtureSession } from "./fixtures/store.ts";
 
 const AGENT = "software-factory";
 const SCHEMA = "openclaw_agent_416b4a95c3474bd6";
@@ -254,12 +256,46 @@ describe("Postgres reader", () => {
     expect(windows.map((w) => [w.session_id, w.transcript_updated_at])).toEqual([["new", 3000], ["old", 1000]]);
   });
 
-  test("cold-archived and missing sessions", async () => {
-    buildStore(backing, [session("cold", { coldOnly: true })]);
+  test("cold and missing sessions", async () => {
+    buildStore(backing, [session("cold")]);
+    freezeSession(backing, "cold");
     const store = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing));
-    expect((await store.readSession("cold")).source).toEqual({ kind: "cold-archived" });
+    expect((await store.readSession("cold")).source).toEqual({ kind: "cold" });
     expect((await store.readSession("nope")).source).toEqual({ kind: "missing" });
     await store.close();
+  });
+
+  test("a session OpenClaw deleted is read from its archive", async () => {
+    buildStore(backing, [session("gone", { deleted: true })]);
+    const store = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing));
+    const snap = await store.readSession("gone");
+    await store.close();
+    expect([snap.window, snap.source]).toEqual([null, { kind: "deleted" }]);
+    expect([...snapshotReader(snap).events("gone")]).toEqual(sampleEvents("gone", work));
+  });
+
+  test("a store without the archive table reports a deleted session as missing", async () => {
+    buildStore(backing, [], { archives: false });
+    const store = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing));
+    expect((await store.readSession("gone")).source).toEqual({ kind: "missing" });
+    await store.close();
+  });
+
+  // Without this, every deleted session would be retired as gone for good
+  // while its archive is still there.
+  test("an archive table without a grant is unavailable, not an empty archive", async () => {
+    buildStore(backing, [session("gone", { deleted: true })]);
+    const err = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing, [], ["session_transcript_archives"])).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StoreUnavailableError);
+    expect(String(err)).toContain(`no SELECT grant on Postgres table ${SCHEMA}.session_transcript_archives`);
+  });
+
+  // A schema error would move the session to failed on session_end.
+  test("a required table without a grant is unavailable, not a schema change", async () => {
+    buildStore(backing, [session("s1")]);
+    const err = await PgAgentStore.open(AGENT, ANCHOR, env(), fakePgConnect(backing, [], ["session_transcript_cold_archives"])).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StoreUnavailableError);
+    expect(err).not.toBeInstanceOf(TranscriptSchemaError);
   });
 
   // Regression: OpenClaw left an older schema of the same agent next to the
@@ -340,11 +376,39 @@ describe("Postgres-anchored agent", () => {
     expect([result.status, loadEntry("pending", "s1")?.ended]).toEqual(["queued", true]);
   });
 
-  test("a cold-archived session is retired as such", async () => {
-    pgAgent([session("s1", { coldOnly: true })]);
-    const result = await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env(), pgConnect: fakePgConnect(backing) });
-    expect(result.status).toBe("skipped");
-    expect(loadEntry("done", "s1")).not.toBeNull();
+  for (const chunk of [undefined, 2]) {
+    test(`a session in cold storage files is queued and read, ${chunk === undefined ? "whole" : "in chunks"}`, async () => {
+      pgAgent([session("s1", { active: [1, 2] })]);
+      freezeSession(backing, "s1", { dir: coldDir(AGENT, env()), ...(chunk === undefined ? {} : { chunk }) });
+      const result = await enqueueStoreSession(cfg(), AGENT, "s1", { ended: true, env: env(), pgConnect: fakePgConnect(backing) });
+      expect(result.status).toBe("queued");
+      const stores = new TranscriptStores({ env: env(), pgConnect: fakePgConnect(backing) });
+      const out = await stores.read(AGENT, "s1");
+      await stores.close();
+      expect("events" in out && out.events).toEqual(sampleEvents("s1", work));
+    });
+  }
+
+  test("a session restored while its cold file is being read is read from the store", async () => {
+    pgAgent([session("s1")]);
+    const hot = `${backing}.hot`;
+    copyFileSync(backing, hot);
+    freezeSession(backing, "s1", { dir: coldDir(AGENT, env()) });
+    for (const f of readdirSync(coldDir(AGENT, env()))) rmSync(join(coldDir(AGENT, env()), f));
+    const [cold, restored] = [await fakePgConnect(backing)(DSN, env()), await fakePgConnect(hot)(DSN, env())];
+    let sessionReads = 0;
+    const connect = async () => ({
+      snapshot: <T>(fn: Parameters<typeof cold.snapshot<T>>[0]) =>
+        cold.snapshot<T>((q) => fn((text, params) => {
+          if (text.includes("session_windows")) sessionReads += 1;
+          return sessionReads > 1 ? restored.snapshot((r) => r(text, params)) : q(text, params);
+        })),
+      close: async () => { await cold.close(); await restored.close(); },
+    });
+    const stores = new TranscriptStores({ env: env(), pgConnect: connect });
+    const out = await stores.read(AGENT, "s1");
+    await stores.close();
+    expect([sessionReads, "events" in out && out.events]).toEqual([2, sampleEvents("s1", work)]);
   });
 
   test("without a DSN the scan is an error, not an empty result", async () => {
@@ -413,7 +477,8 @@ describe.skipIf(!PG)("Postgres integration (SIL_TEST_PG_DSN)", () => {
         `CREATE TABLE "${schema}".session_windows (session_id text, session_key text, started_at bigint, ended_at bigint, status text, transcript_updated_at bigint)`,
       );
       await admin.unsafe(`CREATE TABLE "${schema}".session_transcript_active_events (session_id text, active_position bigint, event_seq bigint)`);
-      await admin.unsafe(`CREATE TABLE "${schema}".session_transcript_cold_archives (session_id text, storage text, archive_blob bytea)`);
+      await admin.unsafe(`CREATE TABLE "${schema}".session_transcript_cold_archives (session_id text, generation text, archive_name text, archive_sha256 text, archive_bytes bigint, event_count bigint, last_seq bigint, storage text, archive_blob bytea)`);
+      await admin.unsafe(`CREATE TABLE "${schema}".session_transcript_archives (session_id text, generation text, encoding text, archive_blob bytea, created_at bigint)`);
       await admin.unsafe(`CREATE TABLE "${schema}".schema_meta (meta_key text, role text, schema_version bigint, agent_id text)`);
       await admin.unsafe(`INSERT INTO "${schema}".schema_meta VALUES ('primary', 'agent', 43, '${AGENT}')`);
       await admin.unsafe(`CREATE TABLE "${schema}".openclaw_schema_meta (store text, store_id text, version bigint)`);

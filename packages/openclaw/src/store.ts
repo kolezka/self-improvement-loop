@@ -52,13 +52,23 @@ export class StoreUnavailableError extends ConfigError {
   override name = "StoreUnavailableError";
 }
 
-export type SessionSource = { kind: "events" } | { kind: "cold-archived" } | { kind: "missing" };
+/** `cold`: OpenClaw moved the events to cold storage (cold.ts). `deleted`:
+ * OpenClaw removed the session and keeps its transcript in
+ * session_transcript_archives until the archive retention ends. */
+export type SessionSource = { kind: "events" } | { kind: "cold" } | { kind: "deleted" } | { kind: "missing" };
 
 export const REQUIRED: Record<string, string[]> = {
   transcript_events: ["session_id", "seq", "event_json", "event_zstd"],
   session_windows: ["session_id", "session_key", "started_at", "ended_at", "status", "transcript_updated_at"],
   session_transcript_active_events: ["session_id", "active_position", "event_seq"],
-  session_transcript_cold_archives: ["session_id"],
+  session_transcript_cold_archives: ["session_id", "generation", "archive_name", "archive_sha256", "archive_bytes", "event_count", "last_seq", "storage", "archive_blob"],
+};
+
+/** Tables an older OpenClaw store does not have: the chunks of a cold session,
+ * and the archive of deleted sessions. Their absence is no schema change. */
+export const OPTIONAL: Record<string, string[]> = {
+  session_transcript_cold_archive_chunks: ["session_id", "chunk_index", "archive_name", "archive_sha256", "archive_bytes", "event_count", "last_seq", "archive_blob"],
+  session_transcript_archives: ["session_id", "encoding", "archive_blob", "created_at"],
 };
 
 const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -147,11 +157,84 @@ export function listWindows(db: Database, sinceMs: number): StoreWindow[] {
 }
 
 export function sessionSource(db: Database, sessionId: string): SessionSource {
+  // Cold storage first: it leaves rows without content in transcript_events.
+  if (db.query("SELECT 1 FROM session_transcript_cold_archives WHERE session_id = ? LIMIT 1").get(sessionId) !== null) return { kind: "cold" };
   if (db.query("SELECT 1 FROM transcript_events WHERE session_id = ? LIMIT 1").get(sessionId) !== null) return { kind: "events" };
-  if (db.query("SELECT 1 FROM session_transcript_cold_archives WHERE session_id = ? LIMIT 1").get(sessionId) !== null) {
-    return { kind: "cold-archived" };
+  return archiveRow(db, sessionId) === null ? { kind: "missing" } : { kind: "deleted" };
+}
+
+export interface ArchiveRow {
+  encoding: string;
+  archive_blob: Uint8Array | null;
+}
+
+function hasOptional(db: Database, table: string): boolean {
+  const present = new Set((db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((r) => r.name));
+  if (present.size === 0) return false;
+  for (const column of OPTIONAL[table]!) {
+    if (!present.has(column)) throw new TranscriptSchemaError(table, column, storeVersion(db));
   }
-  return { kind: "missing" };
+  return true;
+}
+
+/** One cold archive: the whole session, or one chunk of it. */
+export interface ColdPiece {
+  archive_name: string;
+  archive_sha256: string;
+  archive_bytes: number;
+  event_count: number;
+  last_seq: number;
+  /** Null when the archive is a file, until cold.ts loadCold reads it. */
+  archive_blob: Uint8Array | null;
+}
+
+export interface ColdArchive {
+  generation: string;
+  storage: string;
+  /** Events of the whole session, so a lost chunk row is noticed. */
+  event_count: number;
+  pieces: ColdPiece[];
+}
+
+export const COLD_COLUMNS = "archive_name, archive_sha256, archive_bytes, event_count, last_seq, archive_blob";
+
+/** Where the cold session's archives are, or null for a session that is not
+ * cold. Chunks replace the archive the session row names. */
+export function coldArchive(db: Database, sessionId: string): ColdArchive | null {
+  const row = db.query(`SELECT generation, storage, ${COLD_COLUMNS} FROM session_transcript_cold_archives WHERE session_id = ?`).get(sessionId) as
+    | (ColdPiece & { generation: string; storage: string })
+    | null;
+  if (row === null) return null;
+  const { generation, storage, ...whole } = row;
+  const chunks = hasOptional(db, "session_transcript_cold_archive_chunks")
+    ? (db.query(`SELECT ${COLD_COLUMNS} FROM session_transcript_cold_archive_chunks WHERE session_id = ? ORDER BY chunk_index`).all(sessionId) as ColdPiece[])
+    : [];
+  return { generation, storage, event_count: row.event_count, pieces: chunks.length > 0 ? chunks : [whole] };
+}
+
+function archiveRow(db: Database, sessionId: string): ArchiveRow | null {
+  if (!hasOptional(db, "session_transcript_archives")) return null;
+  return db
+    .query("SELECT encoding, archive_blob FROM session_transcript_archives WHERE session_id = ? ORDER BY created_at DESC LIMIT 1")
+    .get(sessionId) as ArchiveRow | null;
+}
+
+/** Decode the archive of a deleted session: zstd JSONL, one event a line. It is
+ * the whole log, so a rewound session also shows its abandoned branch. Line
+ * numbers stand in for the seq in errors. */
+export function decodeArchive(sessionId: string, row: ArchiveRow): Array<Record<string, unknown>> {
+  if (row.encoding !== "zstd" || row.archive_blob === null) {
+    throw new TranscriptDecodeError(sessionId, 0, `archive with encoding ${JSON.stringify(row.encoding)}${row.archive_blob === null ? " and no blob" : ""}`);
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(Bun.zstdDecompressSync(row.archive_blob));
+  } catch (err) {
+    throw new TranscriptDecodeError(sessionId, 0, `archive zstd: ${(err as Error).message}`);
+  }
+  const lines = text.split("\n").filter((line) => line.trim() !== "");
+  if (lines.length === 0) throw new TranscriptDecodeError(sessionId, 0, "archive is empty");
+  return lines.map((line, seq) => decodeEventRow(sessionId, { seq, event_json: line, event_zstd: null }));
 }
 
 export interface EventRow {
@@ -234,7 +317,7 @@ export function getWindow(db: Database, sessionId: string): StoreWindow | null {
     .get(sessionId) as StoreWindow | null;
 }
 
-/** What materializeSession needs from a store, synchronously: the SQLite
+/** One session of a store, synchronously: the SQLite
  * reader reads on demand, the Postgres reader serves a session read earlier
  * in one snapshot (pgstore.ts snapshotReader). */
 export interface SessionReader {
@@ -243,5 +326,11 @@ export interface SessionReader {
 }
 
 export function sqliteReader(db: Database): SessionReader {
-  return { source: (id) => sessionSource(db, id), events: (id) => readSessionEvents(db, id) };
+  return {
+    source: (id) => sessionSource(db, id),
+    events: (id) => {
+      if (sessionSource(db, id).kind !== "deleted") return readSessionEvents(db, id);
+      return decodeArchive(id, archiveRow(db, id)!);
+    },
+  };
 }

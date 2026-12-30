@@ -12,6 +12,7 @@
     "@sil/store": "workspace:*",
     "@sil/transcript": "workspace:*",
     "@sil/critic": "workspace:*",
+    "@sil/openclaw": "workspace:*",
     "@sil/feedback": "workspace:*",
     "@sil/curriculum": "workspace:*",
     "@sil/providers": "workspace:*",

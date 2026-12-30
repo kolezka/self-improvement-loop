@@ -94,12 +94,33 @@ unit instead of running without a model key or without redaction.
 detached, with `--unavailable <reason>` when the gateway reports that the ended
 transcript is not available. `enqueue` reads the session from
 `<state-dir>/agents/<agent>/agent/openclaw-agent.sqlite`, checks the table
-layout first, decodes every event and writes a JSONL transcript the worker
-reads like any other. A row that does not decode sends the session to the
-failed bucket with the reason, and nothing half written is left behind.
+layout first, decodes every event and writes a queue entry. A row that does not
+decode sends the session to the failed bucket with the reason.
 
-A cold-archived session, or one the gateway reports as unavailable, is
-retired as `done` with the reason. It carries the agent workspace as its `cwd`
+OpenClaw's store is the only copy of the transcript. The entry holds
+`openclaw://<agent>/<session>` as its `transcript_path` and the store's update
+time, and the worker and the queue view read the store when they need the
+transcript. A session OpenClaw deleted in the meantime (it deletes subagent and
+cron sessions when they end) is read from OpenClaw's own archive,
+`session_transcript_archives`, for as long as `session.maintenance` keeps it
+(`resetArchiveRetention`). After that the session is retired as `done` with the
+reason, so the worker has to keep up with the queue. A store that cannot be read
+leaves its sessions pending and uses up none of their attempts.
+
+Up to 1.12.7 sil wrote each session to
+`<sil state dir>/openclaw/transcripts/<agent>/<session>.jsonl`. Nothing reads
+or writes that directory now, and entries that name a file in it are read from
+the store. Delete the directory once no older sil runs on the host.
+
+OpenClaw moves the events of a session that was idle for
+`session.maintenance.coldStorage.afterDays` to cold storage and leaves empty
+rows behind. sil reads such a session from its archives, either
+`agents/<agent>/sessions/cold/<sha256>.jsonl.zst` or the store itself, and
+checks their size and checksum first. With files, sil has to run on the gateway
+host as a user that may read that directory.
+
+A session the gateway reports as unavailable is retired as `done` with the
+reason. It carries the agent workspace as its `cwd`
 and the world that owns it. A session that is unavailable now but later shows
 events is queued again by the next scan.
 
@@ -154,15 +175,19 @@ GRANT SELECT ON openclaw_agent_416b4a95c3474bd6.transcript_events,
   openclaw_agent_416b4a95c3474bd6.session_windows,
   openclaw_agent_416b4a95c3474bd6.session_transcript_active_events,
   openclaw_agent_416b4a95c3474bd6.session_transcript_cold_archives,
+  openclaw_agent_416b4a95c3474bd6.session_transcript_cold_archive_chunks,
+  openclaw_agent_416b4a95c3474bd6.session_transcript_archives,
   openclaw_agent_416b4a95c3474bd6.schema_meta,
   openclaw_agent_416b4a95c3474bd6.openclaw_schema_meta
   TO sil_reader;
 ```
 
 `schema_meta` and `openclaw_schema_meta` are read for the identity check above.
-A role granted only the four transcript tables makes that agent an error
+A role granted only the transcript tables makes that agent an error
 ("... has no SELECT grant on it") until both grants are added. No session is
-marked failed, so the first scan after the grant reads them.
+marked failed, so the first scan after the grant reads them. The same goes for
+`session_transcript_archives` and `session_transcript_cold_archive_chunks` when
+those tables exist.
 
 A role without `USAGE` on the schema sees no columns, and `status` reports the
 schema as missing or not granted. A schema OpenClaw adds for a new agent needs
